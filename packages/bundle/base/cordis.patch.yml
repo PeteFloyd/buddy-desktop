@@ -562,3 +562,12 @@
 
     - id: llm-deepseek-account
       name: '@deepseek-ai/dsh-llm-deepseek-account'
+
+    # Buddy gateway session and the model route billed to it. The route carries
+    # the session token released by the account service; no upstream key exists
+    # on this client, so the gateway injects its own.
+    - id: buddy-account
+      name: '@deepseek-ai/dsh-buddy-account'
+
+    - id: llm-buddy-account
+      name: '@deepseek-ai/dsh-llm-buddy-account'

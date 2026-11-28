@@ -100,6 +100,19 @@ export class BuddyAccount extends Service {
    * Read the current account state.
    * @returns the state snapshot; credentials are never part of it.
    */
+  /**
+   * The gateway origin this deployment talks to. Consumers derive their own
+   * endpoints from it instead of reading configuration a second way.
+   * @returns the validated gateway origin.
+   */
+  originOf(): string {
+    return this.origin
+  }
+
+  /**
+   * Read the current state.
+   * @returns the state snapshot, never carrying credentials.
+   */
   getState(): Promise<BuddyAccountState> {
     return Promise.resolve(this.state)
   }
