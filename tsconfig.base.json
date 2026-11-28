@@ -57,6 +57,7 @@
       "@deepseek-ai/dsh-client-ui-settings-account": ["./packages/client/ui-settings-account/src/index.ts"],
       "@deepseek-ai/dsh-client-ui-settings-account/client": ["./packages/client/ui-settings-account/src/client/index.ts"],
       "@deepseek-ai/dsh-api-gateway/stream-protocol": ["./packages/api/gateway/src/stream-protocol.ts"],
+      "@deepseek-ai/dsh-buddy-account/types": ["./packages/account/buddy-account/src/types.ts"],
       "@deepseek-ai/dsh-deepseek-account": ["./packages/account/deepseek-account/src/index.ts"],
       "@deepseek-ai/dsh-deepseek-account/types": ["./packages/account/deepseek-account/src/types.ts"],
       "@deepseek-ai/dsh-deepseek-account/client-metadata": ["./packages/account/deepseek-account/src/client-metadata.ts"],

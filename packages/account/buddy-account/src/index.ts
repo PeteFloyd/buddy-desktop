@@ -8,6 +8,7 @@
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
+import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import type { CredentialKey } from '@deepseek-ai/dsh-credentials'
 import Schema from '@deepseek-ai/schemastery'
@@ -49,7 +50,7 @@ interface Generation {
 }
 
 /** Account authentication, stored grant, and the request credential model routes carry. */
-export class BuddyAccount extends Service {
+export class BuddyAccount extends TypertRemoteService {
   static inject = ['credentials']
   static Config = Config
 
@@ -75,7 +76,7 @@ export class BuddyAccount extends Service {
    * @param config - deployment origin and request deadline.
    */
   constructor(ctx: Context, config: Config = {}) {
-    super(ctx, 'buddyAccount')
+    super(ctx, 'buddyAccount', { namespace: 'buddyAccount' })
     const resolved = Config(config)
     this.origin = resolveAuthOrigin(resolved.authOrigin === '' ? process.env.BUDDY_AUTH_ORIGIN ?? '' : resolved.authOrigin)
     this.timeout = resolved.requestTimeoutMs
@@ -113,6 +114,7 @@ export class BuddyAccount extends Service {
    * Read the current state.
    * @returns the state snapshot, never carrying credentials.
    */
+  @Remote
   getState(): Promise<BuddyAccountState> {
     return Promise.resolve(this.state)
   }
@@ -125,6 +127,7 @@ export class BuddyAccount extends Service {
    * @param password - password as typed; never stored, logged, or published.
    * @returns the state after the attempt.
    */
+  @Remote
   async signIn(username: string, password: string): Promise<BuddyAccountState> {
     const account = username.trim()
     if (account === '') throw new Error('buddy-account: a username is required')
@@ -169,6 +172,7 @@ export class BuddyAccount extends Service {
    * Re-read the identity the gateway holds for the stored token.
    * @returns the current state; a rejected token returns `signed_out` with `session_expired`.
    */
+  @Remote
   async refreshMe(): Promise<BuddyAccountState> {
     const current = this.generation
     if (current === undefined) return this.state
@@ -199,6 +203,7 @@ export class BuddyAccount extends Service {
    * gateway in the background. Gateway failure never restores the grant.
    * @returns the `signed_out` state after local removal.
    */
+  @Remote
   signOut(): Promise<BuddyAccountState> {
     this.removing ??= (async () => {
       // Advances before the first await: an in-flight sign-in or /me read is
@@ -243,6 +248,7 @@ export class BuddyAccount extends Service {
    * Inspect running work before sign-out.
    * @returns whether any registered report says a running task uses the account.
    */
+  @Remote
   hasRunningAccountTasks(): boolean {
     for (const report of this.runningTaskReports) if (report()) return true
     return false
@@ -250,6 +256,17 @@ export class BuddyAccount extends Service {
 
   /**
    * Subscribe to state changes with a complete initial snapshot.
+   * @param signal - subscription lifetime.
+   * @returns state snapshots, the first being the current state.
+   */
+  @Remote({ mode: 'stream' })
+  async *watchState(signal: AbortSignal): AsyncIterable<BuddyAccountState> {
+    yield* this.watch(signal)
+  }
+
+  /**
+   * Subscribe to state changes with a complete initial snapshot for Host-local
+   * consumers, which do not cross the Remote wire.
    * @param signal - subscription lifetime.
    * @returns state snapshots, the first being the current state.
    */

@@ -16,6 +16,9 @@
     },
     {
       "path": "../../credentials/credentials"
+    },
+    {
+      "path": "../../typert/protocol"
     }
   ]
 }

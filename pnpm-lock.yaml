@@ -1388,6 +1388,9 @@ importers:
       '@deepseek-ai/dsh-credentials-local':
         specifier: workspace:*
         version: link:../../credentials/credentials-local
+      '@deepseek-ai/dsh-typert-protocol':
+        specifier: workspace:*
+        version: link:../../typert/protocol
 
   packages/account/deepseek-account:
     dependencies:
@@ -1679,6 +1682,9 @@ importers:
       '@deepseek-ai/dsh-api-workspace-files':
         specifier: workspace:*
         version: link:../workspace-files
+      '@deepseek-ai/dsh-buddy-account':
+        specifier: workspace:*
+        version: link:../../account/buddy-account
       '@deepseek-ai/dsh-client-connection':
         specifier: workspace:*
         version: link:../../client/connection
@@ -6585,6 +6591,9 @@ importers:
       '@deepseek-ai/dsh-api-remotes':
         specifier: workspace:*
         version: link:../../api/remotes
+      '@deepseek-ai/dsh-buddy-account':
+        specifier: workspace:*
+        version: link:../../account/buddy-account
       '@deepseek-ai/dsh-client-locale':
         specifier: workspace:*
         version: link:../locale

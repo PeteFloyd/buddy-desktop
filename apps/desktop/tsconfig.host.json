@@ -21,6 +21,9 @@
       "path": "../../packages/account/deepseek-account"
     },
     {
+      "path": "../../packages/account/buddy-account"
+    },
+    {
       "path": "../../packages/api/gateway/tsconfig.host.json"
     },
     {
