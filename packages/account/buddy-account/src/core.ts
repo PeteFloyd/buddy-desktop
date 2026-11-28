@@ -1,0 +1,119 @@
+/**
+ * Pure decisions of the Buddy account plugin: origin validation, response
+ * decoding, sign-in error classification, and stored-grant reading. Nothing
+ * here performs I/O, so the whole sign-in contract is unit-testable under a
+ * second.
+ *
+ * @module @deepseek-ai/dsh-buddy-account/core
+ */
+
+import type { BuddyGrantPayload, BuddySignInErrorCode, BuddyUser } from './types.ts'
+
+/** Development gateway origin used when the deployment names none. */
+export const DEFAULT_AUTH_ORIGIN = 'http://127.0.0.1:8788'
+
+const LOOPBACK_HOSTS: Readonly<Record<string, true>> = {
+  localhost: true, '127.0.0.1': true, '[::1]': true,
+}
+
+/**
+ * Read the gateway origin a deployment configured, accepting HTTPS anywhere
+ * and plain HTTP only on loopback: a session token must never cross a
+ * cleartext non-loopback hop.
+ * @param raw - configured origin, or the empty string for the development default.
+ * @returns the normalized origin without a trailing slash.
+ * @throws Error naming the offending field when the value is not an acceptable origin.
+ */
+export function resolveAuthOrigin(raw: string): string {
+  const value = raw.trim() === '' ? DEFAULT_AUTH_ORIGIN : raw.trim()
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    throw new Error('buddy-account: authOrigin must be an absolute URL')
+  }
+  const loopback = Object.hasOwn(LOOPBACK_HOSTS, url.hostname)
+  const secure = url.protocol === 'https:' || (url.protocol === 'http:' && loopback)
+  if (!secure || url.username !== '' || url.password !== '' || url.pathname !== '/' || url.search !== '' || url.hash !== '') {
+    throw new Error('buddy-account: authOrigin must be an HTTPS origin, or HTTP on loopback, without credentials, path, query or fragment')
+  }
+  return url.origin
+}
+
+/**
+ * Classify a rejected sign-in by what the gateway actually knows.
+ * @param httpStatus - response status; `0` reports a request that never reached a server.
+ * @param code - gateway error code from the body, when the body carried one.
+ * @returns the code the sign-in form renders.
+ */
+export function signInErrorCode(httpStatus: number, code?: string): BuddySignInErrorCode {
+  if (code === 'ACCOUNT_DISABLED') return 'ACCOUNT_DISABLED'
+  if (code === 'INVALID_CREDENTIALS') return 'INVALID_CREDENTIALS'
+  if (httpStatus === 401) return 'INVALID_CREDENTIALS'
+  if (httpStatus === 403) return 'ACCOUNT_DISABLED'
+  return 'NETWORK_ERROR'
+}
+
+/**
+ * Decode one gateway user object, rejecting a payload that could not render.
+ * @param value - decoded JSON member.
+ * @returns the display identity, or undefined when a required field is missing.
+ */
+export function parseBuddyUser(value: unknown): BuddyUser | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  const { id, username, displayName } = record
+  if (typeof id !== 'string' || id === '' || typeof username !== 'string' || username === '') return undefined
+  if (typeof displayName !== 'string' || displayName === '') return undefined
+  return { id, username, displayName }
+}
+
+/**
+ * Decode `POST /api/auth/login` as `{ token, user }`.
+ * @param value - decoded response body.
+ * @returns the token and identity, or undefined for a body this client cannot use.
+ */
+export function parseLoginResponse(value: unknown): { token: string; user: BuddyUser } | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { token, user } = value as Record<string, unknown>
+  if (typeof token !== 'string' || !/^[\x21-\x7e]+$/.test(token)) return undefined
+  const parsed = parseBuddyUser(user)
+  return parsed === undefined ? undefined : { token, user: parsed }
+}
+
+/**
+ * Decode `GET /api/auth/me` as `{ user }`.
+ * @param value - decoded response body.
+ * @returns the identity, or undefined for a body this client cannot use.
+ */
+export function parseMeResponse(value: unknown): BuddyUser | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  return parseBuddyUser((value as Record<string, unknown>).user)
+}
+
+/**
+ * Read a stored grant, refusing one issued for another deployment so a
+ * development session can never authenticate against production.
+ * @param payload - decoded record payload.
+ * @param origin - gateway origin this runtime talks to.
+ * @returns the grant, or undefined when absent, malformed, or foreign.
+ */
+export function parseGrant(payload: unknown, origin: string): BuddyGrantPayload | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const record = payload as Record<string, unknown>
+  if (record.version !== 1 || typeof record.token !== 'string' || !/^[\x21-\x7e]+$/.test(record.token)) return undefined
+  if (record.origin !== origin) return undefined
+  const user = parseBuddyUser(record.user)
+  return user === undefined ? undefined : { version: 1, token: record.token, origin, user }
+}
+
+/**
+ * Trim and judge the sign-in form's two fields before any I/O.
+ * @param username - account field as typed.
+ * @param password - password field as typed.
+ * @returns the trimmed request, or undefined when either field is blank.
+ */
+export function readSignInRequest(username: string, password: string): { username: string; password: string } | undefined {
+  const account = username.trim()
+  return account === '' || password === '' ? undefined : { username: account, password }
+}
