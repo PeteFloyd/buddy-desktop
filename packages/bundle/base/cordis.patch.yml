@@ -569,11 +569,13 @@
       name: '@deepseek-ai/dsh-llm-deepseek-account'
       disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
 
-    # Buddy gateway session and the model route billed to it. The route carries
-    # the session token released by the account service; no upstream key exists
-    # on this client, so the gateway injects its own.
+    # Buddy gateway session and the model route billed to it, for the Desktop
+    # product only. The route carries the session token released by the account
+    # service; no upstream key exists on this client, so the gateway injects its own.
     - id: buddy-account
       name: '@deepseek-ai/dsh-buddy-account'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
 
     - id: llm-buddy-account
       name: '@deepseek-ai/dsh-llm-buddy-account'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"

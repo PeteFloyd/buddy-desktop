@@ -112,6 +112,7 @@ async function mount(authOrigin: string) {
   await provider
   cleanups.push(async () => { await provider.dispose(); await credentials.dispose() })
   return {
+    ctx,
     account: (): BuddyAccount => ctx.buddyAccount,
     /** Replace the service as a settings reload does; the stored grant survives. */
     remount: async (): Promise<BuddyAccount> => {
@@ -197,7 +198,7 @@ describe('buddy account session lifetime', () => {
     const f = await mount(script.origin)
     await f.account().signIn('demo', 'secret')
     const expired: string[] = []
-    f.account().ctx.on('buddy-account/session-expired', () => { expired.push('session-expired') })
+    f.ctx.on('buddy-account/session-expired', () => { expired.push('session-expired') })
 
     const credential = f.account().resolveRequestCredential()!
     await credential.reject()

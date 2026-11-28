@@ -98,7 +98,8 @@ describe.skipIf(!existsSync(builtHost))('built Desktop welcome flow', () => {
       ].join('\n')
       mkdirSync(paths.profile, { recursive: true })
       writeFileSync(join(paths.profile, 'cordis.patch.yml'), patch, 'utf8')
-      let backend: DesktopWelcomeBackend
+      // `restart()` assigns this before returning, so every use below is initialized.
+      let backend!: DesktopWelcomeBackend
       const restart = async (): Promise<void> => {
         await host?.stop()
         host = new DesktopHostProcess(process.execPath, project, paths.profile, undefined,
