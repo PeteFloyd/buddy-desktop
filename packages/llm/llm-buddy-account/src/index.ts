@@ -70,7 +70,7 @@ export interface BuddyAdapterOptions {
  * mid-response aborts the body read instead of letting the route keep talking.
  */
 export class BuddyAdapter extends LlmAdapter {
-  private listing: { readonly at: number; readonly models: readonly LlmModelInfo[] } | undefined
+  private listing: { readonly at: number; readonly generation: number; readonly models: readonly LlmModelInfo[] } | undefined
 
   /** @param options - credential release, route target, and catalog settings. */
   constructor(private readonly options: BuddyAdapterOptions) {
@@ -88,25 +88,26 @@ export class BuddyAdapter extends LlmAdapter {
    */
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     const { origin } = this.options.target()
-    const cached = this.listing
-    if (cached !== undefined && Date.now() - cached.at < this.options.modelsMaxAgeMs) return cached.models
     const credential = this.options.account()?.resolveRequestCredential()
     if (credential === undefined) {
       this.listing = undefined
       return []
     }
+    const cached = this.listing
+    if (cached !== undefined && cached.generation === credential.tokenGeneration
+      && Date.now() - cached.at < this.options.modelsMaxAgeMs) return cached.models
     try {
       const response = await fetch(new URL('/v1/models', origin), {
         headers: { ...credential.headers, ...attributionHeaders() },
         signal: AbortSignal.any([credential.revoked, AbortSignal.timeout(this.options.modelsTimeoutMs)]),
       })
-      if (response.status === 401) { await credential.reject(); return [] }
-      if (!response.ok) return cached?.models ?? []
+      if (response.status === 401) { this.listing = undefined; await credential.reject(); return [] }
+      if (!response.ok) return cached?.generation === credential.tokenGeneration ? cached.models : []
       const models = parseModelListing(await response.json().catch(() => undefined), provider)
-      this.listing = { at: Date.now(), models }
+      this.listing = { at: Date.now(), generation: credential.tokenGeneration, models }
       return models
     } catch {
-      return cached?.models ?? []
+      return cached?.generation === credential.tokenGeneration ? cached.models : []
     }
   }
 

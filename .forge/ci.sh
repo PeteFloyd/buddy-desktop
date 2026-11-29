@@ -8,7 +8,12 @@ echo "[fast-gate][deepseek-harness] node=$(node -v) pnpm=$(pnpm --version)"
 
 # Fast offline/hardlink dependency hydration from shared pnpm store
 if [[ ! -d node_modules ]]; then
-  pnpm install --frozen-lockfile --prefer-offline --ignore-scripts
+  PNPM_STORE_DIR="${PNPM_STORE_DIR:-$HOME/.local/share/pnpm/store}"
+  if [[ -d "$PNPM_STORE_DIR" ]]; then
+    pnpm install --frozen-lockfile --offline --ignore-scripts --store-dir "$PNPM_STORE_DIR"
+  else
+    pnpm install --frozen-lockfile --prefer-offline --ignore-scripts --store-dir "$PNPM_STORE_DIR"
+  fi
 fi
 
 # Collect only Phase 1 relevant fast unit/client tests that exist in this snapshot
@@ -30,6 +35,7 @@ if (( ${#TARGETS[@]} == 0 )); then
 fi
 
 echo "[fast-gate] targets: ${TARGETS[*]}"
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 pnpm exec vitest run "${TARGETS[@]}"
 
 ELAPSED=$(( $(date +%s) - START_TS ))

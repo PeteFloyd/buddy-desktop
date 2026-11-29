@@ -54,6 +54,14 @@ jobs:
             exit 1
           fi
 
+      - name: Write unsigned Windows package settings
+        shell: bash
+        run: |
+          printf '%s\n' \
+            'DSH_DESKTOP_APP_ID=com.deepseek.dsh' \
+            'DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3' \
+            > apps/desktop/.env.windows
+
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
 

@@ -91,7 +91,7 @@ async function gateway(): Promise<Gateway> {
 }
 
 /** Mount the account service and one adapter over it. */
-async function fixture(script: Gateway) {
+async function fixture(script: Gateway, modelsMaxAgeMs = 0) {
   const home = await mkdtemp(join(tmpdir(), 'dsh-llm-buddy-'))
   cleanups.push(() => rm(home, { recursive: true, force: true }))
   const ctx = new Context()
@@ -109,7 +109,7 @@ async function fixture(script: Gateway) {
     account: () => ctx.buddyAccount,
     target: () => ({ origin: script.origin, baseURL: `${script.origin}/v1` }),
     displayName: '山桥AI平台',
-    modelsMaxAgeMs: 0,
+    modelsMaxAgeMs,
     modelsTimeoutMs: 2_000,
   })
   return { ctx, account: ctx.buddyAccount, adapter, inFlight: () => inFlight }
@@ -181,6 +181,20 @@ describe('buddy model route', () => {
     await expect(collect(f.adapter.stream(options()))).rejects.toThrow('expired')
     expect(await f.account.getState()).toEqual({ status: 'signed_out', reason: 'session_expired' })
     expect(await f.adapter.listModels('buddy-account')).toEqual([])
+  })
+
+  it('does not reuse a cached catalog across sign-out or a newer login', async () => {
+    const script = await gateway()
+    const f = await fixture(script, 300_000)
+    await f.account.signIn('demo', 'secret')
+    expect(await f.adapter.listModels('buddy-account')).toHaveLength(1)
+
+    await f.account.signOut()
+    expect(await f.adapter.listModels('buddy-account')).toEqual([])
+
+    await f.account.signIn('demo', 'secret')
+    expect(await f.adapter.listModels('buddy-account')).toHaveLength(1)
+    expect(script.modelsCalls).toEqual(['Bearer tok-1', 'Bearer tok-1'])
   })
 
   it('ends an in-flight stream on sign-out and returns the task count to zero', async () => {

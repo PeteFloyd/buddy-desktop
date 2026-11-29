@@ -216,14 +216,10 @@ async function compileFixture(): Promise<{ script: string; css: string }> {
     import cardCss from ${source('ui-primitives/src/HoverCard.module.css')}
     import pillCss from ${source('ui-primitives/src/Pill.module.css')}
     import trajectoryCss from ${source('ui-trajectory/src/client/TrajectoryTable.module.css')}
-    import onboardingCss from ${source('ui-settings-account/src/client/DesktopOnboarding.module.css')}
     function Fixture() {
       const [checked, setChecked] = useState(false)
       const [open, setOpen] = useState(false)
       return <main style={{ padding: 40, display: 'grid', gap: 24, width: 420 }}>
-        <div data-onboarding-card className={onboardingCss.card}>
-          <label><input type="checkbox" aria-label="Onboarding purpose" />Purpose</label>
-        </div>
         <Switch label="Toggle" checked={checked} onChange={setChecked} />
         <button id="default-outline">Default browser outline</button>
         <button id="outline-none" aria-label="Outline disabled" style={{ outline: 'none' }}>No outline</button>

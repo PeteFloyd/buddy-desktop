@@ -45,6 +45,8 @@ const RECORD: CredentialKey = credentialKey('buddy-account', 'default')
 /** One sign-in generation's lifetime, ended by sign-out or its replacement. */
 interface Generation {
   readonly number: number
+  /** Lifecycle epoch at which this credential became active. */
+  readonly epoch: number
   readonly controller: AbortController
   readonly token: string
 }
@@ -312,7 +314,7 @@ export class BuddyAccount extends TypertRemoteService {
   private activate(grant: BuddyGrantPayload): void {
     this.generation?.controller.abort()
     const controller = new AbortController()
-    this.generation = { number: this.nextGeneration++, controller, token: grant.token }
+    this.generation = { number: this.nextGeneration++, epoch: this.epoch, controller, token: grant.token }
     this.state = { status: 'signed_in', user: grant.user }
     this.changed()
   }
@@ -324,10 +326,12 @@ export class BuddyAccount extends TypertRemoteService {
    * @param generation - generation whose credential the gateway rejected.
    */
   private async rejectGeneration(generation: number): Promise<void> {
-    if (this.closed || this.generation?.number !== generation) return
+    const current = this.generation
+    if (this.closed || current?.number !== generation || current.epoch !== this.epoch) return
     await this.ctx.credentials.deleteRecord(RECORD)
     // The deletion awaited above lets a newer sign-in replace the generation.
-    if (this.activeGeneration()?.number !== generation) return
+    const stillCurrent = this.activeGeneration()
+    if (stillCurrent?.number !== generation || stillCurrent.epoch !== this.epoch) return
     this.publishSignedOut('session_expired')
     this.ctx.emit('buddy-account/session-expired')
   }

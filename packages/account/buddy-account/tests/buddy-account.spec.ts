@@ -257,6 +257,26 @@ describe('buddy account session lifetime', () => {
     expect(await f.storedGrant()).toBeDefined()
   })
 
+  it('does not let an old rejection delete a grant before the newer generation activates', async () => {
+    const script = await gateway()
+    const f = await mount(script.origin)
+    await f.account().signIn('demo', 'secret')
+    const oldCredential = f.account().resolveRequestCredential()!
+    let delayedRejection: Promise<void> | undefined
+    const stop = f.ctx.on('credentials/record-updated', (key) => {
+      if (key === RECORD && delayedRejection === undefined) delayedRejection = oldCredential.reject()
+    })
+
+    await f.account().signIn('demo', 'secret')
+    stop()
+    await delayedRejection
+
+    expect(await f.storedGrant()).toEqual({
+      version: 1, token: 'tok-2', origin: script.origin, user: SESSION.user,
+    })
+    expect((await f.account().getState()).status).toBe('signed_in')
+  })
+
   it('reports running work so sign-out can ask before interrupting it', async () => {
     const script = await gateway()
     const f = await mount(script.origin)

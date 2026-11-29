@@ -387,7 +387,13 @@ async function main(): Promise<void> {
     return result.environment
   })
   let hostEnvironment: NodeJS.ProcessEnv = process.env
-  const prepareHostEnvironment = async (): Promise<void> => { hostEnvironment = await loginShell }
+  let packagedBuddyAuthOrigin: string | undefined
+  const prepareHostEnvironment = async (): Promise<void> => {
+    const selected = await loginShell
+    hostEnvironment = packagedBuddyAuthOrigin === undefined || selected.BUDDY_AUTH_ORIGIN !== undefined
+      ? selected
+      : { ...selected, BUDDY_AUTH_ORIGIN: packagedBuddyAuthOrigin }
+  }
   let quitting = false
   let startup: Promise<void> | undefined
   let workspaceRecovery: Promise<void> | undefined
@@ -675,6 +681,14 @@ async function main(): Promise<void> {
   }
 
   const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
+  if (app.isPackaged && process.env.BUDDY_AUTH_ORIGIN === undefined
+    && typeof manifest === 'object' && manifest !== null && 'dshBuddyAuthOrigin' in manifest
+    && typeof manifest.dshBuddyAuthOrigin === 'string' && manifest.dshBuddyAuthOrigin.trim() !== '') {
+    // Unsigned builds carry the deployment's gateway default in application metadata.
+    // The account service validates the origin before using it.
+    packagedBuddyAuthOrigin = manifest.dshBuddyAuthOrigin
+    process.env.BUDDY_AUTH_ORIGIN = packagedBuddyAuthOrigin
+  }
   const packagedChannel = desktopUpdateChannel(manifest)
   const channelSettings = new DesktopUpdateSettings(app.getPath('userData'), packagedChannel)
   const initialChannel = await channelSettings.load()
