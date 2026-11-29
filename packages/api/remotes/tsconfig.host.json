@@ -93,6 +93,9 @@
       "path": "../../account/deepseek-account"
     },
     {
+      "path": "../../account/buddy-account"
+    },
+    {
       "path": "../../web/web"
     }
   ]
