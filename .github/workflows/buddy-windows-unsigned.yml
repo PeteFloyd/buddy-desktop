@@ -34,9 +34,15 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
+      - name: Enforce LF line endings on Windows checkout
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.source_ref }}
+          clean: true
           fetch-depth: 0
       - uses: pnpm/action-setup@v5.0.0
         with:
@@ -76,6 +82,15 @@ jobs:
           DSH_DESKTOP_UNSIGNED: '1'
           BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
         run: pnpm run package:desktop:win:x64:unsigned
+
+      - name: Diagnose git status on packaging failure
+        if: failure()
+        shell: bash
+        run: |
+          echo "=== git status ==="
+          git status --porcelain=v1 --untracked-files=normal
+          echo "=== client-build-environment.json ==="
+          cat .dsh-build/client-build-environment.json 2>/dev/null || true
 
       - name: Upload the unsigned installer
         uses: actions/upload-artifact@v4
