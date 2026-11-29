@@ -11,7 +11,7 @@ on:
         type: string
         required: true
       buddy_auth_origin:
-        description: 'Buddy gateway origin the packaged app talks to (HTTPS, or HTTP on loopback)'
+        description: 'Buddy gateway origin the packaged app talks to (HTTPS, or HTTP on loopback / private RFC1918 LAN)'
         type: string
         default: 'http://127.0.0.1:8788'
         required: true

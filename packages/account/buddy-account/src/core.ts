@@ -16,10 +16,18 @@ const LOOPBACK_HOSTS: Readonly<Record<string, true>> = {
   localhost: true, '127.0.0.1': true, '[::1]': true,
 }
 
+function isPrivateIpv4(hostname: string): boolean {
+  const parts = hostname.split('.')
+  if (parts.length !== 4) return false
+  const octets = parts.map(p => (/^\d{1,3}$/u.test(p) ? Number(p) : -1))
+  if (octets.some(n => n < 0 || n > 255)) return false
+  const [a, b] = octets as [number, number, number, number]
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+}
+
 /**
  * Read the gateway origin a deployment configured, accepting HTTPS anywhere
- * and plain HTTP only on loopback: a session token must never cross a
- * cleartext non-loopback hop.
+ * and plain HTTP only on loopback or RFC1918 private LAN IPs.
  * @param raw - configured origin, or the empty string for the development default.
  * @returns the normalized origin without a trailing slash.
  * @throws Error naming the offending field when the value is not an acceptable origin.
@@ -32,10 +40,10 @@ export function resolveAuthOrigin(raw: string): string {
   } catch {
     throw new Error('buddy-account: authOrigin must be an absolute URL')
   }
-  const loopback = Object.hasOwn(LOOPBACK_HOSTS, url.hostname)
-  const secure = url.protocol === 'https:' || (url.protocol === 'http:' && loopback)
+  const localOrLan = Object.hasOwn(LOOPBACK_HOSTS, url.hostname) || isPrivateIpv4(url.hostname)
+  const secure = url.protocol === 'https:' || (url.protocol === 'http:' && localOrLan)
   if (!secure || url.username !== '' || url.password !== '' || url.pathname !== '/' || url.search !== '' || url.hash !== '') {
-    throw new Error('buddy-account: authOrigin must be an HTTPS origin, or HTTP on loopback, without credentials, path, query or fragment')
+    throw new Error('buddy-account: authOrigin must be an HTTPS origin, or HTTP on loopback/private LAN, without credentials, path, query or fragment')
   }
   return url.origin
 }

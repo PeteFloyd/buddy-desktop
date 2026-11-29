@@ -316,11 +316,15 @@ describe('buddy account session lifetime', () => {
 })
 
 describe('buddy account pure decisions', () => {
-  it('accepts HTTPS and loopback HTTP origins only', () => {
+  it('accepts HTTPS and loopback or RFC1918 private LAN HTTP origins only', () => {
     expect(resolveAuthOrigin('https://auth.example.com/')).toBe('https://auth.example.com')
     expect(resolveAuthOrigin('http://127.0.0.1:8788')).toBe('http://127.0.0.1:8788')
+    expect(resolveAuthOrigin('http://10.43.5.1:8787')).toBe('http://10.43.5.1:8787')
+    expect(resolveAuthOrigin('http://192.168.1.20:8787')).toBe('http://192.168.1.20:8787')
+    expect(resolveAuthOrigin('http://172.16.0.5:8787')).toBe('http://172.16.0.5:8787')
     expect(resolveAuthOrigin('')).toBe('http://127.0.0.1:8788')
     expect(() => resolveAuthOrigin('http://auth.example.com')).toThrow('authOrigin')
+    expect(() => resolveAuthOrigin('http://8.8.8.8:8787')).toThrow('authOrigin')
     expect(() => resolveAuthOrigin('https://auth.example.com/path')).toThrow('authOrigin')
     expect(() => resolveAuthOrigin('https://user:pw@auth.example.com')).toThrow('authOrigin')
   })
