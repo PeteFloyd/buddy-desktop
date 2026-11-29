@@ -212,7 +212,7 @@ jobs:
       - name: Retain packaging diagnostics
         continue-on-error: true
         if: always() && steps.checkout.outcome == 'success'
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7
         with:
           name: windows-package-logs-${{ github.run_id }}-${{ github.run_attempt }}
           include-hidden-files: true
@@ -268,7 +268,7 @@ jobs:
         run: node --import tsx apps/desktop/scripts/archive-desktop-ci.ts
       - name: Retain installers for the selected mode
         if: success()
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.DESKTOP_ARCHIVE_NAME }}
           path: ${{ steps.archive.outputs.path }}
