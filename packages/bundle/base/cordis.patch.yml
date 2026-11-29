@@ -117,8 +117,12 @@
     - id: authorization
       name: '@deepseek-ai/dsh-authorization'
 
+    # The Desktop product authenticates through its own Buddy gateway, so the
+    # DeepSeek Platform account is not mounted there; its client contribution
+    # would otherwise claim the launcher, onboarding, and platform-page slots.
     - id: deepseek-account
       name: '@deepseek-ai/dsh-deepseek-account'
+      disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
       config:
         desktopPlatform: !!js "ctx.get('profileContext')?.name === 'desktop' && ['darwin', 'win32'].includes(process.platform) ? process.platform : null"
 
@@ -560,5 +564,18 @@
     - id: llm-deepseek
       name: '@deepseek-ai/dsh-llm-deepseek-api-key'
 
+    # Its only credential source is the DeepSeek Platform account above.
     - id: llm-deepseek-account
       name: '@deepseek-ai/dsh-llm-deepseek-account'
+      disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
+
+    # Buddy gateway session and the model route billed to it, for the Desktop
+    # product only. The route carries the session token released by the account
+    # service; no upstream key exists on this client, so the gateway injects its own.
+    - id: buddy-account
+      name: '@deepseek-ai/dsh-buddy-account'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
+    - id: llm-buddy-account
+      name: '@deepseek-ai/dsh-llm-buddy-account'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"

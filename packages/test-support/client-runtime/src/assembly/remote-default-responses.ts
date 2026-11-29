@@ -46,6 +46,10 @@ export const remoteDefaultResponses: RemoteTable = {
     'account/getNotifications': ok(null),
     'account/getNotificationContent': ok(null),
     'account/reportNotificationEvent': ok(true),
+    // ui-settings-account Buddy branch reads these for the Desktop account bar.
+    'buddyAccount/getState': ok({ status: 'signed_out', reason: 'initial' }),
+    'buddyAccount/hasRunningAccountTasks': ok(false),
+    'buddyAccount/signOut': ok({ status: 'signed_out', reason: 'manual_logout' }),
   },
   // Stream endpoints the roster opens later than boot; declared so a spec that forgets the script gets a stream miss.
   streams: [
@@ -58,6 +62,8 @@ export const remoteDefaultResponses: RemoteTable = {
     'session/control': openStream([{ type: 'baseline', value: { projections: {} } }]),
     // ui-settings-account shares the account snapshot across settings and the sidebar menu.
     'account/watch': openStream([{ type: 'snapshot', state: { status: 'signed-out', attempt: null, links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' } } }]),
+    // ui-settings-account Buddy branch subscribes to the Desktop session the same way.
+    'buddyAccount/watchState': openStream([{ status: 'signed_out', reason: 'initial' }]),
     // api-workspace-controller client `apply`: the follow stream's opening baseline, then open.
     'workspace/follow': openStream([{ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }]),
     // api-remote-access client `mountAccess`: the owner's access snapshot, then open.

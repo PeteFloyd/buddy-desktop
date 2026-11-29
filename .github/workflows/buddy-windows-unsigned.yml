@@ -1,0 +1,88 @@
+name: Buddy Desktop · Windows · Unsigned
+
+# Unsigned Windows packaging on GitHub-hosted windows-latest: no self-hosted
+# runner, no EV hardware token, no updater feed. The artifact proves the build
+# path compiles and packages; it is not a distributable release.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Source branch to package'
+        type: string
+        required: true
+      buddy_auth_origin:
+        description: 'Buddy gateway origin the packaged app talks to (HTTPS, or HTTP on loopback)'
+        type: string
+        default: 'http://127.0.0.1:8788'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: buddy-windows-unsigned
+  cancel-in-progress: false
+
+env:
+  PRIMARY_NODE_VERSION: '^24.22.3'
+  # CI runs must never report to the production telemetry endpoint baked into apps/cli/cordis.yml.
+  DSH_TELEMETRY_DISABLED: '1'
+
+jobs:
+  package:
+    name: Package unsigned .exe
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+
+      - name: Validate the requested source ref
+        shell: bash
+        run: |
+          branch=$(git rev-parse --abbrev-ref HEAD)
+          if [ "$branch" = "HEAD" ] || [ "$branch" != "${{ inputs.source_ref }}" ]; then
+            echo "Select a branch in this repository, not a SHA or PR ref" >&2
+            exit 1
+          fi
+
+      - name: Write unsigned Windows package settings
+        shell: bash
+        run: |
+          printf '%s\n' \
+            'DSH_DESKTOP_APP_ID=com.deepseek.dsh' \
+            'DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3' \
+            > apps/desktop/.env.windows
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate the unsigned Windows configuration and toolchain
+        env:
+          DSH_DESKTOP_UNSIGNED: '1'
+          BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
+        run: pnpm run package:desktop:win:x64:unsigned --check
+
+      - name: Package the unsigned .exe
+        env:
+          DSH_DESKTOP_UNSIGNED: '1'
+          BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
+        run: pnpm run package:desktop:win:x64:unsigned
+
+      - name: Upload the unsigned installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: buddy-desktop-windows-unsigned
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/*.exe
+          compression-level: 0

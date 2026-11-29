@@ -1,13 +1,13 @@
-import type { ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
 /** Native welcome operations using the shared Web authentication and RPC APIs. */
 
+import type { ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
+import type { BuddyAccountState, BuddySignInErrorCode } from '@deepseek-ai/dsh-buddy-account/types'
 import { randomUUID } from 'node:crypto'
 import { desktopAccountBackend, type DesktopAccountBackend } from './account-backend.ts'
 
 /** Metadata needed before the native entry or workspace becomes visible. */
 export interface WelcomeState {
   readonly loggedIn: boolean
-  readonly hasApiKey: boolean
   readonly writable: boolean
   readonly localePreference: string | null
   /** Effective Host theme preference; absent or invalid optional theme settings use system appearance. */
@@ -21,19 +21,28 @@ export interface DesktopWelcomeBackend {
   readonly account: DesktopAccountBackend
   /** @param event - desktop-owned fields. @returns after local Host intake. */
   report(event: ProductEvent): Promise<void>
-  /** @returns Configured-key presence and the shared language and theme preferences, without credential values. */
+  /** @returns account presence and the shared language and theme preferences, without credential values. */
   read(): Promise<WelcomeState>
   /** @returns The saved UI language without account or provider requests. */
   readLocalePreference(): Promise<string | null>
   /**
-   * @param apiKey - User-entered official provider key.
-   * @returns A safe write outcome without provider diagnostics.
+   * Submit one password sign-in through the Host's account service.
+   * @param username - account identifier as typed.
+   * @param password - password as typed; the Host never returns it.
+   * @returns the signed-in state, or the failure code the form renders.
    */
-  save(apiKey: string): Promise<{ ok: boolean }>
+  signIn(username: string, password: string): Promise<
+    { readonly ok: true; readonly state: BuddyAccountState } | { readonly ok: false; readonly errorCode: BuddySignInErrorCode }
+  >
 }
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Read one failed attempt's safe error code, defaulting to a connection failure. */
+function failureCode(state: BuddyAccountState): BuddySignInErrorCode {
+  return state.status === 'sign_in_failed' ? state.errorCode : 'NETWORK_ERROR'
 }
 
 /**
@@ -41,7 +50,7 @@ function record(value: unknown): value is Record<string, unknown> {
  * @param hostUrl - URL of the running Desktop Host; only its origin is used.
  * @param cookie - Desktop-private authentication header for this owned Host.
  * @param send - HTTP client for Host requests.
- * @returns metadata reads and write-only credential operations over standard RPC.
+ * @returns metadata reads and the sign-in operations over standard RPC.
  */
 export function connectDesktopWelcome(
   hostUrl: string,
@@ -69,90 +78,51 @@ export function connectDesktopWelcome(
     return envelope.result.value
   }
   const account = desktopAccountBackend(origin, invoke, cookie)
-  const settingsAndReference = async () => {
+  /** One preferences read: the language and theme live in the settings namespaces. */
+  const preferences = async (): Promise<{ localePreference: string | null; themePreference: WelcomeState['themePreference'] }> => {
     const settings = await invoke({ namespace: 'settings', method: 'describe', args: {} })
     if (!record(settings) || !Array.isArray(settings.namespaces)) throw new Error('desktop welcome: missing settings namespaces')
-    const official: unknown = settings.namespaces.find((item: unknown) => record(item) && item.ns === 'llm-deepseek')
-    if (official === undefined) return { settings: { namespaces: settings.namespaces }, ref: undefined }
-    if (!record(official) || !record(official.value) || typeof official.value.apiKeyEnv !== 'string') {
-      throw new Error('desktop welcome: missing official DeepSeek credential reference')
+    const namespaces: unknown[] = settings.namespaces
+    const namespace = (name: string): Record<string, unknown> | undefined => {
+      const found = namespaces.find((item): item is Record<string, unknown> => record(item) && item.ns === name)
+      return found
     }
-    return { settings: { namespaces: settings.namespaces }, ref: official.value.apiKeyEnv }
-  }
-  const localePreference = (namespaces: unknown[]): string | null => {
-    const locale: unknown = namespaces.find((item: unknown) => record(item) && item.ns === 'locale')
+    const locale = namespace('locale')
     if (!record(locale) || !record(locale.value)
       || (locale.value.preference !== undefined && typeof locale.value.preference !== 'string')) {
       throw new Error('desktop welcome: invalid locale preference')
     }
-    return locale.value.preference ?? null
-  }
-  const themePreference = (namespaces: unknown[]): WelcomeState['themePreference'] => {
-    const theme = namespaces.find(item => record(item) && item.ns === 'ui-theme')
-    if (theme === undefined) return 'system'
-    const preference = record(theme) && record(theme.value) ? theme.value.preference : undefined
-    if (preference === 'light' || preference === 'dark' || preference === 'system') return preference
-    console.warn('desktop appearance: invalid Host theme preference; using system appearance')
-    return 'system'
-  }
-  const read = async (): Promise<WelcomeState> => {
-    const { settings, ref } = await settingsAndReference()
-    const providers = await invoke({ namespace: 'llm', method: 'listConfigurableProviders', args: {} })
-    if (!Array.isArray(providers)) throw new Error('desktop welcome: invalid provider directory')
-    const namespaces = settings.namespaces
-    const refs = providers.flatMap((provider: unknown) => {
-      if (!record(provider) || typeof provider.settingsNs !== 'string' || !Array.isArray(provider.settingsPath)) {
-        throw new Error('desktop welcome: invalid provider settings address')
-      }
-      const namespace: unknown = namespaces.find((item: unknown) => record(item) && item.ns === provider.settingsNs)
-      let value: unknown = record(namespace) ? namespace.value : undefined
-      for (const key of provider.settingsPath as unknown[]) {
-        if (typeof key !== 'string') throw new Error('desktop welcome: invalid provider settings path')
-        value = record(value) ? value[key] : undefined
-      }
-      return record(value) && typeof value.apiKeyEnv === 'string' ? [value.apiKeyEnv] : []
-    })
-    const unique = [...new Set([...(ref === undefined ? [] : [ref]), ...refs])]
-    const states: Record<string, unknown> = {}
-    // credentials.describe accepts at most 64 references per request.
-    for (let offset = 0; offset < unique.length; offset += 64) {
-      const batch = await invoke({ namespace: 'credentials', method: 'describe', args: { refs: unique.slice(offset, offset + 64) } })
-      if (!record(batch)) throw new Error('desktop welcome: invalid credential metadata')
-      Object.assign(states, batch)
+    const theme = namespace('ui-theme')
+    let themePreference: WelcomeState['themePreference'] = 'system'
+    if (theme !== undefined) {
+      const preference = record(theme.value) ? theme.value.preference : undefined
+      if (preference === 'light' || preference === 'dark' || preference === 'system') themePreference = preference
+      else console.warn('desktop appearance: invalid Host theme preference; using system appearance')
     }
-    if (ref !== undefined && !record(states[ref])) throw new Error('desktop welcome: missing credential metadata')
-    return {
-      loggedIn: (await account.state()).status === 'credential-stored',
-      hasApiKey: Object.values(states).some(value => record(value) && value.configured === true),
-      writable: ref !== undefined && record(states[ref]) && states[ref].writable === true,
-      localePreference: localePreference(namespaces),
-      themePreference: themePreference(namespaces),
-    }
+    return { localePreference: typeof locale.value.preference === 'string' ? locale.value.preference : null, themePreference }
   }
   return {
     account,
-    read,
+    async read() {
+      const [{ localePreference, themePreference }, state] = await Promise.all([preferences(), account.state()])
+      return { loggedIn: state.status === 'signed_in', writable: true, localePreference, themePreference }
+    },
     async analyticsEnabled() {
       const enabled = await invoke({ namespace: 'productAnalytics', method: 'enabled', args: {} }, AbortSignal.timeout(1000))
       if (typeof enabled !== 'boolean') throw new Error('desktop analytics: invalid collection policy')
       return enabled
     },
     async report(event) { await invoke({ namespace: 'productAnalytics', method: 'report', args: { event } }, AbortSignal.timeout(1000)) },
-    async readLocalePreference() {
-      const settings = await invoke({ namespace: 'settings', method: 'describe', args: {} })
-      if (!record(settings) || !Array.isArray(settings.namespaces)) throw new Error('desktop welcome: missing settings namespaces')
-      return localePreference(settings.namespaces)
-    },
-    async save(apiKey) {
-      if (!/^[\x21-\x7e]+$/.test(apiKey)) return { ok: false }
+    async readLocalePreference() { return (await preferences()).localePreference },
+    async signIn(username, password) {
       try {
-        const { ref } = await settingsAndReference()
-        if (ref === undefined) return { ok: false }
-        await invoke({ namespace: 'credentials', method: 'set', args: { ref, value: apiKey } })
-        return { ok: true }
+        const state = await invoke({ namespace: 'buddyAccount', method: 'signIn', args: { username, password } })
+        const view = state as BuddyAccountState
+        if (!record(view) || typeof view.status !== 'string') throw new Error('desktop welcome: invalid account state')
+        return view.status === 'signed_in' ? { ok: true, state: view } : { ok: false, errorCode: failureCode(view) }
       } catch {
-        // Provider diagnostics may contain credentials; the native form owns failure copy.
-        return { ok: false }
+        // The sign-in form owns its copy; a transport failure reaches it as a connection problem.
+        return { ok: false, errorCode: 'NETWORK_ERROR' }
       }
     },
   }

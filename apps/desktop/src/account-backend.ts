@@ -2,76 +2,65 @@
 import { randomUUID } from 'node:crypto'
 import WebSocket from 'ws'
 import { parseRemoteStreamServerMessage, REMOTE_STREAM_MUX_PATH } from '@deepseek-ai/dsh-api-gateway/stream-protocol'
-import type { AccountClientMetadata, AccountView, SignInAttemptId } from '@deepseek-ai/dsh-deepseek-account/types'
+import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
 
 /** Authenticated unary caller shared with native onboarding. */
 export type AccountInvoke = (request: { namespace: string; method: string; args: Record<string, unknown> }) => Promise<unknown>
 
-/** Decode the UI-safe state received across HTTP or WebSocket. @param value - wire value. @returns account projection. */
-export function accountView(value: unknown): AccountView {
-  if (typeof value !== 'object' || value === null || !('status' in value)
-    || !['signed-out', 'credential-stored'].includes(String(value.status)) || !('attempt' in value)) {
-    throw new Error('desktop account: invalid state')
-  }
-  if (!('links' in value) || typeof value.links !== 'object' || value.links === null
-    || !('usageUrl' in value.links) || typeof value.links.usageUrl !== 'string'
-    || !('topUpUrl' in value.links) || typeof value.links.topUpUrl !== 'string') {
-    throw new Error('desktop account: invalid platform links')
-  }
-  validateBrowserDestination(value.links.usageUrl)
-  validateBrowserDestination(value.links.topUpUrl)
-  const attempt = value.attempt
-  if (attempt !== null && (typeof attempt !== 'object' || !('id' in attempt) || typeof attempt.id !== 'string'
-    || !('phase' in attempt) || !['initializing', 'waiting-browser', 'exchanging', 'committing', 'succeeded', 'cancelled', 'expired', 'failed'].includes(String(attempt.phase))
-    || ('authorizeUrl' in attempt && typeof attempt.authorizeUrl !== 'string')
-    || ('expiresAt' in attempt && (typeof attempt.expiresAt !== 'number' || !Number.isFinite(attempt.expiresAt)))
-    || ('errorCode' in attempt && !['no-response', 'network', 'protocol', 'expired', 'storage'].includes(String(attempt.errorCode))))) {
-    throw new Error('desktop account: invalid attempt')
-  }
-  if (attempt !== null && 'authorizeUrl' in attempt) {
-    validateBrowserDestination(String(attempt.authorizeUrl))
-  }
-  const parsed = value as AccountView
-  return {
-    status: parsed.status,
-    links: { usageUrl: parsed.links.usageUrl, topUpUrl: parsed.links.topUpUrl },
-    attempt: parsed.attempt === null ? null : {
-      id: parsed.attempt.id, phase: parsed.attempt.phase,
-      ...parsed.attempt.authorizeUrl === undefined ? {} : { authorizeUrl: parsed.attempt.authorizeUrl },
-      ...parsed.attempt.expiresAt === undefined ? {} : { expiresAt: parsed.attempt.expiresAt },
-      ...parsed.attempt.errorCode === undefined ? {} : { errorCode: parsed.attempt.errorCode },
-    },
-  }
-}
-
-/** Only HTTP loopback or HTTPS destinations can leave the native app. */
-function validateBrowserDestination(value: string): void {
-  const url = new URL(value)
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-  if (url.username || url.password || !(url.protocol === 'https:' || (loopback && url.protocol === 'http:'))) {
-    throw new Error('desktop account: invalid browser destination')
+/**
+ * Narrow one wire value to an account state this build understands.
+ * @param value - decoded state from HTTP or WebSocket.
+ * @returns the account state.
+ * @throws Error when the payload is not a state this client can render.
+ */
+export function accountState(value: unknown): BuddyAccountState {
+  if (typeof value !== 'object' || value === null || !('status' in value)) throw new Error('desktop account: invalid state')
+  switch (value.status) {
+    case 'signed_out': {
+      const reason = 'reason' in value ? value.reason : undefined
+      if (reason !== 'initial' && reason !== 'manual_logout' && reason !== 'session_expired') {
+        throw new Error('desktop account: invalid signed-out reason')
+      }
+      return { status: 'signed_out', reason }
+    }
+    case 'signing_in': {
+      if (!('username' in value) || typeof value.username !== 'string') throw new Error('desktop account: invalid signing-in state')
+      return { status: 'signing_in', username: value.username }
+    }
+    case 'sign_in_failed': {
+      const code = 'errorCode' in value ? value.errorCode : undefined
+      if (!('username' in value) || typeof value.username !== 'string'
+        || (code !== 'INVALID_CREDENTIALS' && code !== 'ACCOUNT_DISABLED' && code !== 'NETWORK_ERROR')) {
+        throw new Error('desktop account: invalid failure state')
+      }
+      return { status: 'sign_in_failed', username: value.username, errorCode: code }
+    }
+    case 'signed_in': {
+      const user = 'user' in value ? value.user : undefined
+      if (typeof user !== 'object' || user === null || !('id' in user) || typeof user.id !== 'string'
+        || !('username' in user) || typeof user.username !== 'string' || user.username === ''
+        || !('displayName' in user) || typeof user.displayName !== 'string' || user.displayName === '') {
+        throw new Error('desktop account: invalid signed-in user')
+      }
+      return { status: 'signed_in', user: { id: user.id, username: user.username, displayName: user.displayName } }
+    }
+    default: throw new Error('desktop account: unknown account status')
   }
 }
 
 /** Native account operations and explicitly owned stream lifetime. */
 export interface DesktopAccountBackend {
   /** @returns current account snapshot. */
-  state(): Promise<AccountView>
-  /** @param client - this window's identity and current language. @returns new or already-running login attempt. */
-  start(client: AccountClientMetadata): Promise<AccountView>
-  /** @param id - attempt to cancel. @returns cancellation or completed commit state. */
-  cancel(id: SignInAttemptId): Promise<AccountView>
-  /** @param client - this window's identity. @returns state after local sign-out. */
-  signOut(client: AccountClientMetadata): Promise<AccountView>
+  state(): Promise<BuddyAccountState>
   /**
    * @param listener - state recipient.
    * @param failed - stream failure recipient.
-   * @param expired - live credential-expiry recipient.
+   * @param expired - live session-expiry recipient.
    * @param onAnalyticsEnabledChanged - optional Desktop collection-policy recipient; disconnected streams publish false.
    * @returns stream disposer.
    */
   watch(
-    listener: (state: AccountView) => void, failed: () => void, expired: () => void,
+    listener: (state: BuddyAccountState) => void, failed: () => void, expired: () => void,
     onAnalyticsEnabledChanged?: (enabled: boolean) => void,
   ): () => void
 }
@@ -84,12 +73,10 @@ export interface DesktopAccountBackend {
  * @returns account operations; watch callers own their subscriptions.
  */
 export function desktopAccountBackend(origin: string, invoke: AccountInvoke, cookie: string): DesktopAccountBackend {
-  const call = async (method: string, args: Record<string, unknown> = {}): Promise<AccountView> =>
-    accountView(await invoke({ namespace: 'account', method, args }))
   return {
-    state: () => call('getState'),
-    start: client => call('startSignIn', { client, callbackOrigin: new URL(origin).origin, loginSource: 'desktop' }),
-    cancel: attemptId => call('cancelSignIn', { attemptId }), signOut: client => call('signOut', { client }),
+    async state() {
+      return accountState(await invoke({ namespace: 'buddyAccount', method: 'getState', args: {} }))
+    },
     watch(listener, failed, expired, onAnalyticsEnabledChanged) {
       let closed = false
       let socket: WebSocket | undefined
@@ -103,8 +90,8 @@ export function desktopAccountBackend(origin: string, invoke: AccountInvoke, coo
         socket = new WebSocket(url, { headers: { cookie, origin }, maxPayload: 65_536 })
         socket.on('open', () => {
           if (onAnalyticsEnabledChanged !== undefined) socket?.send(JSON.stringify({ type: 'open', streamId: analyticsPolicyStreamId, endpoint: 'productAnalytics/watchPolicy', payload: { args: {} } }))
-          socket?.send(JSON.stringify({ type: 'open', streamId: expiryStreamId, endpoint: 'account/watchExpiry', payload: { args: {} } }))
-          socket?.send(JSON.stringify({ type: 'open', streamId, endpoint: 'account/watch', payload: { args: {} } }))
+          socket?.send(JSON.stringify({ type: 'open', streamId: expiryStreamId, endpoint: 'buddyAccount/watchState', payload: { args: {} } }))
+          socket?.send(JSON.stringify({ type: 'open', streamId, endpoint: 'buddyAccount/watchState', payload: { args: {} } }))
         })
         socket.on('message', (data) => {
           try {
@@ -115,17 +102,12 @@ export function desktopAccountBackend(origin: string, invoke: AccountInvoke, coo
               else onAnalyticsEnabledChanged?.(false)
               return
             }
-            if (frame.streamId === expiryStreamId && frame.type === 'item' && frame.value === 'session-expired') { expired(); return }
-            if (frame.streamId !== streamId) throw new Error('desktop account: unexpected stream')
-            if (frame.type === 'item') {
-              const update = frame.value
-              if (typeof update !== 'object' || update === null || !('type' in update)
-                || (update.type !== 'snapshot' && update.type !== 'credentials-changed') || !('state' in update)) {
-                throw new Error('desktop account: invalid stream update')
-              }
-              listener(accountView(update.state))
-            }
-            else socket?.close()
+            if (frame.streamId !== streamId && frame.streamId !== expiryStreamId) throw new Error('desktop account: unexpected stream')
+            if (frame.type !== 'item') { socket?.close(); return }
+            const state = accountState(frame.value)
+            listener(state)
+            // The expiry stream carries the same states; an expired session is the only one that changes the window.
+            if (state.status === 'signed_out' && state.reason === 'session_expired') expired()
           } catch { socket?.close() }
         })
         socket.on('error', () => { socket?.close() })

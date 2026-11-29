@@ -1,6 +1,5 @@
 /** Account settings registration and reconnecting Remote subscription. */
 import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
-import type { TranscriptViewMode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -11,25 +10,21 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-api-remote-access/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { AccountUpdate, AccountDetails } from '@deepseek-ai/dsh-deepseek-account/types'
-import type { OnboardingChange } from './onboarding-contract.ts'
-import type { PlatformBridge } from './PlatformOverlay.tsx'
+import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
+import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
 import { ContactConfig, CONTACT_CONFIG_GLOBAL } from '../contact-config.ts'
 import { contactUrl } from './contact-url.ts'
 import { authorizeUrlWithTheme } from './authorize-url.ts'
 import { BrowserLogin } from './browser-login.ts'
 import { AccountOnboarding } from './AccountOnboarding.tsx'
-import { AccountPlatformHost, type AccountPlatformHostInjected } from './AccountPlatformHost.tsx'
 import { AccountMenu } from './AccountMenu.tsx'
+import { BuddyAccountMenu, type BuddyAccountInjected } from './BuddyAccountMenu.tsx'
 import { AccountNotices } from './AccountNotices.tsx'
 import { createPlatformPages, type PlatformPages } from './platform-pages.ts'
 import { AccountSection, type AccountSnapshot, type AccountSectionInjected } from './AccountSection.tsx'
 import { accountClientMetadata } from './client-metadata.ts'
 import { en, ja, es, fr, de, ru, pt, zh, type AccountKey } from './locales.ts'
 import { AccountQuotaNotice, type AccountQuotaNoticeInjected } from './AccountQuotaNotice.tsx'
-import { DESKTOP_ONBOARDING_NAMESPACE, type OnboardingSettings } from '../onboarding-settings.ts'
-import { DesktopOnboardingController } from './onboarding-state.ts'
-import { DesktopOnboardingEntry, type DesktopOnboardingInjected } from './DesktopOnboardingEntry.tsx'
-import { readOnboardingApiKeyPresence } from './onboarding-credentials.ts'
 import { refreshAfterReturn } from './account-refresh.ts'
 import { AccountAvatarLoader } from './account-avatar.ts'
 export type { AccountSectionInjected, AccountSectionProps } from './AccountSection.tsx'
@@ -42,17 +37,100 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap { 'settings.account': AccountKey }
 }
 
-/** Services required by account settings. */
-export const inject = ['slots', 'locale', 'remote', 'remote.account', 'remote.session', 'theme', 'configForms', 'remoteAccess']
+/**
+ * Project one Buddy state onto the Platform account projection the shared
+ * account UI seam already speaks, so extensions that only ask "is an account
+ * signed in" keep working without knowing which gateway issued it.
+ * @param state - latest Buddy account state.
+ * @returns the equivalent Platform view.
+ */
+function buddyView(state: BuddyAccountState): AccountView {
+  return state.status === 'signed_in'
+    ? { status: 'credential-stored', attempt: null, links: { usageUrl: '', topUpUrl: '' } }
+    : { status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' } }
+}
+
+/**
+ * Desktop product branch: the workspace account bar reads the Buddy session,
+ * whose Remote namespaces are mounted by the Client Remote assembly. The
+ * DeepSeek Platform surfaces above (onboarding, platform pages, quota notices,
+ * the settings section, and the Platform launcher) do not exist here.
+ * @param ctx - Desktop client context with slots, locale, and the Buddy Remote namespace.
+ */
+function applyBuddyDesktop(ctx: Context): void {
+  const client = (locale: string) => accountClientMetadata(locale, process.env.DSH_CLIENT_VERSION)
+  const stop = ctx.remote.$stream<BuddyAccountState>({
+    name: 'buddyAccount', open: signal => ctx.remote.buddyAccount.watchState(signal),
+    ended: () => new Error('buddy account stream ended'),
+    carrierFailed: () => undefined,
+  })
+  ctx.effect(() => () => stop.dispose(), 'buddy-account: state stream')
+  let snapshot: BuddyAccountState = { status: 'signed_out', reason: 'initial' }
+  const listeners = new Set<() => void>()
+  const publish = (state: BuddyAccountState): void => {
+    snapshot = state
+    for (const listener of listeners) listener()
+  }
+  void (async () => {
+    for await (const frame of stop) {
+      publish(frame.value)
+      frame.accept()
+    }
+  })().catch(() => undefined)
+  // The notification extension composes against this seam in every product, so a
+  // Buddy session publishes the same two facts: presence and this client's identity.
+  ctx.provide('accountUi', {
+    getSnapshot: () => ({ view: buddyView(snapshot), failed: false }),
+    clientMetadata: client,
+  })
+  const injected = (): BuddyAccountInjected => ({
+    hooks: {
+      account: {
+        getSnapshot: () => snapshot,
+        subscribe: (listener: () => void) => {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+      },
+    },
+    async hasRunningAccountTasks() {
+      const result = await ctx.remote.buddyAccount.hasRunningAccountTasks()
+      if (!result.ok) throw new Error('buddy account task query failed')
+      return result.value
+    },
+    async signOut() {
+      const result = await ctx.remote.buddyAccount.signOut()
+      if (!result.ok) throw new Error('buddy account sign-out failed')
+    },
+    showSignIn() { /* the Desktop main process reopens its welcome window from the account stream */ },
+  })
+  ctx.remoteAccess.whenAccess('buddyAccount/watchState',
+    () => ctx.slots.inject('settings.launcher', () => ctx.slots.register({
+      name: 'settings.launcher', locale: 'settings.account', inject: injected,
+    }, BuddyAccountMenu)))
+}
+
+/**
+ * Services required by account settings. `remote.buddyAccount` is the Buddy
+ * session namespace the Desktop product authenticates with; the DeepSeek
+ * Platform namespaces stay because the Web product still signs in there.
+ */
+export const inject = ['slots', 'locale', 'remote', 'remote.account', 'remote.buddyAccount', 'remote.session', 'theme', 'configForms', 'remoteAccess']
 /** Register account UI in Desktop and plain Web clients. @param ctx - client plugin context. */
 export function apply(ctx: Context): void {
-  const desktop = 'dshDesktop' in globalThis
   ctx.effect(() => ctx.locale.register('settings.account', { en, zh, ja, es, fr, de, ru, pt }), 'account: dictionaries')
+  // The Desktop product authenticates through its own Buddy gateway, so its client
+  // contribution is the workspace account bar below; everything after it is the
+  // Web product's DeepSeek Platform sign-in.
+  if ('dshDesktop' in globalThis) {
+    applyBuddyDesktop(ctx)
+    return
+  }
   const t = ctx.locale.bind('settings.account')
   const page = globalThis as Partial<Record<typeof CONTACT_CONFIG_GLOBAL, unknown>>
   const config = ContactConfig(page[CONTACT_CONFIG_GLOBAL] ?? {})
   let snapshot: AccountSnapshot = {
-    view: undefined, details: undefined, avatar: undefined, failed: false, loginVisible: false, desktopOnboardingVisible: desktop,
+    view: undefined, details: undefined, avatar: undefined, failed: false, loginVisible: false,
   }
   // Desktop main opens the authorization page natively; a plain browser opens it in a tab it owns.
   const browser = new BrowserLogin(url => authorizeUrlWithTheme(url, ctx.theme.getTheme().active.colorScheme))
@@ -155,10 +233,7 @@ export function apply(ctx: Context): void {
       }
     })
   })
-  const nativePlatform = (globalThis as typeof globalThis & { dshPlatform?: PlatformBridge }).dshPlatform
-  // One request channel for the single native Platform view. It always exists
-  // so every entry can observe whether a page is showing; only a native bridge
-  // lets an entry request one.
+  // One request channel for the single native Platform view.
   const platformPages = createPlatformPages()
   ctx.effect(() => () => { platformPages.dispose() }, 'account: platform page request')
   // Extensions share explicit refreshes; profile and wallet reads remain coalesced.
@@ -182,7 +257,7 @@ export function apply(ctx: Context): void {
     avatarFailed: (value) => { avatar.failed(value) },
     subscribeSessionExpired: listener => ctx.remote.$on('deepseek-account/session-expired', listener),
     subscribeModelSignInRequired: listener => ctx.remote.$on('deepseek-account/model-sign-in-required', listener),
-    ...nativePlatform === undefined ? {} : { openPlatformPage: platformPageOpener(refreshAccount) },
+    openPlatformPage: platformPageOpener(refreshAccount),
     refreshAccount,
     contactUs() {
       // Sample the account, build and environment before awaiting native information, so
@@ -227,19 +302,14 @@ export function apply(ctx: Context): void {
     },
     async start() {
       publish({ ...snapshot, loginVisible: true, loginFailed: false })
-      const transport = (globalThis as typeof globalThis & {
-        __DSH_TRANSPORT__?: { streamBaseUrl?: string }
-      }).__DSH_TRANSPORT__
       const request = async () => {
         const result = await ctx.remote.account.startSignIn(client(ctx.locale.getSnapshot().active),
-          desktop && transport?.streamBaseUrl !== undefined ? new URL(transport.streamBaseUrl).origin : window.location.origin,
-          desktop ? 'desktop' : 'web')
+          window.location.origin, 'web')
         if (!result.ok) throw new Error('account start failed')
         return result.value
       }
       try {
-        if (desktop) await request()
-        else await browser.start(request, () => snapshot.view)
+        await browser.start(request, () => snapshot.view)
       } catch (error) {
         publish({ ...snapshot, loginFailed: true })
         throw error
@@ -257,41 +327,6 @@ export function apply(ctx: Context): void {
       throw result.error
     },
   }
-  if (desktop) {
-    const controller = new DesktopOnboardingController(
-      ctx.configForms.get<OnboardingSettings>(DESKTOP_ONBOARDING_NAMESPACE),
-      ctx.configForms.get<{ transcriptView?: TranscriptViewMode | null; performanceUsage: 'compact' | 'detailed' }>('ui-chat'),
-      enabled => ctx.configForms.developerTools.setEnabled(enabled),
-      operations.hooks.account,
-      readOnboardingApiKeyPresence,
-      ctx.configForms.describe(),
-    )
-    ctx.effect(() => () => { controller.dispose() }, 'account: desktop onboarding lifetime')
-    ctx.effect(() => {
-      const refreshCredentials = () => { controller.invalidateCredentials() }
-      const disposers = [
-        ctx.remote.$on('credentials/reference-updated', refreshCredentials),
-        ctx.remote.$on('llm/adapters-updated', refreshCredentials),
-        ctx.configForms.describe().subscribe(refreshCredentials),
-      ]
-      return () => { for (const dispose of disposers) dispose() }
-    }, 'account: desktop credential readiness')
-    ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-      name: 'shell.overlay', id: 'desktop-onboarding', locale: 'settings.account',
-      inject: (): DesktopOnboardingInjected => ({
-        hooks: { account: operations.hooks.account, onboarding: controller.state },
-        setVisible: (visible: boolean) => {
-          if (snapshot.desktopOnboardingVisible !== visible) publish({ ...snapshot, desktopOnboardingVisible: visible })
-        },
-        // Onboarding's recharge return re-reads profile and balance only.
-        ...nativePlatform === undefined ? {} : { openPlatformPage: platformPageOpener(refresh) },
-        update: (change: OnboardingChange) => controller.update(change),
-        complete: (reason: 'completed' | 'skipped') => controller.complete(reason),
-        retry: () => controller.retry(),
-        track: (name, attributes) => ctx.get('productAnalytics')?.track(name, attributes),
-      }),
-    }, DesktopOnboardingEntry))
-  }
   ctx.remoteAccess.whenAccess('account/watch', () => ctx.slots.inject('settings.models.sign-in', () => ctx.slots.register({
     name: 'settings.models.sign-in', locale: 'settings.account', inject: () => operations,
   }, AccountOnboarding)))
@@ -300,18 +335,9 @@ export function apply(ctx: Context): void {
     select: owner => owner.code === 'ACCOUNT_QUOTA' ? owner : null,
     inject: (): AccountQuotaNoticeInjected => ({
       hooks: { account: operations.hooks.account, platformPage: platformPages },
-      ...nativePlatform === undefined ? {} : { openPlatformPage: platformPageOpener(refreshAccount) },
+      openPlatformPage: platformPageOpener(refreshAccount),
     }),
   }, AccountQuotaNotice)))
-  if (nativePlatform !== undefined) {
-    ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-      name: 'shell.overlay', id: 'account.platform-page', locale: 'settings.account',
-      inject: (): AccountPlatformHostInjected => ({
-        platform: nativePlatform, hooks: { page: platformPages },
-        closePage: platformPages.close,
-      }),
-    }, AccountPlatformHost))
-  }
   ctx.remoteAccess.whenAccess('account/watch', () => ctx.slots.inject('settings.launcher', () => ctx.slots.register({
     name: 'settings.launcher', locale: 'settings.account', inject: () => operations,
   }, AccountMenu)))

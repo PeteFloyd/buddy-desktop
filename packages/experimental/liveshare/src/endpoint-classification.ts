@@ -113,6 +113,12 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'account/hasRunningAccountTasks': 'owner-only', // owner account and sign-in; the served page never reads it
   'account/signOut': 'owner-only', // owner account and sign-in; the served page never reads it
   'account/startSignIn': 'owner-only', // owner account and sign-in; the served page never reads it
+  'buddyAccount/getState': 'owner-only', // owner Buddy session; the served page never reads it
+  'buddyAccount/hasRunningAccountTasks': 'owner-only', // owner Buddy session; the served page never reads it
+  'buddyAccount/refreshMe': 'owner-only', // owner Buddy session; the served page never reads it
+  'buddyAccount/signIn': 'owner-only', // owner Buddy session; the served page never reads it
+  'buddyAccount/signOut': 'owner-only', // owner Buddy session; the served page never reads it
+  'buddyAccount/watchState': 'owner-only', // owner Buddy session; the served page never reads it
   'account/watch': 'owner-only', // owner account and sign-in; the served page never reads it
   'account/watchExpiry': 'owner-only', // owner account and sign-in; the served page never reads it
   'commands/execute': 'owner-only', // owner executes a slash command

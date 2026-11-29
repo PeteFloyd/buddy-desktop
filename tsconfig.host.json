@@ -377,6 +377,7 @@
 
     { "path": "./packages/account/deepseek-account" },
     { "path": "./packages/account/deepseek-auth" },
+    { "path": "./packages/account/buddy-account" },
     { "path": "./packages/client/ui-deliverables/tsconfig.host.json" },
     { "path": "./vendor/cosmokit" },
     { "path": "./vendor/schemastery" },
@@ -539,6 +540,7 @@
     { "path": "./packages/llm/llm-deepseek" },
     { "path": "./packages/llm/llm-deepseek-api-key" },
     { "path": "./packages/llm/llm-deepseek-account" },
+    { "path": "./packages/llm/llm-buddy-account" },
     { "path": "./packages/llm/llm-pi-ai" },
     { "path": "./packages/shell/bash-local" },
     { "path": "./packages/shell/shell-env" },

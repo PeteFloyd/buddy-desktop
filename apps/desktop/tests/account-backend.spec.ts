@@ -2,55 +2,43 @@ import { once } from 'node:events'
 import type { IncomingMessage } from 'node:http'
 import { WebSocketServer } from 'ws'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { accountView, desktopAccountBackend } from '../src/account-backend.ts'
+import { accountState, desktopAccountBackend } from '../src/account-backend.ts'
 
-it('projects only safe account fields and refuses non-browser authorization schemes', () => {
-  const state = { links: { usageUrl: 'http://localhost/usage', topUpUrl: 'http://localhost/top_up' }, status: 'signed-out', token: 'not-for-the-renderer',
-    attempt: { id: 'test', phase: 'waiting-browser', authorizeUrl: 'https://platform.deepseek.com/dsh/authorize', codeVerifier: 'private' } }
-  expect(accountView(state)).toEqual({ links: { usageUrl: 'http://localhost/usage', topUpUrl: 'http://localhost/top_up' }, status: 'signed-out', attempt: {
-    id: 'test', phase: 'waiting-browser', authorizeUrl: 'https://platform.deepseek.com/dsh/authorize',
-  } })
-  for (const authorizeUrl of ['file:///tmp/example', 'javascript:alert(1)', 'http://example.com/login']) {
-    expect(() => accountView({ ...state, attempt: { ...state.attempt, authorizeUrl } })).toThrow()
+const SIGNED_IN = { status: 'signed_in', user: { id: 'u1', username: 'demo', displayName: '演示用户' } } as const
+
+it('projects account states and refuses payloads it cannot render', () => {
+  expect(accountState({ status: 'signed_out', reason: 'session_expired' }))
+    .toEqual({ status: 'signed_out', reason: 'session_expired' })
+  expect(accountState(SIGNED_IN)).toEqual(SIGNED_IN)
+  expect(accountState({ status: 'sign_in_failed', username: 'demo', errorCode: 'ACCOUNT_DISABLED' }))
+    .toEqual({ status: 'sign_in_failed', username: 'demo', errorCode: 'ACCOUNT_DISABLED' })
+  // Credentials never survive the projection, whatever a server sends alongside.
+  expect(accountState({ ...SIGNED_IN, token: 'not-for-the-renderer', password: 'private' })).toEqual(SIGNED_IN)
+
+  for (const invalid of [
+    null,
+    {},
+    { status: 'unknown' },
+    { status: 'signed_out', reason: 'raw-server-reason' },
+    { status: 'sign_in_failed', username: 'demo', errorCode: 'raw-server-message' },
+    { status: 'signed_in', user: { id: 'u1', username: '' , displayName: 'D' } },
+    { status: 'signed_in', user: { id: 'u1', displayName: 'D' } },
+  ]) {
+    expect(() => accountState(invalid)).toThrow()
   }
-  expect(() => accountView({ ...state, links: { usageUrl: 'file:///tmp/example', topUpUrl: 'https://example.com/top_up' } })).toThrow()
-  expect(() => accountView({ ...state, attempt: { ...state.attempt, expiresAt: 'tomorrow' } })).toThrow()
-  expect(() => accountView({ ...state, attempt: { ...state.attempt, errorCode: 'raw-server-message' } })).toThrow()
 })
 
-it('accepts a no-response login failure without discarding the account projection', () => {
-  const state = { status: 'signed-out', attempt: { id: 'test', phase: 'failed', errorCode: 'no-response' },
-    links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' } }
-  expect(accountView(state)).toEqual(state)
-})
-
-it('uses account Remote commands without returning additional wire fields', async () => {
+it('reads state and sign-out through the account Remote namespace', async () => {
   const requests: unknown[] = []
   const backend = desktopAccountBackend('http://127.0.0.1:1234', (request) => {
     requests.push(request)
-    return Promise.resolve({ links: { usageUrl: 'http://localhost/usage', topUpUrl: 'http://localhost/top_up' }, status: 'signed-out', attempt: null, token: 'private' })
+    return Promise.resolve(SIGNED_IN)
   }, '')
-  const client = { version: '1.2.3', locale: 'en', timezoneOffsetSeconds: 28_800 }
-  expect(await backend.start(client)).toEqual({ links: { usageUrl: 'http://localhost/usage', topUpUrl: 'http://localhost/top_up' }, status: 'signed-out', attempt: null })
-  expect(await backend.signOut(client)).toMatchObject({ status: 'signed-out' })
-  expect(requests).toEqual([
-    { namespace: 'account', method: 'startSignIn', args: { client, callbackOrigin: 'http://127.0.0.1:1234', loginSource: 'desktop' } },
-    { namespace: 'account', method: 'signOut', args: { client } },
-  ])
+  expect(await backend.state()).toEqual(SIGNED_IN)
+  expect(requests).toEqual([{ namespace: 'buddyAccount', method: 'getState', args: {} }])
 })
 
-it('does not replay an expiry reason from an account snapshot', () => {
-  const state = { status: 'signed-out', attempt: null,
-    links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' } }
-  expect(accountView({ ...state, signOutReason: 'expired' })).toEqual(state)
-})
-
-it.each([
-  ['snapshot', 'invalid'],
-  ['credentials-changed', 'invalid'],
-  ['snapshot', ['snapshot']],
-  ['credentials-changed', ['credentials-changed']],
-] as const)('receives %s state updates separately from live expiry and rejects type %j', async (type, invalidType) => {
+it('receives live account states and reports an expired session once per event', async () => {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await once(server, 'listening')
   onTestFinished(async () => {
@@ -62,42 +50,53 @@ it.each([
   const connected = once(server, 'connection')
   const expired = vi.fn()
   const onAnalyticsEnabledChanged = vi.fn()
-  const snapshot = { status: 'signed-out', attempt: null,
-    links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' } }
   const received = Promise.withResolvers<undefined>()
-  const backend = desktopAccountBackend(`http://127.0.0.1:${address.port}`, () => Promise.resolve(snapshot), 'dsh-auth-fixture=signed')
+  const states: unknown[] = []
+  const backend = desktopAccountBackend(`http://127.0.0.1:${address.port}`,
+    () => Promise.resolve(SIGNED_IN), 'dsh-auth-fixture=signed')
   const failed = vi.fn()
   const stop = backend.watch(
-    (value) => { expect(value).toEqual(snapshot); received.resolve(undefined) }, failed, expired, onAnalyticsEnabledChanged,
+    (value) => { states.push(value); received.resolve(undefined) }, failed, expired, onAnalyticsEnabledChanged,
   )
   onTestFinished(stop)
   const [, upgrade] = await connected as [unknown, IncomingMessage]
   expect(upgrade.headers.cookie).toBe('dsh-auth-fixture=signed')
-  // Logical streams share the socket; observe their opening frames before sending data.
+
+  // The two state streams share one endpoint name, so track opening frames by order.
   const streams = new Map<string, string>()
   const opened = Promise.withResolvers<undefined>()
   const socket = [...server.clients][0]!
   socket.on('message', (data) => {
     if (!Buffer.isBuffer(data)) throw new Error('expected a Buffer WebSocket frame')
     const frame = JSON.parse(data.toString('utf8')) as { endpoint: string; streamId: string }
-    streams.set(frame.endpoint, frame.streamId)
+    const key = frame.endpoint === 'buddyAccount/watchState'
+      ? (streams.has('buddyAccount/watchState') ? 'buddyAccount/watchState-expiry' : 'buddyAccount/watchState')
+      : frame.endpoint
+    streams.set(key, frame.streamId)
     if (streams.size === 3) opened.resolve(undefined)
   })
   await opened.promise
-  socket.send(JSON.stringify({ type: 'item', streamId: streams.get('account/watch'), value: { type, state: snapshot } }))
+  expect([...streams.keys()].sort()).toEqual([
+    'buddyAccount/watchState', 'buddyAccount/watchState-expiry', 'productAnalytics/watchPolicy',
+  ])
+
+  socket.send(JSON.stringify({ type: 'item', streamId: streams.get('buddyAccount/watchState'), value: SIGNED_IN }))
   await received.promise
-  socket.send(JSON.stringify({ type: 'item', streamId: streams.get('productAnalytics/watchPolicy'), value: true }))
-  await vi.waitFor(() => { expect(onAnalyticsEnabledChanged).toHaveBeenLastCalledWith(true) })
-  socket.send(JSON.stringify({ type: 'item', streamId: streams.get('productAnalytics/watchPolicy'), value: false }))
-  await vi.waitFor(() => { expect(onAnalyticsEnabledChanged).toHaveBeenLastCalledWith(false) })
+  expect(states).toEqual([SIGNED_IN])
+  expect(expired).not.toHaveBeenCalled()
+
   socket.send(JSON.stringify({ type: 'item', streamId: streams.get('productAnalytics/watchPolicy'), value: true }))
   await vi.waitFor(() => { expect(onAnalyticsEnabledChanged).toHaveBeenLastCalledWith(true) })
   socket.send(JSON.stringify({ type: 'item', streamId: streams.get('productAnalytics/watchPolicy'), value: 'invalid policy' }))
   await vi.waitFor(() => { expect(onAnalyticsEnabledChanged).toHaveBeenLastCalledWith(false) })
-  expect(expired).not.toHaveBeenCalled()
-  socket.send(JSON.stringify({ type: 'item', streamId: streams.get('account/watchExpiry'), value: 'session-expired' }))
+
+  // A rejected session is the only state that raises the expiry notification.
+  socket.send(JSON.stringify({
+    type: 'item', streamId: streams.get('buddyAccount/watchState'), value: { status: 'signed_out', reason: 'session_expired' },
+  }))
   await vi.waitFor(() => { expect(expired).toHaveBeenCalledOnce() })
-  socket.send(JSON.stringify({ type: 'item', streamId: streams.get('account/watch'), value: { type: invalidType, state: snapshot } }))
+  expect(states.at(-1)).toEqual({ status: 'signed_out', reason: 'session_expired' })
+  socket.send(JSON.stringify({ type: 'item', streamId: streams.get('buddyAccount/watchState'), value: { status: 'malformed' } }))
   await vi.waitFor(() => { expect(failed).toHaveBeenCalledOnce() })
   stop()
 })
