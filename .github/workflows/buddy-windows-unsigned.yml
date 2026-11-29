@@ -13,7 +13,7 @@ on:
       buddy_auth_origin:
         description: 'Buddy gateway origin the packaged app talks to (HTTPS, or HTTP on loopback / private RFC1918 LAN)'
         type: string
-        default: 'http://127.0.0.1:8788'
+        default: 'http://10.43.5.1:8787'
         required: true
 
 permissions:
