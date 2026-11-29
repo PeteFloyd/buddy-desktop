@@ -171,7 +171,7 @@ jobs:
       - name: Retain packaging diagnostics
         continue-on-error: true
         if: always() && steps.checkout.outcome == 'success'
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7
         with:
           name: macos-package-logs-${{ github.run_id }}-${{ github.run_attempt }}
           include-hidden-files: true
@@ -214,7 +214,7 @@ jobs:
         run: node --import tsx apps/desktop/scripts/archive-desktop-ci.ts --split-macos
       - name: Retain DMG installer
         if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.archive.outputs.dmg-name }}
           path: ${{ steps.archive.outputs.dmg-path }}
@@ -224,7 +224,7 @@ jobs:
           overwrite: true
       - name: Retain update ZIP
         if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.archive.outputs.update-name }}
           path: ${{ steps.archive.outputs.update-path }}
@@ -234,7 +234,7 @@ jobs:
           overwrite: true
       - name: Retain package metadata
         if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.archive.outputs.metadata-name }}
           path: ${{ steps.archive.outputs.metadata-path }}

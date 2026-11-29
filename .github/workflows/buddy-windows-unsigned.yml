@@ -93,7 +93,7 @@ jobs:
           cat .dsh-build/client-build-environment.json 2>/dev/null || true
 
       - name: Upload the unsigned installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: buddy-desktop-windows-unsigned
           if-no-files-found: error
