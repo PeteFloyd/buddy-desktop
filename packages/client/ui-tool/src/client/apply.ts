@@ -19,6 +19,7 @@ import { searchToolview } from './tool/toolviews/search-row.tsx'
 import { detailsToolview } from './tool/toolviews/details-row.tsx'
 import { todoToolview } from './tool/toolviews/todo-row.tsx'
 import { webToolview } from './tool/toolviews/web-row.tsx'
+import { localCitationToolview } from './tool/toolviews/local-citation-row.tsx'
 
 /** Required services: Slots, live Session paths, and the Remote face carrying the Host home used for POSIX `~`. */
 export const inject = ['slots', 'remote', 'sessions']
@@ -51,6 +52,7 @@ export function apply(ctx: ClientContext): void {
   ctx.plugin(fileMutationToolview)
   ctx.plugin(searchToolview)
   ctx.plugin(webToolview)
+  ctx.plugin(localCitationToolview)
   ctx.plugin(todoToolview)
   ctx.plugin(detailsToolview)
   ctx.plugin(askQuestionToolview)
