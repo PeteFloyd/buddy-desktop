@@ -4,8 +4,10 @@
  *
  * `lib/` is build output and absent from a clean checkout, so this case asserts
  * the declared export map everywhere and the runtime payload only where the
- * generated module exists (after `scripts/generate-typert.ts`, which every
- * packaging build runs).
+ * generated module exists. The runtime half is therefore covered by
+ * `.forge/build-check.sh`, which generates Typert, compiles the imported
+ * packages and runs this file — a separate gate from `.forge/ci.sh`, recorded
+ * on its own so a clean snapshot still proves the subpath resolves to real JS.
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
