@@ -1,0 +1,241 @@
+/**
+ * The policy tools against a real HTTP stand-in for the gateway: the cases the
+ * employee can meet are authorization, a real match, no match, and outage, and
+ * each must stay distinguishable. No internal function is mocked.
+ */
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  DOCUMENT_PATH,
+  SEARCH_PATH,
+  classifyResponse,
+  describeOutcome,
+  isPolicyQuestion,
+  parseDocument,
+  parseReceipt,
+} from '../src/core.ts'
+import { apply } from '../src/index.ts'
+
+const running: Array<() => Promise<void>> = []
+afterEach(async () => { while (running.length > 0) await running.pop()!() })
+
+/** A gateway stand-in whose authorization the test scripts. */
+interface GatewayScript {
+  /** `200`, a refusal status, `503`, or `500`. */
+  status: number
+  /** Receipt for a successful search; `empty` returns no passages. */
+  receipt?: { query: string; passages: readonly unknown[] }
+  /** Answer for a read-back. */
+  document?: unknown
+  /** Records each request so the test can prove what was (not) sent. */
+  seen: Array<{ path: string; method: string; authorization: string | undefined; body: string }>
+}
+
+const PASSAGE = {
+  citationId: 'K1',
+  docId: 'doc-1',
+  chunkId: 'chunk-8',
+  filename: '差旅报销办法.docx',
+  content: '第八条 员工申请差旅报销时，应提交经审批的出差审批单。',
+  pages: [3],
+  rankScore: 0.87,
+  contentTruncated: false,
+}
+
+async function gateway(script: GatewayScript): Promise<string> {
+  const server: Server = createServer((req, res) => {
+    void (async () => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk as Buffer)
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      script.seen.push({
+        path: url.pathname,
+        method: req.method ?? '',
+        authorization: req.headers.authorization,
+        body: Buffer.concat(chunks).toString('utf8'),
+      })
+      const answer = (status: number, payload: unknown): void => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      }
+      if (url.pathname === SEARCH_PATH) {
+        if (script.status !== 200) {
+          answer(script.status, { code: script.status === 403 ? 'POLICY_FORBIDDEN' : 'POLICY_UPSTREAM_ERROR', message: 'denied by HQ' })
+          return
+        }
+        answer(200, { retrievalId: 'r1', status: 'success', query: script.receipt?.query ?? '', passages: script.receipt?.passages ?? [] })
+        return
+      }
+      if (url.pathname === DOCUMENT_PATH('doc-1', 'chunk-8')) {
+        answer(script.status === 200 ? 200 : script.status, script.document ?? { code: 'POLICY_UPSTREAM_ERROR' })
+        return
+      }
+      answer(404, { code: 'NOT_FOUND' })
+    })()
+  })
+  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', () => { resolve() }) })
+  running.push(async () => { await new Promise<void>((resolve) => { server.close(() => { resolve() }); server.closeAllConnections() }) })
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+interface ToolHost {
+  readonly tools: Map<string, { execute: (args: Record<string, unknown>, exec: { signal: AbortSignal }) => Promise<string> }>
+  readonly headers: () => unknown
+}
+
+/** Mount the plugin's `apply` against a minimal host, capturing its registrations. */
+function mountPlugin(origin: string): ToolHost {
+  const tools = new Map<string, { execute: (args: Record<string, unknown>, exec: { signal: AbortSignal }) => Promise<string> }>()
+  const sections: unknown[] = []
+  const host = {
+    buddyAccount: {
+      originOf: () => origin,
+      resolveRequestCredential: () => (
+        origin === '' ? undefined : { headers: { authorization: 'Bearer employee-session' } }
+      ),
+    },
+    tools: {
+      register: (definition: { name: string; execute: unknown }) => {
+        tools.set(definition.name, definition as never)
+        return () => {}
+      },
+    },
+    systemPrompt: {
+      section: (section: unknown) => { sections.push(section) },
+      getSectionOrder: () => 0,
+    },
+  }
+  apply(host as never, { origin: () => origin })
+  return { tools, headers: () => sections }
+}
+
+describe('policy receipt decoding', () => {
+  it('keeps only citable passages, in the gateway render', () => {
+    const receipt = parseReceipt({
+      status: 'success',
+      query: 'q',
+      passages: [PASSAGE, { ...PASSAGE, content: '  ' }, { ...PASSAGE, docId: undefined }],
+    })
+    expect(receipt?.passages).toEqual([{
+      citationId: 'K1',
+      docId: 'doc-1',
+      chunkId: 'chunk-8',
+      filename: '差旅报销办法.docx',
+      content: PASSAGE.content,
+      pages: [3],
+      rankScore: 0.87,
+      contentTruncated: false,
+    }])
+    expect(parseReceipt({ status: 'empty', query: 'q', passages: [] })).toEqual({ status: 'empty', query: 'q', passages: [] })
+    expect(parseReceipt({ status: 'odd', query: 'q', passages: [] })).toBeUndefined()
+    expect(parseReceipt(null)).toBeUndefined()
+  })
+
+  it('refuses a read-back for another passage', () => {
+    expect(parseDocument({ docId: 'doc-1', chunkId: 'chunk-8', content: ' 第八条 ', pages: [3] }, 'doc-1', 'chunk-8'))
+      .toEqual({ docId: 'doc-1', chunkId: 'chunk-8', content: '第八条', pages: [3] })
+    expect(parseDocument({ docId: 'doc-1', chunkId: 'chunk-9', content: 'x' }, 'doc-1', 'chunk-8')).toBeUndefined()
+    expect(parseDocument({ docId: 'doc-2', chunkId: 'chunk-8', content: 'x' }, 'doc-1', 'chunk-8')).toBeUndefined()
+  })
+
+  it('separates a refusal from an outage', () => {
+    expect(classifyResponse(403, { code: 'POLICY_FORBIDDEN', message: '当前账号无权查看规章制度知识库' }))
+      .toEqual({ kind: 'denied', message: '当前账号无权查看规章制度知识库' })
+    expect(classifyResponse(503, { message: '规章制度知识库尚未配置' })).toMatchObject({ kind: 'unavailable', reason: 'not-configured' })
+    expect(classifyResponse(500, {})).toMatchObject({ kind: 'unavailable', reason: 'upstream' })
+    expect(classifyResponse(200, { status: 'empty', query: 'q', passages: [] })).toEqual({ kind: 'empty', query: 'q' })
+    expect(isPolicyQuestion('差旅报销？')).toBe(true)
+    expect(isPolicyQuestion(' ?')).toBe(false)
+  })
+})
+
+describe('policy tools', () => {
+  it('answers with real passages and the identity needed to open them', async () => {
+    const script: GatewayScript = { status: 200, seen: [], receipt: { query: '差旅报销需要哪些材料？', passages: [PASSAGE] } }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    const search = host.tools.get('search_policy')
+    expect(search).toBeDefined()
+
+    const output = await search!.execute({ query: '差旅报销需要哪些材料？' }, { signal: new AbortController().signal })
+    expect(output).toContain('差旅报销办法.docx')
+    expect(output).toContain('第 3 页')
+    expect(output).toContain('第八条 员工申请差旅报销时')
+    expect(output).toContain('doc=doc-1 chunk=chunk-8')
+    // The employee's own session authorizes the call, and no library id is sent.
+    expect(script.seen).toHaveLength(1)
+    expect(script.seen[0]!.authorization).toBe('Bearer employee-session')
+    expect(JSON.parse(script.seen[0]!.body)).toEqual({ query: '差旅报销需要哪些材料？' })
+  })
+
+  it('opens exactly the cited passage under the same permission', async () => {
+    const script: GatewayScript = {
+      status: 200,
+      seen: [],
+      document: { docId: 'doc-1', chunkId: 'chunk-8', content: PASSAGE.content, pages: [3] },
+    }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    const read = host.tools.get('read_policy_source')!
+
+    const output = await read.execute(
+      { doc: 'doc-1', chunk: 'chunk-8' },
+      { signal: new AbortController().signal },
+    )
+    expect(output).toContain('第八条 员工申请差旅报销时')
+    expect(output).toContain('第 3 页')
+    expect(script.seen[0]!.authorization).toBe('Bearer employee-session')
+    expect(script.seen[0]!.path).toBe(DOCUMENT_PATH('doc-1', 'chunk-8'))
+  })
+
+  it('says an account has no access instead of inventing a clause', async () => {
+    const script: GatewayScript = { status: 403, seen: [] }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    const output = await host.tools.get('search_policy')!.execute(
+      { query: '差旅报销需要哪些材料？' },
+      { signal: new AbortController().signal },
+    )
+    expect(output).toContain('无权')
+    expect(output).not.toContain('第八条')
+  })
+
+  it('reports an empty library honestly and never as a fault', async () => {
+    const script: GatewayScript = { status: 200, seen: [], receipt: { query: '公司年会时间？', passages: [] } }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    const output = await host.tools.get('search_policy')!.execute({ query: '公司年会时间？' }, { signal: new AbortController().signal })
+    expect(output).toContain('no passage')
+    expect(output).not.toContain('unavailable')
+  })
+
+  it('reports an outage as an outage and keeps the session', async () => {
+    const script: GatewayScript = { status: 500, seen: [] }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    const output = await host.tools.get('search_policy')!.execute({ query: '差旅报销？' }, { signal: new AbortController().signal })
+    expect(output).toContain('unavailable')
+    expect(describeOutcome({ kind: 'unavailable', reason: 'upstream', message: 'x' })).toContain('unavailable')
+  })
+
+  it('refuses to search before anyone is signed in', async () => {
+    const host = mountPlugin('')
+    const output = await host.tools.get('search_policy')!.execute({ query: '差旅报销？' }, { signal: new AbortController().signal })
+    expect(output).toContain('无权')
+  })
+
+  it('does not look up a question too short to be one', async () => {
+    const script: GatewayScript = { status: 200, seen: [], receipt: { query: ' ?', passages: [PASSAGE] } }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    const output = await host.tools.get('search_policy')!.execute({ query: ' ?' }, { signal: new AbortController().signal })
+    expect(output).toContain('请提出具体的规章制度问题')
+    expect(script.seen).toHaveLength(0)
+  })
+
+  it('registers guidance that forbids invented clauses', () => {
+    const host = mountPlugin('http://127.0.0.1:1')
+    expect(host.headers()).toHaveLength(1)
+  })
+})

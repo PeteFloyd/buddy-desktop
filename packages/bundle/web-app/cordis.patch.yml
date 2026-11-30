@@ -160,6 +160,24 @@
       name: '@deepseek-ai/dsh-mcp-manager'
       inject: [credentials]
 
+    # Company policy library as two read-only tools. The gateway resolves the
+    # caller's session to that employee's own HQ credential and fixes the target
+    # library, so the tools carry no identity and no base id; a refusal is HQ's
+    # answer about this employee, not a fault.
+    - id: knowledge-policy
+      name: '@deepseek-ai/dsh-knowledge-policy'
+
+    # Shanqiao's own document search: the third-party mcp-local-rag server,
+    # prepared on first use inside Shanqiao's home and anchored to the folder the
+    # employee opened. Desktop only: it reads a local folder, and its install tree
+    # is far larger than any other profile needs.
+    - id: knowledge-local
+      name: '@deepseek-ai/dsh-knowledge-local'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+      config:
+        documentsRoot: ''
+        nodeExecutable: !!js process.env.DSH_DESKTOP_NODE_EXECUTABLE ?? ''
+
     # MCP connector accounts on the Plugins page; connectors register their
     # OAuth server with `ctx.mcpAccounts`.
     - id: mcp-account

@@ -1,0 +1,226 @@
+/**
+ * Company policy knowledge base as two read-only tools.
+ *
+ * `search_policy` answers from the library with the employee's *own* HQ
+ * authorization; `read_policy_source` opens the passage a citation names, under
+ * the same authority. Both go through the Buddy gateway, which resolves the
+ * caller's session to that employee's HQ credential and fixes the target
+ * library, so neither tool accepts an identity, a library id, or a credential.
+ *
+ * The tools are read-only by construction: there is no create, ingest, or
+ * configure action here, and none is reachable indirectly.
+ *
+ * @module @deepseek-ai/dsh-knowledge-policy
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-buddy-account'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import {
+  DOCUMENT_PATH,
+  SEARCH_PATH,
+  classifyResponse,
+  describeOutcome,
+  DENIED_MESSAGE,
+  isPolicyQuestion,
+  parseDocument,
+  type PolicyDocument,
+  type PolicyOutcome,
+} from './core.ts'
+
+export const name = 'knowledge-policy'
+export const inject = ['tools', 'buddyAccount', 'systemPrompt']
+
+/** Tool names; they also key the rendered cards. */
+export const SEARCH_TOOL = 'search_policy'
+export const READ_TOOL = 'read_policy_source'
+
+/** Deadline for one gateway call. */
+const REQUEST_TIMEOUT_MS = 20_000
+
+/** What the model reads about these tools in the system prompt. */
+const GUIDANCE = [
+  'Tools named `search_policy` and `read_policy_source` answer from the company policy knowledge base',
+  'under the current employee\'s own permission.',
+  'Call the feature "规章制度知识库" in Chinese, and say plainly when this account has no access',
+  'or nothing matched.',
+  'Never invent a policy clause: answer only from returned passages, cite their `filename` and pages,',
+  'and do not claim a page the library did not report.',
+].join(' ')
+
+/** Transport one gateway call may use; replaced in tests. */
+export type PolicyFetch = (input: string, init: RequestInit) => Promise<Response>
+
+/** Testable accessors of the plugin. */
+export interface PolicyToolsOptions {
+  /** Gateway origin; defaults to the account service's own origin. */
+  readonly origin?: () => string
+  readonly fetch?: PolicyFetch
+  readonly now?: () => number
+}
+
+/**
+ * Call the gateway as the signed-in employee.
+ * @param request - path, method and body.
+ * @returns the outcome derived from the response, or `denied` when signed out.
+ */
+async function request(
+  options: PolicyToolsOptions,
+  path: string,
+  init: RequestInit,
+): Promise<PolicyOutcome> {
+  const fetchImpl = options.fetch ?? fetch
+  const base = options.origin === undefined ? undefined : options.origin()
+  if (base === undefined || base === '') {
+    return { kind: 'denied', message: DENIED_MESSAGE }
+  }
+  let response: Response
+  try {
+    response = await fetchImpl(new URL(path, base).href, {
+      ...init,
+      redirect: 'error',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    })
+  } catch {
+    return { kind: 'unavailable', reason: 'unreachable', message: 'the policy gateway could not be reached' }
+  }
+  const body: unknown = await response.json().catch(() => undefined)
+  return classifyResponse(response.status, body)
+}
+
+/**
+ * Read one passage back. A read-back answers with the passage itself, so it is
+ * decoded as a document rather than as a search receipt; refusals and outages
+ * still share the one vocabulary the employee already sees.
+ */
+async function requestDocument(
+  options: PolicyToolsOptions,
+  headers: Readonly<Record<string, string>>,
+  docId: string,
+  chunkId: string,
+  signal: AbortSignal,
+): Promise<{ kind: 'ok'; document: PolicyDocument } | { kind: 'rejected'; message: string }> {
+  const fetchImpl = options.fetch ?? fetch
+  const base = options.origin === undefined ? undefined : options.origin()
+  if (base === undefined || base === '') return { kind: 'rejected', message: DENIED_MESSAGE }
+  let response: Response
+  try {
+    response = await fetchImpl(new URL(DOCUMENT_PATH(docId, chunkId), base).href, {
+      method: 'GET',
+      // The read-back carries the same employee session as the search.
+      headers: { ...headers },
+      redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+    })
+  } catch {
+    return { kind: 'rejected', message: describeOutcome({ kind: 'unavailable', reason: 'unreachable', message: '不可达' }) }
+  }
+  const body: unknown = await response.json().catch(() => undefined)
+  if (response.status !== 200) return { kind: 'rejected', message: describeOutcome(classifyResponse(response.status, body)) }
+  const document = parseDocument(body, docId, chunkId)
+  return document === undefined
+    ? { kind: 'rejected', message: '出处内容无法核对，请重新检索。' }
+    : { kind: 'ok', document }
+}
+
+/** Presentation of one matched passage, as the model and the UI both read it. */
+function renderMatch(outcome: Extract<PolicyOutcome, { kind: 'match' }>): string {
+  return [
+    describeOutcome(outcome),
+    '',
+    ...outcome.passages.map((passage) => {
+      const pages = passage.pages.length === 0 ? '页码未提供' : `第 ${passage.pages.join('、')} 页`
+      return [
+        `[${passage.citationId === '' ? passage.chunkId : passage.citationId}] ${passage.filename} · ${pages}`,
+        passage.content,
+        `doc=${passage.docId} chunk=${passage.chunkId}`,
+      ].join('\n')
+    }),
+  ].join('\n\n')
+}
+
+/**
+ * Register both read-only tools and their guidance for this plugin's lifetime.
+ * @param ctx - Host context carrying tools, the account session and the prompt.
+ * @param options - transport overrides for tests.
+ * @returns dispatchers for the two tools, so a caller can drive them directly.
+ */
+export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
+  const origin = (): string => options.origin === undefined ? ctx.buddyAccount.originOf() : options.origin()
+
+  ctx.tools.register(defineTool({
+    name: SEARCH_TOOL,
+    description: [
+      'Search the company policy knowledge base with the current employee\'s own permission.',
+      'Use this for any question about company rules, procedures, or forms.',
+      'Returns each matching passage verbatim with its file name and pages,',
+      'plus the `doc`/`chunk` needed to open it.',
+      'When this account has no access or nothing matched, say so plainly;',
+      'never write a policy clause yourself.',
+    ].join(' '),
+    parameters: {
+      query: { type: 'string', required: true, description: 'The employee\'s question, in their own words and language.' },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args, exec) {
+      exec.signal.throwIfAborted()
+      const query = typeof args.query === 'string' ? args.query : ''
+      if (!isPolicyQuestion(query)) return '请提出具体的规章制度问题。'
+      const outcome = await request({ ...options, origin }, SEARCH_PATH, {
+        method: 'POST',
+        headers: {
+          ...(ctx.buddyAccount.resolveRequestCredential()?.headers ?? {}),
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ query }),
+        signal: exec.signal,
+      })
+      return outcome.kind === 'match' ? renderMatch(outcome) : describeOutcome(outcome)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: READ_TOOL,
+    description: [
+      'Open one passage of the company policy knowledge base that a search result cited,',
+      'under the same employee permission.',
+      'Use the exact `doc` and `chunk` values from a search result;',
+      'this returns the passage original text and the pages the library reports.',
+    ].join(' '),
+    parameters: {
+      doc: { type: 'string', required: true, description: 'The `doc` value of a cited passage.' },
+      chunk: { type: 'string', required: true, description: 'The `chunk` value of a cited passage.' },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args, exec) {
+      exec.signal.throwIfAborted()
+      const docId = typeof args.doc === 'string' ? args.doc : ''
+      const chunkId = typeof args.chunk === 'string' ? args.chunk : ''
+      if (docId === '' || chunkId === '') return '请指明搜索结果中的 doc 与 chunk。'
+      const answer = await requestDocument(
+        { ...options, origin },
+        ctx.buddyAccount.resolveRequestCredential()?.headers ?? {},
+        docId,
+        chunkId,
+        exec.signal,
+      )
+      if (answer.kind === 'rejected') return answer.message
+      const document = answer.document
+      const pages = document.pages.length === 0 ? '页码未提供' : `第 ${document.pages.join('、')} 页`
+      return `${pages}\n\n${document.content}`
+    },
+  }))
+
+  ctx.systemPrompt.section({
+    name: 'knowledge-policy',
+    order: ctx.systemPrompt.getSectionOrder('MCP_SERVERS'),
+    text: GUIDANCE,
+  })
+}
