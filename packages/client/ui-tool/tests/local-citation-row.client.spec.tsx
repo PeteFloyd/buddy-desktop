@@ -17,22 +17,28 @@ afterEach(cleanup)
 const t = makeTranslate(commonZh, commonZh)
 const SID = 's1' as SessionId
 
+/**
+ * Verbatim hits from the real server (mcp-local-rag@0.23.3, Linux run
+ * 2026-11-30): a DOCX hit carries only heading paths, a PDF hit carries
+ * `startPage`/`endPage`. A hand-written `pages[]` fixture would hide a decoder
+ * that reads the wrong fields.
+ */
 const HITS = [
   {
-    filePath: 'D:\\项目资料\\项目约定.docx',
+    filePath: '/tmp/mlr-docs/项目约定.docx',
     chunkIndex: 0,
-    text: '项目周报应在每周五 17:00 前提交。',
+    text: '三、项目沟通与周报 项目成员应在周报中记录本周完成事项、下周计划和需要协调的问题。',
     fileTitle: '三、项目沟通与周报',
-    score: 0.21,
-    sourceContext: { headingPaths: [['三、项目沟通与周报']] },
+    score: 0.27958303689956665,
+    sourceContext: { headingPaths: [['三、项目沟通与周报'], ['四、差旅报销']] },
   },
   {
-    filePath: 'D:\\项目资料\\差旅报销办法.pdf',
+    filePath: '/tmp/mlr-docs/差旅报销办法.pdf',
     chunkIndex: 0,
-    text: '第八条 员工申请差旅报销时，应提交经审批的出差审批单。',
+    text: '员工申请差旅报销时，应提交经审批的出差审批单、填写完整的差旅费报销单， 以及与实际行 程相符的交通、住宿等票据。',
     fileTitle: '差旅报销办法（测试样本）',
-    score: 0.27,
-    sourceContext: { pages: [3], headingPaths: [['差旅报销办法（测试样本）']] },
+    score: 0.2787430211901665,
+    sourceContext: { headingPaths: [['差旅报销办法（测试样本）']], startPage: 1, endPage: 1 },
   },
 ]
 
@@ -50,21 +56,31 @@ const props = (block: ToolResultNode, openFile = vi.fn()) => ({
 }) as never
 
 describe('local document citations', () => {
-  it('lists every hit with its file name and the page it reported', () => {
+  it('lists every hit with its file name and the page the server reported', () => {
     render(<LocalCitationRow {...props(settled())} />)
     expect(screen.getByText('项目约定.docx')).toBeTruthy()
     expect(screen.getByText('差旅报销办法.pdf')).toBeTruthy()
-    expect(screen.getByText('第 3 页')).toBeTruthy()
-    expect(screen.getByText(/项目周报应在每周五/)).toBeTruthy()
+    // The PDF's physical page, from `startPage` — not from a `pages[]` array.
+    expect(screen.getByText('第 1 页')).toBeTruthy()
+    expect(screen.getByText(/项目成员应在周报中记录/)).toBeTruthy()
   })
 
-  it('opens exactly the clicked hit at its own file and page', () => {
+  it('opens exactly the clicked hit at its own file, and never treats a PDF page as a line', () => {
     const openFile = vi.fn()
     render(<LocalCitationRow {...props(settled(), openFile)} />)
+    // A PDF page is not a text line: the link carries no `line` for either hit.
     fireEvent.click(screen.getByText('差旅报销办法.pdf'))
-    expect(openFile).toHaveBeenCalledWith('D:\\项目资料\\差旅报销办法.pdf', { line: 3 })
+    expect(openFile).toHaveBeenCalledWith('/tmp/mlr-docs/差旅报销办法.pdf', undefined)
     fireEvent.click(screen.getByText('项目约定.docx'))
-    expect(openFile).toHaveBeenLastCalledWith('D:\\项目资料\\项目约定.docx', undefined)
+    expect(openFile).toHaveBeenLastCalledWith('/tmp/mlr-docs/项目约定.docx', undefined)
+  })
+
+  it('uses a reported text line as the link target', () => {
+    const openFile = vi.fn()
+    const withLine = [{ ...HITS[0], sourceContext: { headingPaths: [['三、项目沟通与周报']], startLine: 12, endLine: 14 } }]
+    render(<LocalCitationRow {...props(settled('mcp__local-knowledge__query_documents', withLine), openFile)} />)
+    fireEvent.click(screen.getByText('项目约定.docx'))
+    expect(openFile).toHaveBeenCalledWith('/tmp/mlr-docs/项目约定.docx', { line: 12 })
   })
 
   it('decodes only readable hits', () => {

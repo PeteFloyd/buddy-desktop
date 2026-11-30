@@ -18,12 +18,14 @@ import { ToolDetails } from '../components/ToolDetails.tsx'
 import type { ToolDetailsModel } from '../components/ToolDetails.tsx'
 import { CONVERSATION_NS as NS } from '../../locale.ts'
 
-/** One hit as `query_documents` returned it. */
+/** One hit as `query_documents` returned it, decoded to what the card shows. */
 interface LocalHit {
   readonly filePath: string
   readonly text: string
-  /** Physical page range the server reported, when it reported one. */
-  readonly page?: number
+  /** One-based inclusive lines in the original text file, when the server reported them. */
+  readonly line?: number
+  /** One-based physical PDF pages, when the server reported them (one or two). */
+  readonly pages?: readonly [number] | readonly [number, number]
   readonly heading?: string
 }
 
@@ -45,8 +47,12 @@ function decodeHit(value: unknown): LocalHit | undefined {
   const text = typeof hit.text === 'string' ? hit.text : undefined
   if (filePath === undefined || filePath === '' || text === undefined || text.trim() === '') return undefined
   const context = record(hit.sourceContext)
-  // The server reports physical pages for PDFs; a heading path is what it has otherwise.
-  const pages = Array.isArray(context?.pages) ? context.pages.filter((n): n is number => Number.isInteger(n)) : []
+  // The server's own contract: `startPage`/`endPage` for physical PDF pages and
+  // `startLine`/`endLine` for original text lines. Never a `pages[]` array, and a
+  // PDF page is not a text line — so each is carried separately.
+  const page = typeof context?.startPage === 'number' ? context.startPage : undefined
+  const endPage = typeof context?.endPage === 'number' ? context.endPage : undefined
+  const line = typeof context?.startLine === 'number' ? context.startLine : undefined
   const headings = Array.isArray(context?.headingPaths) ? context.headingPaths : []
   const heading = headings
     .map(path => (Array.isArray(path) ? path.filter((s): s is string => typeof s === 'string').join(' › ') : undefined))
@@ -55,7 +61,10 @@ function decodeHit(value: unknown): LocalHit | undefined {
   return {
     filePath,
     text: text.trim(),
-    ...(pages.length === 0 ? {} : { page: pages[0] }),
+    ...(page === undefined
+      ? {}
+      : { pages: endPage === undefined || endPage === page ? [page] as const : [page, endPage] as const }),
+    ...(line === undefined ? {} : { line }),
     ...(heading === undefined ? {} : { heading }),
   }
 }
@@ -80,6 +89,11 @@ export function localHits(node: ToolCallViewProps['block']): readonly LocalHit[]
   return hits.length === 0 ? undefined : hits
 }
 
+/** One page, or an inclusive range, as the card names it. */
+function pageLabel(pages: readonly [number] | readonly [number, number]): string {
+  return pages.length === 1 ? `第 ${pages[0]} 页` : `第 ${pages[0]}–${pages[1]} 页`
+}
+
 type LocalCitationRowProps = ToolCallViewProps & PropsLocale<'conversation'>
 
 /**
@@ -96,10 +110,11 @@ export function LocalCitationRow({ toolName, block, openFile, t }: LocalCitation
   const model: ToolDetailsModel = {
     items: hits.map(hit => ({
       title: hit.filePath.split(/[\\/]/u).filter(Boolean).at(-1) ?? hit.filePath,
-      // The existing local-file link: opening it shows the original in the sidebar.
-      location: { path: hit.filePath, ...(hit.page === undefined ? {} : { line: hit.page }) },
+      // The existing local-file link opens the original. Only a text line is a
+      // line here; a PDF page is shown as copy, never as line navigation.
+      location: { path: hit.filePath, ...(hit.line === undefined ? {} : { line: hit.line }) },
       fields: [
-        ...(hit.page === undefined ? [] : [{ label: '', value: `第 ${hit.page} 页` }]),
+        ...(hit.pages === undefined ? [] : [{ label: '', value: pageLabel(hit.pages) }]),
         ...(hit.heading === undefined ? [] : [{ label: '', value: hit.heading }]),
       ],
       lines: [hit.text],
