@@ -150,7 +150,18 @@ export async function apply(
   // The model must know how to cite and open what the server returns, whether
   // or not a folder is open yet.
   applyGuidance(ctx)
-  const documentsRoot = resolved.documentsRoot.trim()
+  // A configured folder wins; otherwise the Session's own working directory is
+  // the folder the employee opened, so choosing a project is the only step.
+  const folderOf = (): string => {
+    const configured = resolved.documentsRoot.trim()
+    if (configured !== '') return configured
+    const directory = ctx.get('workingDirectory')
+    const session = ctx.get('sessions')
+    if (directory === undefined || session === undefined) return ''
+    const live = session.list().at(-1)
+    return live === undefined ? directory.defaultDirectory : directory.get(live)
+  }
+  const documentsRoot = folderOf()
   if (documentsRoot === '') return undefined
 
   /** The mounted server, together with the identity it was prepared for. */

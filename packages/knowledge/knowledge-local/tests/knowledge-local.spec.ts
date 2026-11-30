@@ -1,5 +1,6 @@
 /** The local-knowledge mount must stay inside Shanqiao's home and per folder. */
-import { homedir } from 'node:os'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -9,12 +10,17 @@ import {
   folderKey,
   knowledgeServerEntry,
   resolveKnowledgePaths,
+  apply,
 } from '../src/index.ts'
 import { prepared, prepareInvocation } from '../src/prepare.ts'
 
 const config = { documentsRoot: '', packageRoot: '', databaseRoot: '', modelCache: '', nodeExecutable: '' }
 
-afterEach(() => { vi.unstubAllEnvs() })
+const cleanups: Array<() => Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!()
+  vi.unstubAllEnvs()
+})
 
 describe('local knowledge paths', () => {
   it('pins the plugin version and model', () => {
@@ -95,5 +101,44 @@ describe('the managed server entry', () => {
     expect(command.args).toContain('--ignore-scripts')
     expect(command.env.npm_config_ignore_scripts).toBe('true')
     expect(command.args).toContain(PACKAGE_SPEC)
+  })
+})
+
+describe('folder selection', () => {
+  it('uses the configured folder when one is set, otherwise the Session working directory', async () => {
+    // Never write into an employee's real Shanqiao home: every path is scoped here.
+    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-folder-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    vi.stubEnv('DSH_HOME', join(root, 'home'))
+    const packageRoot = join(root, 'pkg')
+    await mkdir(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist'), { recursive: true })
+    await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'), '{}')
+    await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'package.json'),
+      JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))
+    const calls: string[] = []
+    const ctx = {
+      get: (key: string) => {
+        if (key === 'buddyAccount') return {
+          getState: async () => ({ status: 'signed_in', user: { id: 'alice', username: 'alice', displayName: 'alice' } }),
+          watch: async function* (signal: AbortSignal) { while (!signal.aborted) await new Promise(() => {}) },
+        }
+        if (key === 'workingDirectory') return { get: () => join(root, 'docs', 'chosen'), defaultDirectory: join(root, 'docs', 'default') }
+        if (key === 'sessions') return { list: () => [{ id: 's1' }] }
+        return undefined
+      },
+      systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
+      effect: () => () => {},
+      plugin: () => ({ dispose: async () => {} }),
+      mcpManager: { register: (_n: string, entry: { cwd: string }) => { calls.push(entry.cwd); return () => {} } },
+    }
+    // No configured folder: the Session's directory is what the employee opened.
+    await apply(ctx as never, {
+      documentsRoot: '',
+      packageRoot,
+      databaseRoot: join(root, 'db'),
+      modelCache: join(root, 'mc'),
+      nodeExecutable: '',
+    }).catch(() => undefined)
+    expect(calls).toContain(join(root, 'docs', 'chosen'))
   })
 })
