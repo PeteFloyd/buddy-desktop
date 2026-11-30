@@ -8,9 +8,20 @@
     "src"
   ],
   "references": [
-    { "path": "../../../vendor/cordis" },
-    { "path": "../../account/buddy-account" },
-    { "path": "../../core/tools" },
-    { "path": "../../core/system-prompt" }
+    {
+      "path": "../../../vendor/cordis"
+    },
+    {
+      "path": "../../account/buddy-account"
+    },
+    {
+      "path": "../../core/tools"
+    },
+    {
+      "path": "../../core/system-prompt"
+    },
+    {
+      "path": "../../typert/protocol"
+    }
   ]
 }

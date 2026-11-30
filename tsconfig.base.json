@@ -484,7 +484,6 @@
       "@deepseek-ai/dsh-buddy-account": ["./packages/account/buddy-account/src"],
       "@deepseek-ai/dsh-knowledge-policy/types": ["./packages/knowledge/knowledge-policy/src/types.ts"],
       "@deepseek-ai/dsh-knowledge-policy": ["./packages/knowledge/knowledge-policy/src"],
-      "@deepseek-ai/dsh-knowledge-policy/remote": ["./packages/knowledge/knowledge-policy/lib/typert.remote-client.d.ts"],
       "@deepseek-ai/dsh-chunked-list": ["./packages/util/chunked-list/src"],
       "@deepseek-ai/dsh-cmdline": ["./packages/boot/cmdline/src"],
       "@deepseek-ai/dsh-command-compact": ["./packages/compaction/command-compact/src"],

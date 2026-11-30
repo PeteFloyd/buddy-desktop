@@ -21,6 +21,7 @@ for p in \
   packages/knowledge/knowledge-local/tests \
   packages/knowledge/knowledge-policy/tests \
   packages/client/ui-tool/tests/policy-citation-row.client.spec.tsx \
+  packages/api/remotes/tests/remote-import.client.spec.ts \
   packages/llm/llm-buddy-account/tests \
   apps/desktop/tests/welcome-renderer.client.spec.tsx \
   apps/desktop/tests/welcome-startup.spec.ts \
