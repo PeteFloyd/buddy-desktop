@@ -42,7 +42,13 @@ Function un.BeginCleanup
     SetErrorLevel 2
     Quit
   ${EndIf}
-  ReadEnvStr $UnHome DSH_HOME
+  ; Shanqiao's own data root is what uninstall must leave intact. Its variable is
+  ; read first so a machine that also runs DeepSeek Harness keeps that product's
+  ; `DSH_HOME` as well; the helper protects both spellings' defaults.
+  ReadEnvStr $UnHome SHANQIAO_HOME
+  ${If} $UnHome == ""
+    ReadEnvStr $UnHome DSH_HOME
+  ${EndIf}
   System::Call '$PLUGINSDIR\window-frame.dll::UninstallPrepare(p $UnSession, w "$INSTDIR", w "$UnHome") i.r0 ?c'
   ${If} $0 != 0
     StrCpy $UnMode 4
@@ -126,8 +132,11 @@ Function un.CleanData
   ${IfNot} ${Errors}
     Return
   ${EndIf}
-  ; Only a DSH_HOME published as a Windows environment variable is visible here.
-  ReadEnvStr $UnHome DSH_HOME
+  ; Only a home published as a Windows environment variable is visible here.
+  ReadEnvStr $UnHome SHANQIAO_HOME
+  ${If} $UnHome == ""
+    ReadEnvStr $UnHome DSH_HOME
+  ${EndIf}
   ClearErrors
   StrCpy $UnTarget "$APPDATA\${PRODUCT_FILENAME}"
   Call un.RemoveData

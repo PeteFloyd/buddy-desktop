@@ -27,6 +27,7 @@ import {
 } from 'electron'
 import { resolveDesktopPaths } from './paths.ts'
 import { PRODUCT_NAME, PRODUCT_SCHEME } from './product-identity.ts'
+import { resolveShanqiaoHome, withShanqiaoHome } from './data-root.ts'
 import { DesktopProjectManager } from './project-manager.ts'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
 import { DesktopPlatformView, PLATFORM_IPC, platformBounds } from './platform-view.ts'
@@ -111,7 +112,7 @@ const recovery = new DesktopFatalRecovery({
   show: options => dialog.showMessageBox(options),
   stop: () => { shuttingDown = true; return stopForRecovery() },
   disablePlugins: async () => {
-    const manager = new DesktopProjectManager(resolveDesktopPaths(), runtimeResources())
+    const manager = new DesktopProjectManager(resolveDesktopPaths(resolveShanqiaoHome()), runtimeResources())
     const backupPath = await manager.disableAllPlugins()
     console.info('Desktop profile recovery completed:', { profilePatchBackup: backupPath ?? null, homePatch: 'unchanged' })
   },
@@ -374,7 +375,8 @@ async function main(): Promise<void> {
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
   const resources = runtimeResources()
-  const paths = resolveDesktopPaths()
+  // Shanqiao owns its own settings, credentials, sessions and workspace list.
+  const paths = resolveDesktopPaths(resolveShanqiaoHome())
   const development = !app.isPackaged
   const primaryRuntime = development
     ? developmentPrimaryRuntime()
@@ -394,7 +396,9 @@ async function main(): Promise<void> {
   let hostEnvironment: NodeJS.ProcessEnv = process.env
   let packagedBuddyAuthOrigin: string | undefined
   const prepareHostEnvironment = async (): Promise<void> => {
-    const selected = await loginShell
+    // A GUI launch inherits the session manager's DSH_HOME; a DSH export from a
+    // shell must not redirect Shanqiao either, so the root is assigned here.
+    const selected = withShanqiaoHome(await loginShell)
     hostEnvironment = packagedBuddyAuthOrigin === undefined || selected.BUDDY_AUTH_ORIGIN !== undefined
       ? selected
       : { ...selected, BUDDY_AUTH_ORIGIN: packagedBuddyAuthOrigin }

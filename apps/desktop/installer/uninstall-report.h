@@ -247,7 +247,7 @@ extern "C" __declspec(dllexport) uninstall_report::Session* __cdecl UninstallBeg
 extern "C" __declspec(dllexport) DWORD __cdecl UninstallPrepare(uninstall_report::Session* session, LPCWSTR path, LPCWSTR home) {
     bool homeFailure = false;
     const DWORD error = uninstall_report::Prepare(*session, path, home, homeFailure);
-    if (error) uninstall_report::Add(*session, homeFailure ? L"Validate DSH_HOME; no deletion started" : L"Validate removal scope; no deletion started", homeFailure ? home : path, error);
+    if (error) uninstall_report::Add(*session, homeFailure ? L"Validate SHANQIAO_HOME; no deletion started" : L"Validate removal scope; no deletion started", homeFailure ? home : path, error);
     return error;
 }
 extern "C" __declspec(dllexport) DWORD __cdecl UninstallPayload(uninstall_report::Session* session, LPCWSTR path, LPCWSTR executable, LPCWSTR uninstaller) {
