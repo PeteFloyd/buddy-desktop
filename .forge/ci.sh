@@ -22,6 +22,7 @@ for p in \
   apps/desktop/tests/installer-locales.spec.ts \
   apps/desktop/tests/product-identity.spec.ts \
   apps/desktop/tests/data-root.spec.ts \
+  apps/desktop/tests/installer-packaging.spec.ts \
   apps/desktop/tests/profile-mcp.spec.ts \
   apps/desktop/tests/main-startup.spec.ts; do
   if [[ -e "$p" ]]; then
