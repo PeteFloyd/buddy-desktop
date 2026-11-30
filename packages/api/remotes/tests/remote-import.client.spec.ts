@@ -1,15 +1,35 @@
 /**
  * The assembled client imports the policy remote as a runtime value. Its
  * resolution must select the generated JavaScript, never the declaration.
+ *
+ * `lib/` is build output and absent from a clean checkout, so this case asserts
+ * the declared export map everywhere and the runtime payload only where the
+ * generated module exists (after `scripts/generate-typert.ts`, which every
+ * packaging build runs).
  */
-import policySourceRemote from '@deepseek-ai/dsh-knowledge-policy/remote'
-import { expect, it } from 'vitest'
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
+import { describe, expect, it } from 'vitest'
 
-it('resolves the policy remote to the generated runtime module', () => {
-  expect(policySourceRemote).toBeDefined()
-  // A declaration-only resolution carries no runtime payload; the generated
-  // module exposes the remote info's own parts.
-  const keys = Object.keys(policySourceRemote as object)
-  expect(keys.length).toBeGreaterThan(0)
-  expect(keys).toContain('spec')
+const require = createRequire(import.meta.url)
+const manifestPath = require.resolve('@deepseek-ai/dsh-knowledge-policy/package.json')
+const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+  exports?: Record<string, { types?: string; default?: string }>
+}
+const generated = join(dirname(manifestPath), 'lib', 'typert.remote-client.js')
+
+describe('policy remote export map', () => {
+  it('declares the remote subpath for the generated runtime module', () => {
+    expect(manifest.exports?.['./remote']).toEqual({
+      types: './lib/typert.remote-client.d.ts',
+      default: './lib/typert.remote-client.js',
+    })
+  })
+
+  it.skipIf(!existsSync(generated))('imports the generated payload, not the declaration', async () => {
+    const { default: policySourceRemote } = await import('@deepseek-ai/dsh-knowledge-policy/remote')
+    expect(policySourceRemote).toBeDefined()
+    expect(Object.keys(policySourceRemote as object)).toContain('spec')
+  })
 })

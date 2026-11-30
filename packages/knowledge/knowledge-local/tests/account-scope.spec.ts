@@ -3,15 +3,18 @@
  * read its index, belongs to one employee. A sign-out must withdraw it before
  * any other identity can mount anything.
  */
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
 import { apply } from '../src/index.ts'
 
 const cleanups: Array<() => Promise<void>> = []
-afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!() })
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!()
+  vi.unstubAllEnvs()
+})
 
 type Listener = (state: BuddyAccountState) => void
 
@@ -118,6 +121,39 @@ describe('local knowledge account scope', () => {
     await new Promise((resolve) => { setTimeout(resolve, 10) })
     expect(h.registered).toHaveLength(2)
     expect(h.registered[1]!.disposed).toBe(false)
+  })
+
+  it('prepares on first use with the bundled Node and pnpm from the Host environment', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-firstuse-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    const packageRoot = join(root, 'package')
+    const folder = join(root, 'docs')
+    await mkdir(folder, { recursive: true })
+    // A package manager stand-in: it writes the tree the preparer must verify.
+    const pnpm = join(root, 'pnpm.mjs')
+    await writeFile(pnpm, 'import { mkdirSync, writeFileSync } from \'node:fs\'\nimport { join } from \'node:path\'\nconst dir = process.argv.find(a => a.startsWith(\'--dir=\'))?.slice(6)\nconst target = join(dir, \'node_modules\', \'mcp-local-rag\')\nmkdirSync(join(target, \'dist\'), { recursive: true })\nwriteFileSync(join(target, \'dist\', \'index.js\'), \'{}\')\nwriteFileSync(join(target, \'package.json\'), JSON.stringify({ name: \'mcp-local-rag\', version: \'0.23.3\' }))\n')
+    vi.stubEnv('DSH_DESKTOP_NODE_EXECUTABLE', process.execPath)
+    vi.stubEnv('DSH_DESKTOP_PNPM_ENTRY', pnpm)
+    const calls: string[] = []
+    const ctx = {
+      get: (key: string) => {
+        if (key === 'buddyAccount') return {
+          getState: async () => ({ status: 'signed_in', user: { id: 'alice', username: 'alice', displayName: 'alice' } }),
+          watch: async function* (signal: AbortSignal) { while (!signal.aborted) await new Promise(() => {}) },
+        }
+        return undefined
+      },
+      systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
+      effect: () => () => {},
+      plugin: () => ({ dispose: async () => {} }),
+      mcpManager: { register: (_n: string, entry: { cwd: string }) => { calls.push(entry.cwd); return () => {} } },
+    }
+    // An EMPTY managed cache: only a real preparation can mount anything.
+    await apply(ctx as never, {
+      documentsRoot: folder, packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: '',
+    })
+    expect(calls).toEqual([folder])
+    expect(await readFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'), 'utf8')).toBe('{}')
   })
 
   it('does not mount for a signed-out start', async () => {

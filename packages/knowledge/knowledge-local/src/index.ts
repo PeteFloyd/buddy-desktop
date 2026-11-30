@@ -191,6 +191,18 @@ export async function apply(
    * identity always withdraws first: another employee's server (and the tools
    * that read its index) must never stay mounted across a sign-out.
    */
+  /**
+   * The bundled Node and pnpm a first use must run. A deployment that names a
+   * shell explicitly wins; otherwise the desktop shell publishes them in the
+   * Host environment, which is how an ordinary profile load reaches them.
+   */
+  const bundledShell = (): { node: string; pnpm: string } | undefined => {
+    if (shell !== undefined) return shell
+    const node = process.env.DSH_DESKTOP_NODE_EXECUTABLE?.trim() ?? ''
+    const pnpm = process.env.DSH_DESKTOP_PNPM_ENTRY?.trim() ?? ''
+    return node === '' || pnpm === '' ? undefined : { node, pnpm }
+  }
+
   const scope = async (accountId: string): Promise<void> => {
     if (mounted?.accountId === accountId && mounted.folder === documentsRoot) return
     withdraw()
@@ -199,20 +211,22 @@ export async function apply(
     const paths = resolveKnowledgePaths(resolved, documentsRoot, accountId)
     await mkdir(paths.database, { recursive: true })
     await mkdir(paths.modelCache, { recursive: true })
-    if (shell !== undefined) {
+    const manager = bundledShell()
+    if (!await prepared(paths.entry)) {
+      if (manager === undefined) {
+        throw new Error(`knowledge-local: ${PACKAGE_SPEC} is not prepared at ${paths.packageRoot} and no bundled Node/pnpm is available`)
+      }
       const preparer = new KnowledgePreparer({
-        node: shell.node,
-        pnpm: shell.pnpm,
-        registry: shell.registry ?? '',
+        node: manager.node,
+        pnpm: manager.pnpm,
+        registry: shell?.registry ?? '',
         packageRoot: paths.packageRoot,
         entry: paths.entry,
       })
-      const prepared = await preparer.prepare()
-      if (prepared.status !== 'ready') {
-        throw new Error(`knowledge-local: preparation failed (${prepared.status === 'failed' ? prepared.reason : prepared.status})`)
+      const preparedResult = await preparer.prepare()
+      if (preparedResult.status !== 'ready') {
+        throw new Error(`knowledge-local: preparation failed (${preparedResult.status === 'failed' ? preparedResult.reason : preparedResult.status})`)
       }
-    } else if (!await prepared(paths.entry)) {
-      throw new Error(`knowledge-local: ${PACKAGE_SPEC} is not prepared at ${paths.packageRoot}`)
     }
     // The identity may have changed, or the plugin been disposed, while the
     // preparation ran: then this one may never be published.

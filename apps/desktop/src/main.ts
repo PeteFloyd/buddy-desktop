@@ -403,6 +403,13 @@ async function main(): Promise<void> {
     hostEnvironment = packagedBuddyAuthOrigin === undefined || selected.BUDDY_AUTH_ORIGIN !== undefined
       ? selected
       : { ...selected, BUDDY_AUTH_ORIGIN: packagedBuddyAuthOrigin }
+    // A Host-side plugin that must install a package on first use (the local
+    // knowledge server) runs the bundled Node and pnpm, never a global one.
+    hostEnvironment = {
+      ...hostEnvironment,
+      DSH_DESKTOP_NODE_EXECUTABLE: resources.node,
+      DSH_DESKTOP_PNPM_ENTRY: resources.pnpm,
+    }
   }
   let quitting = false
   let startup: Promise<void> | undefined
