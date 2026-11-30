@@ -273,9 +273,10 @@ export async function apply(
 const GUIDANCE = [
   'Tools named `mcp__local-knowledge__*` search the employee\'s own document folder.',
   'Call the feature "个人资料" in Chinese.',
-  'Answer only from returned passages, cite the file name and the pages the server reported,',
-  'and use the returned file path to let the employee open the original;',
+  'Answer only from returned passages, and cite the file name with the line or page the server reported;',
   'never claim a page the server did not return.',
+  'When the employee says a file changed, call `sync_start` and then poll `sync_status` until it stops running,',
+  'then search again: the index is updated by the server itself, and a stale answer is not acceptable.',
 ].join(' ')
 
 /**

@@ -11,6 +11,7 @@ import {
   knowledgeServerEntry,
   resolveKnowledgePaths,
   apply,
+  applyGuidance,
 } from '../src/index.ts'
 import { prepared, prepareInvocation } from '../src/prepare.ts'
 
@@ -186,5 +187,22 @@ describe('folder selection', () => {
     expect(calls).toContain(join(root, 'project-b'))
     // B's mount comes after A's, and A is torn down first.
     expect(calls.at(-1)).toBe(join(root, 'project-b'))
+  })
+
+  it('tells the model to re-sync before answering from a changed file', () => {
+    // The server owns indexing; the model must refresh it, never answer stale.
+    const sections: Array<{ name: string; text: string }> = []
+    const ctx = {
+      get: () => undefined,
+      systemPrompt: { section: (s: { name: string; text: string }) => { sections.push(s); return () => {} }, getSectionOrder: () => 0 },
+      effect: () => () => {},
+      plugin: () => ({ dispose: async () => {} }),
+      mcpManager: { register: () => () => {} },
+    }
+    applyGuidance(ctx as never)
+    const text = sections[0]?.text ?? ''
+    expect(text).toContain('sync_start')
+    expect(text).toContain('sync_status')
+    expect(text).toContain('stale answer is not acceptable')
   })
 })
