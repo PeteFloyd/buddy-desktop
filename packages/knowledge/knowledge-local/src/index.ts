@@ -14,6 +14,7 @@
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-buddy-account'
 import Schema from '@deepseek-ai/schemastery'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { KnowledgePreparer, prepared } from './prepare.ts'
@@ -61,34 +62,38 @@ export interface KnowledgePaths {
 }
 
 /**
- * Derive every path from Shanqiao's home and the opened folder. The index is
- * keyed by folder, so switching folders cannot reuse the previous index.
+ * Derive every path from Shanqiao's home, the signed-in employee and the opened
+ * folder. The index is keyed by BOTH, so neither switching folders nor switching
+ * accounts can reuse another scope's index.
  * @param config - deployment settings.
  * @param documentsRoot - absolute folder the employee opened.
+ * @param accountId - signed-in employee id; empty keeps the folder-only key.
  * @returns the absolute paths and the server entry point.
  */
-export function resolveKnowledgePaths(config: Config, documentsRoot: string): KnowledgePaths {
+export function resolveKnowledgePaths(config: Config, documentsRoot: string, accountId = ''): KnowledgePaths {
   const packageRoot = config.packageRoot === ''
     ? dshPath('data', 'knowledge-local', 'package')
     : config.packageRoot
+  const scope = accountId === '' ? folderKey(documentsRoot) : `${accountId}-${folderKey(documentsRoot)}`
   return {
     packageRoot,
-    database: config.databaseRoot === '' ? dshPath('state', 'knowledge-local', 'index', folderKey(documentsRoot)) : config.databaseRoot,
+    database: config.databaseRoot === '' ? dshPath('state', 'knowledge-local', 'index', scope) : config.databaseRoot,
     modelCache: config.modelCache === '' ? dshPath('data', 'knowledge-local', 'models') : config.modelCache,
     entry: join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'),
   }
 }
 
 /**
- * Stable directory key for one folder. The key is derived, never the path
- * itself, so a Windows path never reaches a directory name.
- * @param documentsRoot - absolute folder.
+ * Stable directory key for one folder (or one account id). The key is derived,
+ * never the value itself, so a Windows path or a raw account id never reaches a
+ * directory name.
+ * @param value - absolute folder path or account id.
  * @returns a filesystem-safe key.
  */
-export function folderKey(documentsRoot: string): string {
+export function folderKey(value: string): string {
   // A simple stable digest keeps the name short and identical across runs.
   let hash = 0x811c9dc5
-  for (const character of documentsRoot) {
+  for (const character of value) {
     hash ^= character.codePointAt(0) ?? 0
     hash = Math.imul(hash, 0x01000193) >>> 0
   }
@@ -142,7 +147,9 @@ export async function apply(
   const resolved = Config(config)
   const documentsRoot = resolved.documentsRoot.trim()
   if (documentsRoot === '') return undefined
-  const paths = resolveKnowledgePaths(resolved, documentsRoot)
+  const account = ctx.get('buddyAccount')?.getState === undefined ? undefined : await ctx.buddyAccount.getState()
+  const accountId = account?.status === 'signed_in' ? folderKey(account.user.id) : ''
+  const paths = resolveKnowledgePaths(resolved, documentsRoot, accountId)
   await mkdir(paths.database, { recursive: true })
   await mkdir(paths.modelCache, { recursive: true })
   if (shell !== undefined) {
@@ -161,4 +168,26 @@ export async function apply(
     throw new Error(`knowledge-local: ${PACKAGE_SPEC} is not prepared at ${paths.packageRoot}`)
   }
   return ctx.mcpManager.register(SERVER_NAME, knowledgeServerEntry(resolved, paths, documentsRoot))
+}
+
+/** What the model reads about the local document search in the system prompt. */
+const GUIDANCE = [
+  'Tools named `mcp__local-knowledge__*` search the employee\'s own document folder.',
+  'Call the feature "个人资料" in Chinese.',
+  'Answer only from returned passages, cite the file name and the pages the server reported,',
+  'and use the returned file path to let the employee open the original;',
+  'never claim a page the server did not return.',
+].join(' ')
+
+/**
+ * Tell the model how to cite and open local documents, for this plugin's life.
+ * @param ctx - Host context carrying the system prompt.
+ * @returns the section disposer.
+ */
+export function applyGuidance(ctx: Context): () => void {
+  return ctx.systemPrompt.section({
+    name: SERVER_NAME,
+    order: ctx.systemPrompt.getSectionOrder('MCP_SERVERS'),
+    text: GUIDANCE,
+  })
 }

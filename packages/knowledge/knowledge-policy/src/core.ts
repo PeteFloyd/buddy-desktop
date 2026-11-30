@@ -168,6 +168,67 @@ export function isPolicyQuestion(query: string): boolean {
   return query.trim().length >= 2
 }
 
+/** One citation as the client's card renders it: text to show, keys to read back. */
+export interface CitationMeta {
+  readonly citationId: string
+  readonly filename: string
+  readonly pages: readonly number[]
+  /** Gateway document id, kept only so a click can request that passage. */
+  readonly doc: string
+  readonly chunk: string
+  readonly content: string
+  readonly truncated: boolean
+}
+
+/** Persisted projection of one search, from which the client renders its card. */
+export interface SearchPresentationMeta {
+  readonly state: 'match' | 'empty' | 'denied' | 'unavailable'
+  readonly message: string
+  readonly citations?: CitationMeta[]
+}
+
+/** One call's structured result. Plain JSON so it crosses the projection snapshot unchanged. */
+export interface SearchToolValue {
+  readonly text: string
+  readonly state: 'match' | 'empty' | 'denied' | 'unavailable'
+  readonly citations?: {
+    citationId: string
+    filename: string
+    pages: number[]
+    doc: string
+    chunk: string
+    content: string
+    truncated: boolean
+  }[]
+}
+
+/**
+ * UI-facing metadata derived from one search outcome. The client renders the
+ * citation card from this persisted projection alone (it cannot recompute the
+ * receipt), and each citation carries the `doc`/`chunk` needed to read it back.
+ * @param outcome - the search outcome this call produced.
+ */
+export function searchPresentationMeta(outcome: PolicyOutcome): SearchPresentationMeta {
+  if (outcome.kind !== 'match') {
+    return { state: outcome.kind, message: outcome.kind === 'denied' ? outcome.message : describeOutcome(outcome) }
+  }
+  return {
+    state: 'match',
+    // Every citation this call returned, and only those, so a card can never
+    // show another call's (or another account's) passage.
+    message: describeOutcome(outcome),
+    citations: outcome.passages.map((passage): CitationMeta => ({
+      citationId: passage.citationId,
+      filename: passage.filename,
+      pages: [...passage.pages],
+      doc: passage.docId,
+      chunk: passage.chunkId,
+      content: passage.content,
+      truncated: passage.contentTruncated,
+    })),
+  }
+}
+
 /** Outcome the model must report, when it cannot answer from a real match. */
 export function describeOutcome(outcome: PolicyOutcome): string {
   switch (outcome.kind) {

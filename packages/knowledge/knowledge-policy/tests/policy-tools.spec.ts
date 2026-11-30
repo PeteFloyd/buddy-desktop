@@ -79,14 +79,27 @@ async function gateway(script: GatewayScript): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 }
 
+/** One call's value: the model-facing text plus the projection the card uses. */
+interface SearchValue {
+  readonly text: string
+  readonly state: string
+  readonly citations?: readonly { readonly filename: string; readonly pages: readonly number[] }[]
+}
+
 interface ToolHost {
-  readonly tools: Map<string, { execute: (args: Record<string, unknown>, exec: { signal: AbortSignal }) => Promise<string> }>
+  readonly tools: Map<string, {
+    execute: (args: Record<string, unknown>, exec: { signal: AbortSignal }) => Promise<unknown>
+    output: { presentationMeta?: (args: unknown, value: never) => unknown }
+  }>
   readonly headers: () => unknown
 }
 
 /** Mount the plugin's `apply` against a minimal host, capturing its registrations. */
 function mountPlugin(origin: string): ToolHost {
-  const tools = new Map<string, { execute: (args: Record<string, unknown>, exec: { signal: AbortSignal }) => Promise<string> }>()
+  const tools = new Map<string, {
+    execute: (args: Record<string, unknown>, exec: { signal: AbortSignal }) => Promise<unknown>
+    output: { presentationMeta?: (args: unknown, value: never) => unknown }
+  }>()
   const sections: unknown[] = []
   const host = {
     buddyAccount: {
@@ -96,7 +109,7 @@ function mountPlugin(origin: string): ToolHost {
       ),
     },
     tools: {
-      register: (definition: { name: string; execute: unknown }) => {
+      register: (definition: { name: string; execute: unknown; output: unknown }) => {
         tools.set(definition.name, definition as never)
         return () => {}
       },
@@ -158,11 +171,17 @@ describe('policy tools', () => {
     const search = host.tools.get('search_policy')
     expect(search).toBeDefined()
 
-    const output = await search!.execute({ query: '差旅报销需要哪些材料？' }, { signal: new AbortController().signal })
-    expect(output).toContain('差旅报销办法.docx')
-    expect(output).toContain('第 3 页')
-    expect(output).toContain('第八条 员工申请差旅报销时')
-    expect(output).toContain('doc=doc-1 chunk=chunk-8')
+    const value = await search!.execute(
+      { query: '差旅报销需要哪些材料？' },
+      { signal: new AbortController().signal },
+    ) as SearchValue
+    expect(value.text).toContain('差旅报销办法.docx')
+    expect(value.text).toContain('第 3 页')
+    expect(value.text).toContain('第八条 员工申请差旅报销时')
+    expect(value.text).toContain('doc=doc-1 chunk=chunk-8')
+    // The card projection names exactly the passage this call returned.
+    expect(value.state).toBe('match')
+    expect(value.citations).toEqual([{ citationId: 'K1', filename: '差旅报销办法.docx', pages: [3], doc: 'doc-1', chunk: 'chunk-8', content: PASSAGE.content, truncated: false }])
     // The employee's own session authorizes the call, and no library id is sent.
     expect(script.seen).toHaveLength(1)
     expect(script.seen[0]!.authorization).toBe('Bearer employee-session')
@@ -182,7 +201,7 @@ describe('policy tools', () => {
     const output = await read.execute(
       { doc: 'doc-1', chunk: 'chunk-8' },
       { signal: new AbortController().signal },
-    )
+    ) as string
     expect(output).toContain('第八条 员工申请差旅报销时')
     expect(output).toContain('第 3 页')
     expect(script.seen[0]!.authorization).toBe('Bearer employee-session')
@@ -193,44 +212,60 @@ describe('policy tools', () => {
     const script: GatewayScript = { status: 403, seen: [] }
     const origin = await gateway(script)
     const host = mountPlugin(origin)
-    const output = await host.tools.get('search_policy')!.execute(
+    const value = await host.tools.get('search_policy')!.execute(
       { query: '差旅报销需要哪些材料？' },
       { signal: new AbortController().signal },
-    )
-    expect(output).toContain('无权')
-    expect(output).not.toContain('第八条')
+    ) as SearchValue
+    // The ticket fixes this sentence; it is the whole answer for a refusal.
+    expect(value.text).toBe('当前账号无权查看规章制度知识库')
+    expect(value.state).toBe('denied')
+    expect(value.citations).toBeUndefined()
   })
 
   it('reports an empty library honestly and never as a fault', async () => {
     const script: GatewayScript = { status: 200, seen: [], receipt: { query: '公司年会时间？', passages: [] } }
     const origin = await gateway(script)
     const host = mountPlugin(origin)
-    const output = await host.tools.get('search_policy')!.execute({ query: '公司年会时间？' }, { signal: new AbortController().signal })
-    expect(output).toContain('no passage')
-    expect(output).not.toContain('unavailable')
+    const value = await host.tools.get('search_policy')!.execute(
+      { query: '公司年会时间？' },
+      { signal: new AbortController().signal },
+    ) as SearchValue
+    expect(value.text).toContain('no passage')
+    expect(value.text).not.toContain('unavailable')
+    expect(value.state).toBe('empty')
   })
 
   it('reports an outage as an outage and keeps the session', async () => {
     const script: GatewayScript = { status: 500, seen: [] }
     const origin = await gateway(script)
     const host = mountPlugin(origin)
-    const output = await host.tools.get('search_policy')!.execute({ query: '差旅报销？' }, { signal: new AbortController().signal })
-    expect(output).toContain('unavailable')
+    const value = await host.tools.get('search_policy')!.execute(
+      { query: '差旅报销？' },
+      { signal: new AbortController().signal },
+    ) as SearchValue
+    expect(value.text).toContain('unavailable')
+    expect(value.state).toBe('unavailable')
     expect(describeOutcome({ kind: 'unavailable', reason: 'upstream', message: 'x' })).toContain('unavailable')
   })
 
   it('refuses to search before anyone is signed in', async () => {
     const host = mountPlugin('')
-    const output = await host.tools.get('search_policy')!.execute({ query: '差旅报销？' }, { signal: new AbortController().signal })
-    expect(output).toContain('无权')
+    const value = await host.tools.get('search_policy')!.execute(
+      { query: '差旅报销？' },
+      { signal: new AbortController().signal },
+    ) as SearchValue
+    expect(value.text).toBe('当前账号无权查看规章制度知识库')
   })
 
   it('does not look up a question too short to be one', async () => {
     const script: GatewayScript = { status: 200, seen: [], receipt: { query: ' ?', passages: [PASSAGE] } }
     const origin = await gateway(script)
     const host = mountPlugin(origin)
-    const output = await host.tools.get('search_policy')!.execute({ query: ' ?' }, { signal: new AbortController().signal })
-    expect(output).toContain('请提出具体的规章制度问题')
+    const value = await host.tools.get('search_policy')!.execute(
+      { query: ' ?' },
+      { signal: new AbortController().signal },
+    ) as SearchValue
+    expect(value.text).toContain('请提出具体的规章制度问题')
     expect(script.seen).toHaveLength(0)
   })
 

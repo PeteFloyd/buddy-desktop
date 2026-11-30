@@ -15,6 +15,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-buddy-account'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
@@ -25,6 +26,7 @@ import {
   DENIED_MESSAGE,
   isPolicyQuestion,
   parseDocument,
+  searchPresentationMeta,
   type PolicyDocument,
   type PolicyOutcome,
 } from './core.ts'
@@ -163,13 +165,29 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
       query: { type: 'string', required: true, description: 'The employee\'s question, in their own words and language.' },
     },
     output: {
-      schema: { type: 'string' },
-      render: (_args, value) => [{ type: 'text', text: value }],
+      // One structured value per call: its text is the model-facing answer and
+      // its projection is the card, so neither can borrow another call's state.
+      // One object per call: `citations` is present exactly when this call
+      // matched, so a card never borrows another call's passages.
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          text: { type: 'string', required: true },
+          state: { type: 'string', required: true },
+          citations: { type: 'array' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text ?? '' }],
+      presentationMeta: (_args, value) => {
+        const state = value.state ?? 'empty'
+        return 'citations' in value ? { state, citations: value.citations } : { state }
+      },
     },
     async execute(args, exec) {
       exec.signal.throwIfAborted()
       const query = typeof args.query === 'string' ? args.query : ''
-      if (!isPolicyQuestion(query)) return '请提出具体的规章制度问题。'
+      if (!isPolicyQuestion(query)) return { text: '请提出具体的规章制度问题。', state: 'empty' }
       const outcome = await request({ ...options, origin }, SEARCH_PATH, {
         method: 'POST',
         headers: {
@@ -179,7 +197,13 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
         body: JSON.stringify({ query }),
         signal: exec.signal,
       })
-      return outcome.kind === 'match' ? renderMatch(outcome) : describeOutcome(outcome)
+      const meta = searchPresentationMeta(outcome)
+      const text = outcome.kind === 'match' ? renderMatch(outcome) : describeOutcome(outcome)
+      // Plain JSON: the value crosses a projection snapshot unchanged.
+      const citations: JsonValue[] | undefined = meta.citations as JsonValue[] | undefined
+      return citations === undefined
+        ? { text, state: meta.state }
+        : { text, state: meta.state, citations }
     },
   }))
 
