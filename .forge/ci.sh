@@ -20,6 +20,7 @@ for p in \
   apps/desktop/tests/welcome-renderer.client.spec.tsx \
   apps/desktop/tests/welcome-startup.spec.ts \
   apps/desktop/tests/installer-locales.spec.ts \
+  apps/desktop/tests/product-identity.spec.ts \
   apps/desktop/tests/profile-mcp.spec.ts \
   apps/desktop/tests/main-startup.spec.ts; do
   if [[ -e "$p" ]]; then

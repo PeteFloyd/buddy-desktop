@@ -143,8 +143,10 @@ FunctionEnd
 
 ; Upgrade replacement retains integrations; KEEP_APP_DATA controls only user data.
 !define /ifndef DSH_COMMAND_ENVIRONMENT_KEY "Environment"
-!define /ifndef DSH_COMMAND_OWNER_KEY "Software\DeepSeekHarness\Command"
-!define /ifndef DSH_PROTOCOL_KEY "Software\Classes\dsh"
+; Shanqiao owns its own registration keys: a legacy DeepSeek Harness installation
+; keeps its command owner, its dsh:// protocol and its PATH entries untouched.
+!define /ifndef DSH_COMMAND_OWNER_KEY "Software\ShanqiaoAIPlatform\Command"
+!define /ifndef DSH_PROTOCOL_KEY "Software\Classes\shanqiao"
 !define /ifndef DSH_COMMAND_MUTEX "default"
 Function un.CleanRegistration
   ${If} ${isUpdated}

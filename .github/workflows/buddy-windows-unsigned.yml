@@ -1,4 +1,4 @@
-name: Buddy Desktop · Windows · Unsigned
+name: 山桥AI平台 · Windows · Unsigned
 
 # Unsigned Windows packaging on GitHub-hosted windows-latest: no self-hosted
 # runner, no EV hardware token, no updater feed. The artifact proves the build
@@ -63,8 +63,10 @@ jobs:
       - name: Write unsigned Windows package settings
         shell: bash
         run: |
+          # The appId comes from apps/desktop/scripts/desktop-product-identity.mjs,
+          # so this file only selects the packaging mode and cannot re-register
+          # Shanqiao under the legacy DSH identity.
           printf '%s\n' \
-            'DSH_DESKTOP_APP_ID=com.deepseek.dsh' \
             'DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3' \
             > apps/desktop/.env.windows
 
@@ -95,7 +97,7 @@ jobs:
       - name: Upload the unsigned installer
         uses: actions/upload-artifact@v4
         with:
-          name: buddy-desktop-windows-unsigned
+          name: shanqiao-ai-platform-windows-unsigned
           if-no-files-found: error
           retention-days: 14
           path: |
