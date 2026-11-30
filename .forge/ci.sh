@@ -16,6 +16,7 @@ node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --types no
 TARGETS=()
 for p in \
   packages/account/buddy-account/tests \
+  packages/knowledge/knowledge-local/tests \
   packages/llm/llm-buddy-account/tests \
   apps/desktop/tests/welcome-renderer.client.spec.tsx \
   apps/desktop/tests/welcome-startup.spec.ts \
