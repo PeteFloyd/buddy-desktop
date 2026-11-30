@@ -15,7 +15,7 @@ import {
   parseDocument,
   parseReceipt,
 } from '../src/core.ts'
-import { apply } from '../src/index.ts'
+import { apply, readPolicySource } from '../src/index.ts'
 
 const running: Array<() => Promise<void>> = []
 afterEach(async () => { while (running.length > 0) await running.pop()!() })
@@ -92,6 +92,8 @@ interface ToolHost {
     output: { presentationMeta?: (args: unknown, value: never) => unknown }
   }>
   readonly headers: () => unknown
+  /** The host context the plugin was mounted with, for service entry points. */
+  readonly ctx: never
 }
 
 /** Mount the plugin's `apply` against a minimal host, capturing its registrations. */
@@ -102,6 +104,7 @@ function mountPlugin(origin: string): ToolHost {
   }>()
   const sections: unknown[] = []
   const host = {
+    get: (key: string) => (key === 'buddyAccount' ? host.buddyAccount : undefined),
     buddyAccount: {
       originOf: () => origin,
       resolveRequestCredential: () => (
@@ -120,7 +123,7 @@ function mountPlugin(origin: string): ToolHost {
     },
   }
   apply(host as never, { origin: () => origin })
-  return { tools, headers: () => sections }
+  return { tools, headers: () => sections, ctx: host as never }
 }
 
 describe('policy receipt decoding', () => {
@@ -272,5 +275,47 @@ describe('policy tools', () => {
   it('registers guidance that forbids invented clauses', () => {
     const host = mountPlugin('http://127.0.0.1:1')
     expect(host.headers()).toHaveLength(1)
+  })
+})
+
+describe('citation click read-back', () => {
+  it('returns the cited passage with the employee session attached', async () => {
+    const script: GatewayScript = {
+      status: 200,
+      seen: [],
+      document: { docId: 'doc-1', chunkId: 'chunk-8', content: PASSAGE.content, pages: [3] },
+    }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    const view = await readPolicySource(host.ctx, { origin: () => origin }, 'doc-1', 'chunk-8')
+    // The card shows the original text and the page the library reported.
+    expect(view).toEqual({ ok: true, content: PASSAGE.content, pages: [3] })
+    expect(script.seen[0]!.authorization).toBe('Bearer employee-session')
+    expect(script.seen[0]!.path).toBe(DOCUMENT_PATH('doc-1', 'chunk-8'))
+  })
+
+  it('tells a refused employee the fixed sentence rather than showing text', async () => {
+    const script: GatewayScript = { status: 403, seen: [] }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    const view = await readPolicySource(host.ctx, { origin: () => origin }, 'doc-1', 'chunk-8')
+    expect(view.ok).toBe(false)
+    expect(view.denied).toBe(true)
+    expect(view.message).toBe('当前账号无权查看规章制度知识库')
+    expect(view.content).toBeUndefined()
+  })
+
+  it('never shows another passage\'s text for the clicked one', async () => {
+    const script: GatewayScript = {
+      status: 200,
+      seen: [],
+      // The gateway answered for a different chunk.
+      document: { docId: 'doc-1', chunkId: 'chunk-9', content: '第九条 无关条文', pages: [9] },
+    }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    const view = await readPolicySource(host.ctx, { origin: () => origin }, 'doc-1', 'chunk-8')
+    expect(view.ok).toBe(false)
+    expect(view.content).toBeUndefined()
   })
 })

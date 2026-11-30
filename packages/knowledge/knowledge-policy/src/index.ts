@@ -248,3 +248,51 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
     text: GUIDANCE,
   })
 }
+
+/**
+ * The one read-back the client performs when an employee clicks a citation.
+ *
+ * It is a Host service rather than a client fetch because authorization lives
+ * in the Host: the employee's Shanqiao session and their own HQ credential are
+ * attached here, and the renderer never holds either. The reply is narrowed to
+ * what the citation card displays, so a refusal, an outage and a real passage
+ * stay distinguishable on screen.
+ */
+export interface PolicySourceView {
+  readonly ok: boolean
+  /** Verbatim original text, present only for a real passage. */
+  readonly content?: string
+  /** Pages the library reported; empty when it reported none. */
+  readonly pages?: readonly number[]
+  /** Message for a refusal or an outage; the ticket fixes the refusal wording. */
+  readonly message?: string
+  readonly denied?: boolean
+}
+
+/**
+ * Mobile-friendly entry point for a citation click.
+ * @param docId - document id recorded in the citation.
+ * @param chunkId - chunk id recorded in the citation.
+ * @returns the passage, or why it cannot be shown.
+ */
+export async function readPolicySource(
+  ctx: Context,
+  options: PolicyToolsOptions,
+  docId: string,
+  chunkId: string,
+): Promise<PolicySourceView> {
+  const account = ctx.get('buddyAccount')
+  if (account === undefined) return { ok: false, denied: true, message: DENIED_MESSAGE }
+  const originOf = (): string => (options.origin === undefined ? account.originOf() : options.origin())
+  const answer = await requestDocument(
+    { ...options, origin: originOf },
+    account.resolveRequestCredential()?.headers ?? {},
+    docId,
+    chunkId,
+    new AbortController().signal,
+  )
+  if (answer.kind === 'rejected') {
+    return { ok: false, denied: answer.message === DENIED_MESSAGE, message: answer.message }
+  }
+  return { ok: true, content: answer.document.content, pages: [...answer.document.pages] }
+}
