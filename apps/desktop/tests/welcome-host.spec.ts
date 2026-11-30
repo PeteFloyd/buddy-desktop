@@ -121,3 +121,30 @@ describe('desktop welcome Web operations', () => {
     expect(JSON.parse(init!.body as string)).toMatchObject({ payload: { args: { event } } })
   })
 })
+
+it('carries SSO proof only over authenticated Host RPC and decodes safe results', async () => {
+  const attempt = { attemptId: 'a1', proof: 'private-proof', authorizeUrl: 'https://tyrz.crec.cn/idp/oauth2/authorize?state=random-state', expiresAt: Date.now() + 60_000 }
+  const calls: Array<{ method: string; args: unknown }> = []
+  const backend = connectDesktopWelcome(url, cookie, async (_url, init) => {
+    expect(init?.headers).toMatchObject({ cookie })
+    const { rpcId, method, payload } = JSON.parse(init!.body as string)
+    calls.push({ method, args: payload.args })
+    const value = method.endsWith('/startSso') ? { ok: true, attempt }
+      : method.endsWith('/completeSso') ? { ok: true, state: { ...SIGNED_IN, token: 'must-not-leak' } } : undefined
+    return Response.json({ type: 'server-response', rpcId, result: { ok: true, value } })
+  })
+  expect(await backend.startSso()).toEqual({ ok: true, attempt })
+  const input = { attemptId: 'a1', proof: 'private-proof', state: 'random-state', code: 'company-code' }
+  expect(await backend.completeSso(input)).toEqual({ ok: true, state: SIGNED_IN })
+  await backend.cancelSso('a1', 'private-proof')
+  expect(calls).toEqual([
+    { method: 'buddyAccount/startSso', args: {} },
+    { method: 'buddyAccount/completeSso', args: input },
+    { method: 'buddyAccount/cancelSso', args: { attemptId: 'a1', proof: 'private-proof' } },
+  ])
+})
+
+it('does not report a failed Host cancellation as success', async () => {
+  const backend = connectDesktopWelcome(url, cookie, async () => { throw new Error('disconnected') })
+  await expect(backend.cancelSso('a1', 'proof')).rejects.toThrow('disconnected')
+})

@@ -12,9 +12,12 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import type { CredentialKey } from '@deepseek-ai/dsh-credentials'
 import Schema from '@deepseek-ai/schemastery'
-import { parseGrant, parseLoginResponse, parseMeResponse, resolveAuthOrigin, signInErrorCode } from './core.ts'
+import {
+  parseGrant, parseLoginResponse, parseMeResponse, parseSsoStart, resolveAuthOrigin, signInErrorCode, ssoErrorCode,
+} from './core.ts'
 import type {
-  BuddyAccountState, BuddyGrantPayload, BuddyRequestCredential, BuddySignInErrorCode,
+  BuddyAccountState, BuddyGrantPayload, BuddyRequestCredential, BuddySignInErrorCode, BuddySsoAttempt,
+  BuddySsoErrorCode,
 } from './types.ts'
 
 export * from './types.ts'
@@ -72,6 +75,7 @@ export class BuddyAccount extends TypertRemoteService {
   private readonly runningTaskReports = new Set<() => boolean>()
   private removing: Promise<BuddyAccountState> | undefined
   private closed = false
+  private sso: { readonly epoch: number; readonly attempt: BuddySsoAttempt; phase: 'waiting' | 'exchanging' } | undefined
 
   /**
    * @param ctx - Host with the credentials service.
@@ -82,8 +86,11 @@ export class BuddyAccount extends TypertRemoteService {
     const resolved = Config(config)
     this.origin = resolveAuthOrigin(resolved.authOrigin === '' ? process.env.BUDDY_AUTH_ORIGIN ?? '' : resolved.authOrigin)
     this.timeout = resolved.requestTimeoutMs
-    ctx.effect(() => () => {
+    ctx.effect(() => async () => {
+      const attempt = this.sso?.attempt
+      const cancelling = attempt === undefined ? undefined : this.cancelSso(attempt.attemptId, attempt.proof)
       this.closed = true
+      await cancelling
       this.generation?.controller.abort()
     }, 'buddy-account: active sign-in lifetime')
   }
@@ -133,8 +140,13 @@ export class BuddyAccount extends TypertRemoteService {
   async signIn(username: string, password: string): Promise<BuddyAccountState> {
     const account = username.trim()
     if (account === '') throw new Error('buddy-account: a username is required')
-    await this.removing
+    const previous = this.sso?.attempt
+    const cancelling = previous === undefined ? undefined : this.cancelSso(previous.attemptId, previous.proof)
     const epoch = ++this.epoch
+    await this.removing
+    await cancelling
+    if (!this.isCurrent(epoch)) return this.state
+    this.sso = undefined
     this.state = { status: 'signing_in', username: account }
     this.changed()
     const failed = (errorCode: BuddySignInErrorCode): BuddyAccountState => {
@@ -168,6 +180,128 @@ export class BuddyAccount extends TypertRemoteService {
     // sign-out cannot slip between them.
     if (committed && this.isCurrent(epoch)) this.activate(grant)
     return this.state
+  }
+
+  /**
+   * Begin a company single-sign-on attempt. The gateway hands back the browser
+   * entry and a proof only this window holds; the attempt itself creates no
+   * session until `completeSso`.
+   * @returns the attempt, or the panel's failure code.
+   */
+  @Remote
+  async startSso(): Promise<{ ok: true; attempt: BuddySsoAttempt } | { ok: false; errorCode: BuddySsoErrorCode }> {
+    const previous = this.sso?.attempt
+    const cancelling = previous === undefined ? undefined : this.cancelSso(previous.attemptId, previous.proof)
+    const epoch = ++this.epoch
+    await this.removing
+    await cancelling
+    if (!this.isCurrent(epoch)) return { ok: false, errorCode: 'SSO_CANCELLED' }
+    const response = await this.request('/api/auth/sso/start', { method: 'POST', headers: { 'content-type': 'application/json' } })
+    if (response === undefined) return { ok: false, errorCode: 'SSO_UNAVAILABLE' }
+    if (!response.ok) {
+      return { ok: false, errorCode: ssoErrorCode(response.status, await this.errorCodeOf(response)) }
+    }
+    const attempt = parseSsoStart(await response.json().catch(() => undefined))
+    if (attempt === undefined) return { ok: false, errorCode: 'SSO_FAILED' }
+    if (!this.isCurrent(epoch)) {
+      await this.cancelSso(attempt.attemptId, attempt.proof)
+      return { ok: false, errorCode: 'SSO_CANCELLED' }
+    }
+    this.sso = { epoch, attempt, phase: 'waiting' }
+    return { ok: true, attempt }
+  }
+
+  /**
+   * Finish one attempt with the authorization code its callback received. The
+   * result is an ordinary `signed_in` session, identical to a password sign-in.
+   * @param input - the attempt, its proof, the callback code and the returned state.
+   * @returns the account state after the attempt.
+   */
+  @Remote
+  async completeSso(input: {
+    attemptId: string
+    proof: string
+    code: string
+    state: string
+  }): Promise<{ ok: true; state: BuddyAccountState } | { ok: false; errorCode: BuddySsoErrorCode }> {
+    await this.removing
+    const operation = this.sso
+    if (operation === undefined || !this.isCurrent(operation.epoch)
+      || operation.phase !== 'waiting' || operation.attempt.attemptId !== input.attemptId
+      || operation.attempt.proof !== input.proof
+      || new URL(operation.attempt.authorizeUrl).searchParams.get('state') !== input.state) {
+      return { ok: false, errorCode: 'SSO_FAILED' }
+    }
+    if (operation.attempt.expiresAt <= Date.now()) {
+      await this.cancelSso(input.attemptId, input.proof)
+      return { ok: false, errorCode: 'SSO_ATTEMPT_EXPIRED' }
+    }
+    const epoch = operation.epoch
+    operation.phase = 'exchanging'
+    this.state = { status: 'signing_in', username: 'SSO' }
+    this.changed()
+    const failed = (errorCode: BuddySsoErrorCode): { ok: false; errorCode: BuddySsoErrorCode } => {
+      if (this.isCurrent(epoch)) {
+        this.sso = undefined
+        // The state union carries password failures only; the panel owns SSO copy.
+        this.state = { status: 'signed_out', reason: 'initial' }
+        this.changed()
+      }
+      return { ok: false, errorCode }
+    }
+    const response = await this.request('/api/auth/sso/complete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    })
+    if (response === undefined) return failed('SSO_UNAVAILABLE')
+    if (!response.ok) return failed(ssoErrorCode(response.status, await this.errorCodeOf(response)))
+    const payload = parseLoginResponse(await response.json().catch(() => undefined))
+    if (payload === undefined) return failed('SSO_FAILED')
+    if (!this.isCurrent(epoch)) return failed('SSO_CANCELLED')
+    if (operation.attempt.expiresAt <= Date.now()) return failed('SSO_ATTEMPT_EXPIRED')
+    const grant: BuddyGrantPayload = { version: 1, token: payload.token, origin: this.origin, user: payload.user }
+    const committed = await this.commitGrant(epoch, grant)
+    if (operation.attempt.expiresAt <= Date.now()) {
+      await this.cancelSso(input.attemptId, input.proof)
+      return failed('SSO_ATTEMPT_EXPIRED')
+    }
+    // No suspension between the epoch check and publication, so a concurrent
+    // sign-out cannot slip between them.
+    if (!committed || !this.isCurrent(epoch)) return failed('SSO_FAILED')
+    this.sso = undefined
+    this.activate(grant)
+    return { ok: true, state: this.state }
+  }
+
+  /**
+   * Cancel an attempt this window no longer wants. The gateway leaves a
+   * completed sign-in alone, so this can never end someone's session.
+   * @param attemptId - attempt to cancel. @param proof - the proof that attempt issued.
+   */
+  @Remote
+  async cancelSso(attemptId: string, proof: string): Promise<void> {
+    const operation = this.sso
+    if (operation?.attempt.attemptId === attemptId && operation.attempt.proof === proof
+      && this.isCurrent(operation.epoch)) {
+      this.epoch++
+      this.sso = undefined
+      if (operation.phase === 'exchanging') {
+        // Queue behind any grant write already admitted by the credential store.
+        // New sign-ins wait for removal, so cleanup cannot delete their grant.
+        this.removing = this.ctx.credentials.deleteRecord(RECORD).then(() => this.state)
+          .finally(() => { this.removing = undefined })
+      }
+      if (this.state.status === 'signing_in') {
+        this.state = { status: 'signed_out', reason: 'initial' }
+        this.changed()
+      }
+    }
+    await Promise.all([this.removing, this.request('/api/auth/sso/cancel', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ attemptId, proof }),
+    })])
   }
 
   /**
@@ -212,6 +346,7 @@ export class BuddyAccount extends TypertRemoteService {
       // stale from this instant and cannot write the record back.
       this.epoch++
       const current = this.generation
+      this.sso = undefined
       await this.ctx.credentials.deleteRecord(RECORD)
       this.publishSignedOut('manual_logout')
       if (current !== undefined) void this.revoke(current)

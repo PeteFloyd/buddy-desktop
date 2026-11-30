@@ -1,9 +1,9 @@
 /** Native welcome operations using the shared Web authentication and RPC APIs. */
 
 import type { ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
-import type { BuddyAccountState, BuddySignInErrorCode } from '@deepseek-ai/dsh-buddy-account/types'
+import type { BuddyAccountState, BuddySignInErrorCode, BuddySsoErrorCode } from '@deepseek-ai/dsh-buddy-account/types'
 import { randomUUID } from 'node:crypto'
-import { desktopAccountBackend, type DesktopAccountBackend } from './account-backend.ts'
+import { accountState, desktopAccountBackend, type DesktopAccountBackend } from './account-backend.ts'
 
 /** Metadata needed before the native entry or workspace becomes visible. */
 export interface WelcomeState {
@@ -34,10 +34,38 @@ export interface DesktopWelcomeBackend {
   signIn(username: string, password: string): Promise<
     { readonly ok: true; readonly state: BuddyAccountState } | { readonly ok: false; readonly errorCode: BuddySignInErrorCode }
   >
+  /**
+   * Begin one company single-sign-on attempt.
+   * @returns the browser entry and attempt identity, or the panel's failure code.
+   */
+  startSso(): Promise<
+    { readonly ok: true; readonly attempt: { attemptId: string; authorizeUrl: string; proof: string; expiresAt: number } }
+    | { readonly ok: false; readonly errorCode: BuddySsoErrorCode }
+  >
+  /**
+   * Finish one attempt with the callback it received.
+   * @param input - attempt, proof, authorization code and returned state.
+   * @returns the signed-in state, or the panel's failure code.
+   */
+  completeSso(input: { attemptId: string; proof: string; code: string; state: string }): Promise<
+    { readonly ok: true; readonly state: BuddyAccountState } | { readonly ok: false; readonly errorCode: BuddySsoErrorCode }
+  >
+  /** @param attemptId - attempt to cancel. @param proof - the attempt's proof. */
+  cancelSso(attemptId: string, proof: string): Promise<void>
 }
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Narrow one SSO failure code to the set the panel can render. */
+function ssoFailure(value: unknown): BuddySsoErrorCode {
+  switch (value) {
+    case 'SSO_CANCELLED': case 'SSO_ATTEMPT_EXPIRED': case 'SSO_IDENTITY_UNBOUND':
+    case 'SSO_ACCOUNT_DISABLED': case 'SSO_UNAVAILABLE': case 'SSO_CALLBACK_UNAVAILABLE': case 'SSO_FAILED':
+      return value
+    default: return 'SSO_FAILED'
+  }
 }
 
 /** Read one failed attempt's safe error code, defaulting to a connection failure. */
@@ -114,6 +142,43 @@ export function connectDesktopWelcome(
     },
     async report(event) { await invoke({ namespace: 'productAnalytics', method: 'report', args: { event } }, AbortSignal.timeout(1000)) },
     async readLocalePreference() { return (await preferences()).localePreference },
+    async startSso() {
+      try {
+        const result = await invoke({ namespace: 'buddyAccount', method: 'startSso', args: {} })
+        if (!record(result)) throw new Error('desktop welcome: invalid SSO start result')
+        if (result.ok === true && record(result.attempt)) {
+          const { attemptId, authorizeUrl, proof, expiresAt } = result.attempt
+          if (typeof attemptId !== 'string' || typeof authorizeUrl !== 'string'
+            || typeof proof !== 'string' || typeof expiresAt !== 'number') {
+            throw new Error('desktop welcome: invalid SSO attempt')
+          }
+          return { ok: true, attempt: { attemptId, authorizeUrl, proof, expiresAt } }
+        }
+        const code = ssoFailure(result.errorCode)
+        return { ok: false, errorCode: code }
+      } catch {
+        return { ok: false, errorCode: 'SSO_UNAVAILABLE' }
+      }
+    },
+    async completeSso(input) {
+      try {
+        const result = await invoke({
+          namespace: 'buddyAccount', method: 'completeSso', args: input,
+        })
+        if (!record(result)) throw new Error('desktop welcome: invalid SSO result')
+        if (result.ok === true) {
+          const state = accountState(result.state)
+          if (state.status !== 'signed_in') throw new Error('desktop welcome: invalid SSO state')
+          return { ok: true, state }
+        }
+        return { ok: false, errorCode: ssoFailure(result.errorCode) }
+      } catch {
+        return { ok: false, errorCode: 'SSO_UNAVAILABLE' }
+      }
+    },
+    async cancelSso(attemptId, proof) {
+      await invoke({ namespace: 'buddyAccount', method: 'cancelSso', args: { attemptId, proof } }, AbortSignal.timeout(10_000))
+    },
     async signIn(username, password) {
       try {
         const state = await invoke({ namespace: 'buddyAccount', method: 'signIn', args: { username, password } })

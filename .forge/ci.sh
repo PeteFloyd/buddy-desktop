@@ -12,6 +12,8 @@ if [[ ! -x node_modules/.bin/vitest ]]; then
 fi
 
 node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --types node --target es2024 --module nodenext --allowImportingTsExtensions apps/desktop/src/login-shell-environment.ts
+node_modules/.bin/tsc -b vendor/cordis vendor/schemastery
+node_modules/.bin/tsc -p .forge/tsconfig.login.json
 
 TARGETS=()
 for p in \
@@ -20,6 +22,9 @@ for p in \
   packages/llm/llm-buddy-account/tests \
   apps/desktop/tests/welcome-renderer.client.spec.tsx \
   apps/desktop/tests/welcome-startup.spec.ts \
+  apps/desktop/tests/sso-coordinator.spec.ts \
+  apps/desktop/tests/welcome-window.spec.ts \
+  apps/desktop/tests/welcome-host.spec.ts \
   apps/desktop/tests/installer-locales.spec.ts \
   apps/desktop/tests/product-identity.spec.ts \
   apps/desktop/tests/data-root.spec.ts \

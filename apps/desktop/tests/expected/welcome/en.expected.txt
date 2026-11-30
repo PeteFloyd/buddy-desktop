@@ -1,5 +1,6 @@
 Shanqiao AI Platform
 Shanqiao AI Platform
+Single sign-on
 Welcome back
 Sign in to continue your work
 Enter your email or account [text]

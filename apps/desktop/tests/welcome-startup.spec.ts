@@ -7,7 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { BrowserWindowConstructorOptions } from 'electron'
 import type { DesktopLocale } from '../src/locale.ts'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
-import type { WelcomeOperations } from '../src/welcome-api.ts'
+import type { WelcomeHostOperations as WelcomeOperations, WelcomeSsoOperations } from '../src/welcome-api.ts'
 import { DESKTOP_IPC } from '../src/ipc.ts'
 
 const state = vi.hoisted(() => ({
@@ -39,6 +39,8 @@ const state = vi.hoisted(() => ({
   windowOptions: undefined as BrowserWindowConstructorOptions | undefined,
   menu: vi.fn(),
   operations: undefined as WelcomeOperations | undefined,
+  sso: undefined as WelcomeSsoOperations | undefined,
+  ssoStart: vi.fn(async () => ({ ok: false as const, errorCode: 'SSO_UNAVAILABLE' as const })),
   nativeTheme: { themeSource: 'system', shouldUseDarkColors: false, on: vi.fn(), removeListener: vi.fn() },
 }))
 
@@ -136,6 +138,8 @@ vi.mock('../src/welcome-backend.ts', () => ({
         localePreference: state.preference, themePreference: state.themePreference }
     },
     signIn: async () => ({ ok: false, errorCode: 'INVALID_CREDENTIALS' }),
+    startSso: state.ssoStart,
+    cancelSso: async () => {},
     account: {
       watch: (listener: (value: BuddyAccountState) => void, _failed: () => void, expired: () => void) => {
         state.accountListener = listener
@@ -160,7 +164,8 @@ vi.mock('../src/update-coordinator.ts', () => ({ DesktopUpdateCoordinator: class
   dispose = vi.fn()
 } }))
 vi.mock('../src/welcome-window.ts', () => ({
-  openWelcomeWindow: async (locale: DesktopLocale, operations: WelcomeOperations) => {
+  openWelcomeWindow: async (locale: DesktopLocale, operations: WelcomeOperations, sso: WelcomeSsoOperations) => {
+    state.sso = sso
     state.welcomeLocale = locale
     state.operations = operations
     await state.beforeWelcome()
@@ -225,6 +230,8 @@ it.each([false, true])('starts welcome onboarding without carrying update focus 
   expect(state.loadWorkspace).toHaveBeenCalledExactlyOnceWith('dsh-app://app/')
   expect(state.showWorkspace).not.toHaveBeenCalled()
   state.loadWorkspace.mockClear()
+  expect(await state.sso!.start()).toEqual({ ok: false, errorCode: 'SSO_UNAVAILABLE' })
+  expect(state.ssoStart).toHaveBeenCalledOnce()
   expect(state.welcomeLocale).toMatchObject({ id: 'zh-CN' })
   expect(await state.operations!.takeNotice()).toBeUndefined()
   expect(state.dialogLocale!().id).toBe('zh-CN')

@@ -28,6 +28,7 @@ import {
 import { resolveDesktopPaths } from './paths.ts'
 import { PRODUCT_NAME, PRODUCT_SCHEME } from './product-identity.ts'
 import { resolveShanqiaoHome, withShanqiaoHome } from './data-root.ts'
+import { createSsoCoordinator, resolveSsoCallback } from './sso-coordinator.ts'
 import { DesktopProjectManager } from './project-manager.ts'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
 import { DesktopPlatformView, PLATFORM_IPC, platformBounds } from './platform-view.ts'
@@ -50,7 +51,7 @@ import { pruneCrashReports, RendererConsoleTail, writeCrashReport, type CrashRep
 import { OperationJournal } from './operation-journal.ts'
 import { runOperationReportJob, type OperationReportJobResult } from './operation-report-job.ts'
 import { openWelcomeWindow } from './welcome-window.ts'
-import { WELCOME_IPC, needsWelcome, type WelcomeNotice } from './welcome-api.ts'
+import { WELCOME_IPC, needsWelcome, type WelcomeNotice, type WelcomeSsoResult } from './welcome-api.ts'
 import { connectDesktopWelcome, type DesktopWelcomeBackend } from './welcome-backend.ts'
 import { DesktopUpdateJournal } from './update-journal.ts'
 import { DesktopUpdatePreparationError } from './update-error.ts'
@@ -408,6 +409,8 @@ async function main(): Promise<void> {
   let workspaceRecovery: Promise<void> | undefined
   let mainWindow: BrowserWindow | undefined
   let welcomeWindow: BrowserWindow | undefined
+  let welcomeSsoActive = false
+  let disposeWelcomeSso: (() => Promise<void>) | undefined
   const installFileDrag = (): (() => Promise<void>) => installDesktopFileDrag(
     event => assertProductSender(event),
     (address, signal) => {
@@ -558,7 +561,7 @@ async function main(): Promise<void> {
         stopAccount = accountBackend.watch((state) => {
           if (quitting) return
           if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
-          if (state.status === 'signed_in' && welcomeWindow !== undefined) void enterWorkspace({ activate: false }).catch(() => undefined)
+          if (state.status === 'signed_in' && welcomeWindow !== undefined) void enterWorkspace({ activate: welcomeSsoActive, focus: welcomeSsoActive }).catch(() => undefined)
           if (previousAccountStatus === 'signed_in' && state.status === 'signed_out') {
             void readWelcomeState().then(async (value) => {
               if (needsWelcome(value) && !quitting) {
@@ -592,6 +595,8 @@ async function main(): Promise<void> {
       stop: async () => {
         analyticsEnabled = false
         stopAccount?.()
+        await disposeWelcomeSso?.()
+        welcomeSsoActive = false
         try { await host.stop(requireCleanStop) }
         catch (error) {
           if (!requireCleanStop || !(error instanceof DesktopHostUncleanExitError)) throw error
@@ -1376,7 +1381,7 @@ async function main(): Promise<void> {
     })
     return window
   }
-  const enterWorkspace = async ({ activate = true }: { activate?: boolean } = {}): Promise<void> => {
+  const enterWorkspace = async ({ activate = true, focus = false }: { activate?: boolean; focus?: boolean } = {}): Promise<void> => {
     if (quitting) return
     const window = mainWindow ?? createMainWindow()
     await navigateMain(applicationUrl)
@@ -1397,6 +1402,7 @@ async function main(): Promise<void> {
       window.moveTop()
       window.focus()
     }
+    else if (focus) window.focus()
     if (activate && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
       window.webContents.openDevTools({ mode: 'detach' })
     }
@@ -1411,23 +1417,58 @@ async function main(): Promise<void> {
       return Promise.resolve()
     }
     openingWelcome ??= (async () => {
-      welcomeWindow = await openWelcomeWindow(locale, {
-        analytics: track,
-        analyticsEnabled: () => Promise.resolve(analyticsEnabled),
-        takeNotice: () => {
-          const notice = pendingWelcomeNotice
-          pendingWelcomeNotice = undefined
-          return Promise.resolve(notice)
-        },
-        signIn: async (username, password) => {
-          if (welcomeBackend === undefined) return { ok: false, errorCode: 'NETWORK_ERROR' }
-          const result = await welcomeBackend.signIn(username, password)
-          // The workspace opens from the account watch; this only reports the form's outcome.
-          return result
+      const initiatingBackend = welcomeBackend
+      if (initiatingBackend === undefined) throw new Error('desktop welcome: backend unavailable')
+      const ssoResults = new Set<(result: WelcomeSsoResult) => void>()
+      const sso = createSsoCoordinator({
+        address: resolveSsoCallback(),
+        start: () => initiatingBackend.startSso(),
+        complete: input => initiatingBackend.completeSso(input),
+        cancel: (attemptId, proof) => initiatingBackend.cancelSso(attemptId, proof),
+        openUrl: async (url) => { await shell.openExternal(url) },
+        onResult: (result) => {
+          if (!result.ok) welcomeSsoActive = false
+          for (const listener of ssoResults) listener(result)
         },
       })
+      disposeWelcomeSso = () => sso.dispose()
+      try {
+        welcomeWindow = await openWelcomeWindow(locale, {
+          analytics: track,
+          analyticsEnabled: () => Promise.resolve(analyticsEnabled),
+          takeNotice: () => {
+            const notice = pendingWelcomeNotice
+            pendingWelcomeNotice = undefined
+            return Promise.resolve(notice)
+          },
+          signIn: async (username, password) => {
+            if (welcomeBackend === undefined) return { ok: false, errorCode: 'NETWORK_ERROR' }
+            const result = await welcomeBackend.signIn(username, password)
+            // The workspace opens from the account watch; this only reports the form's outcome.
+            return result
+          },
+        }, {
+          start: async () => {
+            welcomeSsoActive = true
+            const result = await sso.begin()
+            if (!result.ok) welcomeSsoActive = false
+            return result
+          },
+          cancel: async (attemptId) => { await sso.cancel(attemptId) },
+          subscribe: (listener) => {
+            ssoResults.add(listener)
+            return () => { ssoResults.delete(listener) }
+          },
+        })
+      } catch (error) {
+        await sso.dispose()
+        throw error
+      }
       const window = welcomeWindow
       window.once('closed', () => {
+        welcomeSsoActive = false
+        void sso.dispose().catch(() => { console.warn('desktop SSO: window cleanup failed') })
+        ssoResults.clear()
         if (welcomeWindow === window) welcomeWindow = undefined
         if (enteredWorkspace || recovery.active) return
         // Nothing runs before the workspace opens. macOS keeps the Dock convention and drops the

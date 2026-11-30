@@ -1,0 +1,24 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "composite": false,
+    "incremental": false,
+    "rootDir": "..",
+    "jsx": "react-jsx",
+    "lib": ["es2024", "DOM", "DOM.Iterable"]
+  },
+  "files": [
+    "../apps/desktop/src/sso-coordinator.ts",
+    "../apps/desktop/src/welcome-window.ts",
+    "../apps/desktop/src/welcome-backend.ts",
+    "../apps/desktop/src/client/WelcomePage.tsx",
+    "../packages/client/ui-primitives/src/css-modules.d.ts",
+    "../packages/account/buddy-account/src/index.ts"
+  ],
+  "include": [],
+  "references": [
+    { "path": "../vendor/cordis" },
+    { "path": "../vendor/schemastery" }
+  ]
+}

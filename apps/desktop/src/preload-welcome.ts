@@ -3,7 +3,9 @@ import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
 
 import { contextBridge, ipcRenderer } from 'electron'
 import { resolveDesktopLocale } from './locale.ts'
-import { WELCOME_IPC, type WelcomeApi, type WelcomeNotice, type WelcomeSignInResult } from './welcome-api.ts'
+import {
+  WELCOME_IPC, type WelcomeApi, type WelcomeNotice, type WelcomeSignInResult, type WelcomeSsoResult, type WelcomeSsoStartResult,
+} from './welcome-api.ts'
 
 const prefix = '--dsh-welcome-locale='
 const locale = process.argv.find(argument => argument.startsWith(prefix))?.slice(prefix.length)
@@ -20,6 +22,13 @@ const api: WelcomeApi = {
     const receive = (_event: Electron.IpcRendererEvent, state: BuddyAccountState): void => { listener(state) }
     ipcRenderer.on(WELCOME_IPC.state, receive)
     return () => { ipcRenderer.removeListener(WELCOME_IPC.state, receive) }
+  },
+  startSso: () => ipcRenderer.invoke(WELCOME_IPC.startSso) as Promise<WelcomeSsoStartResult>,
+  cancelSso: attemptId => ipcRenderer.invoke(WELCOME_IPC.cancelSso, attemptId) as Promise<void>,
+  onSsoResult: (listener) => {
+    const receive = (_event: Electron.IpcRendererEvent, result: WelcomeSsoResult): void => { listener(result) }
+    ipcRenderer.on(WELCOME_IPC.ssoResult, receive)
+    return () => { ipcRenderer.removeListener(WELCOME_IPC.ssoResult, receive) }
   },
 }
 contextBridge.exposeInMainWorld('dshWelcome', api)

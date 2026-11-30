@@ -35,6 +35,11 @@ interface Gateway {
   holdLogin: Promise<void> | undefined
   readonly logouts: string[]
   readonly logins: Array<{ username: string; password: string }>
+  ssoStarts: number
+  readonly ssoCompletions: Array<{ attemptId: string; proof: string; code: string; state: string }>
+  holdSso: Promise<void> | undefined
+  holdSsoStart: Promise<void> | undefined
+  ssoExpiresAt: number | undefined
 }
 
 /** A promise the test settles by hand, so a request can be held open across a race. */
@@ -60,10 +65,30 @@ async function gateway(): Promise<Gateway> {
   const state: Gateway = {
     origin: '', loginFailure: undefined, meStatus: undefined,
     holdMe: undefined, holdLogin: undefined, logouts: [], logins: [],
+    ssoStarts: 0, ssoCompletions: [], holdSso: undefined, holdSsoStart: undefined, ssoExpiresAt: undefined,
   }
   const server: Server = createServer((req, res) => {
     void (async () => {
       const body = await readBody(req)
+      if (req.url === '/api/auth/sso/start') {
+        const id = ++state.ssoStarts
+        await state.holdSsoStart
+        send(res, 200, { attemptId: `a${id}`, proof: `proof-${id}`,
+          authorizeUrl: `https://tyrz.crec.cn/idp/oauth2/authorize?client_id=client&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A3000%2Fcallback&state=state-${id}`,
+          expiresAt: state.ssoExpiresAt ?? Date.now() + 60_000 })
+        return
+      }
+      if (req.url === '/api/auth/sso/complete') {
+        const input = JSON.parse(body) as Gateway['ssoCompletions'][number]
+        state.ssoCompletions.push(input)
+        await state.holdSso
+        send(res, 200, { token: `sso-${input.attemptId}`, user: SESSION.user })
+        return
+      }
+      if (req.url === '/api/auth/sso/cancel') {
+        send(res, 200, { ok: true })
+        return
+      }
       if (req.url === '/api/auth/login' && req.method === 'POST') {
         state.logins.push(JSON.parse(body) as { username: string; password: string })
         if (state.holdLogin !== undefined) await state.holdLogin
@@ -347,5 +372,89 @@ describe('buddy account pure decisions', () => {
     expect(parseGrant(grant, 'https://auth.example.com')).toEqual(grant)
     expect(parseGrant(grant, 'https://other.example.com')).toBeUndefined()
     expect(parseGrant({ ...grant, version: 2 }, 'https://auth.example.com')).toBeUndefined()
+  })
+})
+
+describe('Buddy SSO account lifetime', () => {
+  async function start(account: BuddyAccount) {
+    const result = await account.startSso()
+    if (!result.ok) throw new Error(result.errorCode)
+    return { attemptId: result.attempt.attemptId, proof: result.attempt.proof,
+      state: new URL(result.attempt.authorizeUrl).searchParams.get('state')!, code: 'company-code' }
+  }
+
+  it('stores the ordinary grant, restores it, and refuses replay after logout', async () => {
+    const script = await gateway()
+    const f = await mount(script.origin)
+    const input = await start(f.account())
+    expect(await f.account().completeSso(input)).toEqual({ ok: true, state: SESSION })
+    expect(await f.storedGrant()).toMatchObject({ token: 'sso-a1', user: SESSION.user })
+    expect(await (await f.remount()).getState()).toEqual(SESSION)
+    await f.account().signOut()
+    expect(await f.account().completeSso(input)).toMatchObject({ ok: false })
+    expect(script.ssoCompletions).toHaveLength(1)
+    expect(await f.storedGrant()).toBeUndefined()
+  })
+
+  it('rejects wrong state and duplicate callbacks without superseding the first exchange', async () => {
+    const script = await gateway()
+    const f = await mount(script.origin)
+    const input = await start(f.account())
+    expect(await f.account().completeSso({ ...input, state: 'old' })).toMatchObject({ ok: false })
+    expect(script.ssoCompletions).toEqual([])
+    const held = deferred()
+    script.holdSso = held.promise
+    const completing = f.account().completeSso(input)
+    try {
+      await vi.waitFor(() => expect(script.ssoCompletions).toHaveLength(1))
+      expect(await f.account().completeSso(input)).toMatchObject({ ok: false })
+    } finally { held.resolve() }
+    expect(await completing).toEqual({ ok: true, state: SESSION })
+    expect(script.ssoCompletions).toHaveLength(1)
+  })
+
+  it.each(['cancel', 'logout', 'password', 'replace', 'dispose'] as const)('does not persist a late exchange after %s', async (action) => {
+    const script = await gateway()
+    const f = await mount(script.origin)
+    const account = f.account()
+    const input = await start(account)
+    const held = deferred()
+    script.holdSso = held.promise
+    const completing = account.completeSso(input)
+    try {
+      await vi.waitFor(() => expect(script.ssoCompletions).toHaveLength(1))
+      if (action === 'cancel') await account.cancelSso(input.attemptId, input.proof)
+      if (action === 'logout') await account.signOut()
+      if (action === 'password') await account.signIn('demo', 'secret')
+      if (action === 'replace') await start(account)
+      if (action === 'dispose') await f.remount()
+    } finally { held.resolve() }
+    expect(await completing).toMatchObject({ ok: false })
+    if (action === 'password') expect(await f.storedGrant()).toMatchObject({ token: 'tok-1' })
+    else expect(await f.storedGrant()).toBeUndefined()
+  })
+
+  it('a logout invalidates a start response still in flight', async () => {
+    const script = await gateway()
+    const f = await mount(script.origin)
+    const held = deferred()
+    script.holdSsoStart = held.promise
+    const starting = f.account().startSso()
+    try {
+      await vi.waitFor(() => expect(script.ssoStarts).toBe(1))
+      await f.account().signOut()
+    } finally { held.resolve() }
+    expect(await starting).toEqual({ ok: false, errorCode: 'SSO_CANCELLED' })
+    expect(await f.storedGrant()).toBeUndefined()
+  })
+
+  it('refuses an expired attempt before exchange', async () => {
+    const script = await gateway()
+    script.ssoExpiresAt = Date.now() - 1
+    const f = await mount(script.origin)
+    expect(await f.account().completeSso(await start(f.account())))
+      .toEqual({ ok: false, errorCode: 'SSO_ATTEMPT_EXPIRED' })
+    expect(script.ssoCompletions).toEqual([])
+    expect(await f.storedGrant()).toBeUndefined()
   })
 })

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app, BrowserWindow, ipcMain, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent } from 'electron'
 import type { DesktopLocale } from './locale.ts'
-import { WELCOME_IPC, type WelcomeOperations } from './welcome-api.ts'
+import { WELCOME_IPC, type WelcomeHostOperations, type WelcomeSsoOperations } from './welcome-api.ts'
 
 /**
  * Resolve the fixed-size welcome window's native material and controls.
@@ -53,9 +53,14 @@ let disposeActiveHandlers: (() => void) | undefined
  * Replaces IPC ownership immediately; the caller closes the previous native window.
  * @param locale - shell-owned localized copy.
  * @param operations - the password sign-in forwarded to the account service.
+ * @param sso - this window's single-sign-on operations and result subscription.
  * @returns the visible window; a failed load destroys it before rejecting.
  */
-export async function openWelcomeWindow(locale: DesktopLocale, operations: WelcomeOperations): Promise<BrowserWindow> {
+export async function openWelcomeWindow(
+  locale: DesktopLocale,
+  operations: WelcomeHostOperations,
+  sso: WelcomeSsoOperations,
+): Promise<BrowserWindow> {
   const options = welcomeWindowOptions(process.platform, locale)
   const window = new BrowserWindow(options)
   disposeActiveHandlers?.()
@@ -63,8 +68,10 @@ export async function openWelcomeWindow(locale: DesktopLocale, operations: Welco
   const disposeHandlers = (): void => {
     if (!active) return
     active = false
+    stopSso()
     for (const channel of [
       WELCOME_IPC.analyticsEnabled, WELCOME_IPC.analytics, WELCOME_IPC.takeNotice, WELCOME_IPC.signIn,
+      WELCOME_IPC.startSso, WELCOME_IPC.cancelSso,
     ]) {
       ipcMain.removeHandler(channel)
     }
@@ -100,6 +107,22 @@ export async function openWelcomeWindow(locale: DesktopLocale, operations: Welco
     }
     return operations.signIn(username, password)
   })
+  ipcMain.handle(WELCOME_IPC.startSso, async (event) => {
+    assertSender(event)
+    return sso.start()
+  })
+  ipcMain.handle(WELCOME_IPC.cancelSso, async (event, attemptId: unknown) => {
+    assertSender(event)
+    if (typeof attemptId !== 'string' || attemptId === '') return
+    await sso.cancel(attemptId)
+  })
+  // Terminal results are pushed, not corresponding to any request: the callback
+  // may arrive long after `start` returned.
+  const sendResult = (result: unknown): void => {
+    if (!active || window.isDestroyed()) return
+    window.webContents.send(WELCOME_IPC.ssoResult, result)
+  }
+  const stopSso = sso.subscribe(sendResult)
   window.once('closed', disposeHandlers)
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => { event.preventDefault() })
@@ -110,7 +133,6 @@ export async function openWelcomeWindow(locale: DesktopLocale, operations: Welco
     if (!window.isDestroyed()) window.destroy()
     throw error
   }
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Another window can replace ownership during loadFile.
   if (active && !window.isDestroyed()) {
     window.show()
     void operations.analytics?.('auth_page_view', {})

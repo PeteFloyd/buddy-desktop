@@ -7,7 +7,7 @@
  * @module @deepseek-ai/dsh-buddy-account/core
  */
 
-import type { BuddyGrantPayload, BuddySignInErrorCode, BuddyUser } from './types.ts'
+import type { BuddyGrantPayload, BuddySignInErrorCode, BuddySsoAttempt, BuddySsoErrorCode, BuddyUser } from './types.ts'
 
 /** Development gateway origin used when the deployment names none. */
 export const DEFAULT_AUTH_ORIGIN = 'http://127.0.0.1:8788'
@@ -113,6 +113,39 @@ export function parseGrant(payload: unknown, origin: string): BuddyGrantPayload 
   if (record.origin !== origin) return undefined
   const user = parseBuddyUser(record.user)
   return user === undefined ? undefined : { version: 1, token: record.token, origin, user }
+}
+
+/** Decode `POST /api/auth/sso/start` as one attempt. */
+export function parseSsoStart(value: unknown): BuddySsoAttempt | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { attemptId, authorizeUrl, proof, expiresAt } = value as Record<string, unknown>
+  if (typeof attemptId !== 'string' || attemptId === '' || typeof proof !== 'string' || proof === '') return undefined
+  if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) return undefined
+  if (typeof authorizeUrl !== 'string') return undefined
+  let url: URL
+  try { url = new URL(authorizeUrl) } catch { return undefined }
+  // The browser leaves for the company authorization center; never a local page.
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
+  const states = url.searchParams.getAll('state')
+  if (url.username !== '' || url.password !== '' || states.length !== 1 || states[0] === '') return undefined
+  return { attemptId, authorizeUrl: url.href, proof, expiresAt }
+}
+
+
+/**
+ * Map one rejected single-sign-on response onto the panel's message.
+ * @param httpStatus - response status. @param code - gateway error code, when present.
+ */
+export function ssoErrorCode(httpStatus: number, code?: string): BuddySsoErrorCode {
+  if (code === 'SSO_ATTEMPT_CANCELLED') return 'SSO_CANCELLED'
+  if (code === 'SSO_ATTEMPT_INVALID') return 'SSO_ATTEMPT_EXPIRED'
+  if (code === 'SSO_IDENTITY_UNBOUND') return 'SSO_IDENTITY_UNBOUND'
+  if (code === 'ACCOUNT_DISABLED') return 'SSO_ACCOUNT_DISABLED'
+  if (code === 'SSO_NOT_CONFIGURED') return 'SSO_UNAVAILABLE'
+  if (httpStatus === 409) return 'SSO_ATTEMPT_EXPIRED'
+  if (httpStatus === 403) return 'SSO_IDENTITY_UNBOUND'
+  if (httpStatus === 503) return 'SSO_UNAVAILABLE'
+  return 'SSO_FAILED'
 }
 
 /**

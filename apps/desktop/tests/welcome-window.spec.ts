@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveDesktopLocale } from '../src/locale.ts'
-import { needsWelcome, WELCOME_IPC } from '../src/welcome-api.ts'
+import { needsWelcome, WELCOME_IPC, type WelcomeSsoResult } from '../src/welcome-api.ts'
 
 const electron = vi.hoisted(() => ({
   create: vi.fn<(options: unknown) => ReturnType<typeof createWindow>>(),
@@ -20,12 +20,22 @@ vi.mock('electron', () => ({
   },
 }))
 
-const { openWelcomeWindow, welcomeWindowOptions } = await import('../src/welcome-window.ts')
+// Loading follows installation of the Electron module replacement.
+const { openWelcomeWindow: openWindow, welcomeWindowOptions } = await import('../src/welcome-window.ts')
+const sso = {
+  start: vi.fn(async () => ({ ok: false as const, errorCode: 'SSO_UNAVAILABLE' as const })),
+  cancel: vi.fn(async (_attemptId: string) => {}),
+  subscribe: vi.fn((_listener: (result: WelcomeSsoResult) => void) => vi.fn()),
+}
+const openWelcomeWindow = (
+  locale: Parameters<typeof openWindow>[0], operations: Parameters<typeof openWindow>[1], singleSignOn = sso,
+) => openWindow(locale, operations, singleSignOn)
 
 function createWindow() {
   return {
     webContents: {
       mainFrame: {},
+      send: vi.fn(),
       setWindowOpenHandler: vi.fn<(handler: () => { action: string }) => void>(),
       on: vi.fn<(name: string, handler: (event: { preventDefault(): void }) => void) => void>(),
     },
@@ -199,4 +209,28 @@ it('accepts only permitted event fields and reads the current policy over IPC', 
   await expect(report(own, 'auth_page_click', { button_name: 'sign_in', token: 'private' })).rejects.toThrow('invalid analytics')
   await expect(report(own, 'desktop_app_launch', {})).rejects.toThrow('invalid analytics')
   await expect(report(own, 'auth_page_view', null)).rejects.toThrow('invalid analytics')
+})
+
+it('owns SSO IPC and releases its result subscription on replacement and close', async () => {
+  const previous = createWindow()
+  const current = createWindow()
+  electron.create.mockReturnValueOnce(previous).mockReturnValueOnce(current)
+  await openWelcomeWindow(resolveDesktopLocale('en'), operations, sso)
+  const own = { sender: previous.webContents, senderFrame: previous.webContents.mainFrame }
+  const start = electron.handlers.get(WELCOME_IPC.startSso)!
+  await expect(start({ ...own, senderFrame: {} })).rejects.toThrow('unowned frame')
+  expect(await start(own)).toEqual({ ok: false, errorCode: 'SSO_UNAVAILABLE' })
+  await electron.handlers.get(WELCOME_IPC.cancelSso)!(own, 'a1')
+  expect(sso.cancel).toHaveBeenLastCalledWith('a1')
+  const receive = sso.subscribe.mock.calls.at(-1)![0]
+  const unsubscribe = sso.subscribe.mock.results.at(-1)!.value
+  receive({ ok: false, errorCode: 'SSO_CANCELLED' })
+  expect(previous.webContents.send).toHaveBeenCalledWith(WELCOME_IPC.ssoResult, { ok: false, errorCode: 'SSO_CANCELLED' })
+  await openWelcomeWindow(resolveDesktopLocale('en'), operations, sso)
+  expect(unsubscribe).toHaveBeenCalledOnce()
+  previous.webContents.send.mockClear()
+  receive({ ok: false, errorCode: 'SSO_FAILED' })
+  expect(previous.webContents.send).not.toHaveBeenCalled()
+  current.once.mock.calls[0]![1]()
+  expect(sso.subscribe.mock.results.at(-1)!.value).toHaveBeenCalledOnce()
 })

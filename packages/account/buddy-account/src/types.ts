@@ -4,6 +4,29 @@ import type {} from '@deepseek-ai/cordis'
 /** Failure the sign-in form renders as its own message. */
 export type BuddySignInErrorCode = 'INVALID_CREDENTIALS' | 'ACCOUNT_DISABLED' | 'NETWORK_ERROR'
 
+/**
+ * Failure the single-sign-on panel renders. Cancelling is separate from an
+ * expired attempt: only the first invites an immediate retry.
+ */
+export type BuddySsoErrorCode =
+  | 'SSO_CANCELLED'
+  | 'SSO_ATTEMPT_EXPIRED'
+  | 'SSO_IDENTITY_UNBOUND'
+  | 'SSO_ACCOUNT_DISABLED'
+  | 'SSO_UNAVAILABLE'
+  | 'SSO_CALLBACK_UNAVAILABLE'
+  | 'SSO_FAILED'
+
+/** One started single-sign-on attempt as the desktop receives it. */
+export interface BuddySsoAttempt {
+  readonly attemptId: string
+  /** Company authorization entry the system browser opens. */
+  readonly authorizeUrl: string
+  /** Proof only this initiating window holds; required to complete or cancel. */
+  readonly proof: string
+  readonly expiresAt: number
+}
+
 /** Signed-in identity as the gateway reports it; never carries a token. */
 export interface BuddyUser {
   readonly id: string
