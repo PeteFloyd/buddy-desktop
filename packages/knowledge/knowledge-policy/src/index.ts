@@ -13,7 +13,9 @@
  * @module @deepseek-ai/dsh-knowledge-policy
  */
 
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
+import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import type {} from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-buddy-account'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -30,6 +32,9 @@ import {
   type PolicyDocument,
   type PolicyOutcome,
 } from './core.ts'
+
+export type { PolicySourceView } from './types.ts'
+import type { PolicySourceView } from './types.ts'
 
 export const name = 'knowledge-policy'
 export const inject = ['tools', 'buddyAccount', 'systemPrompt']
@@ -242,6 +247,9 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
     },
   }))
 
+  // The client's citation card calls this Remote method when clicked.
+  ctx.plugin(PolicySourceService, options)
+
   ctx.systemPrompt.section({
     name: 'knowledge-policy',
     order: ctx.systemPrompt.getSectionOrder('MCP_SERVERS'),
@@ -258,16 +266,6 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
  * what the citation card displays, so a refusal, an outage and a real passage
  * stay distinguishable on screen.
  */
-export interface PolicySourceView {
-  readonly ok: boolean
-  /** Verbatim original text, present only for a real passage. */
-  readonly content?: string
-  /** Pages the library reported; empty when it reported none. */
-  readonly pages?: readonly number[]
-  /** Message for a refusal or an outage; the ticket fixes the refusal wording. */
-  readonly message?: string
-  readonly denied?: boolean
-}
 
 /**
  * Mobile-friendly entry point for a citation click.
@@ -295,4 +293,44 @@ export async function readPolicySource(
     return { ok: false, denied: answer.message === DENIED_MESSAGE, message: answer.message }
   }
   return { ok: true, content: answer.document.content, pages: [...answer.document.pages] }
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Host read-back for a citation the employee clicked. */
+    policySource: PolicySourceService
+  }
+}
+
+/**
+ * Client-facing read-back of one citation.
+ *
+ * This is a separate, minimal Remote service rather than a change to the tools:
+ * tool registration and a Remote method have different lifecycles, and keeping
+ * the tools untouched means the model-facing surface cannot regress here.
+ */
+export class PolicySourceService extends TypertRemoteService {
+  static inject = ['buddyAccount']
+
+  private readonly options: PolicyToolsOptions
+
+  /**
+   * @param ctx - Host context carrying the employee session.
+   * @param options - transport overrides for tests.
+   */
+  constructor(ctx: Context, options: PolicyToolsOptions = {}) {
+    super(ctx, 'policySource', { namespace: 'policySource' })
+    this.options = options
+  }
+
+  /**
+   * Read the passage an employee clicked, under that employee's own authority.
+   * @param docId - document id recorded in the citation.
+   * @param chunkId - chunk id recorded in the citation.
+   * @returns the original text and pages, or the reason it cannot be shown.
+   */
+  @Remote
+  async read(docId: string, chunkId: string): Promise<PolicySourceView> {
+    return readPolicySource(this.ctx, this.options, docId, chunkId)
+  }
 }

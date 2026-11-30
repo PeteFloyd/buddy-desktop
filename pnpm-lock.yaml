@@ -1639,6 +1639,9 @@ importers:
 
   packages/api/remotes:
     dependencies:
+      '@deepseek-ai/dsh-knowledge-policy':
+        specifier: workspace:*
+        version: link:../../knowledge/knowledge-policy
       '@deepseek-ai/dsh-deque':
         specifier: workspace:*
         version: link:../../util/deque

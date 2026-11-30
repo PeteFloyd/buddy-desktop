@@ -105,6 +105,8 @@ function mountPlugin(origin: string): ToolHost {
   const sections: unknown[] = []
   const host = {
     get: (key: string) => (key === 'buddyAccount' ? host.buddyAccount : undefined),
+    // A real Host context can mount a plugin; the fixture only records it.
+    plugin: () => ({ dispose: async () => {} }),
     buddyAccount: {
       originOf: () => origin,
       resolveRequestCredential: () => (
