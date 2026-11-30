@@ -20,6 +20,7 @@ for p in \
   packages/account/buddy-account/tests \
   packages/knowledge/knowledge-local/tests \
   packages/knowledge/knowledge-policy/tests \
+  packages/client/ui-tool/tests/policy-citation-row.client.spec.tsx \
   packages/llm/llm-buddy-account/tests \
   apps/desktop/tests/welcome-renderer.client.spec.tsx \
   apps/desktop/tests/welcome-startup.spec.ts \

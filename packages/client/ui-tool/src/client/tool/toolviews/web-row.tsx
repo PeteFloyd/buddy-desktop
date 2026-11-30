@@ -6,6 +6,7 @@ import { webCardModel, webFetchHref } from '../models/web-card-model.ts'
 import { toolRowModel } from '../models/tool-call-model.ts'
 import { ToolRow } from '../components/ToolRow.tsx'
 import { CONVERSATION_NS as NS } from '../../locale.ts'
+import { PolicyCitationRow } from './policy-citation-row.tsx'
 
 type WebRowProps = ToolCallViewProps & PropsLocale<'conversation'>
 
@@ -72,6 +73,13 @@ export const webToolview = {
     ctx.slots.inject('tool.call.toolview', function* () {
       yield ctx.slots.register({ name: 'tool.call.toolview', key: 'web_search', locale: NS }, WebRow)
       yield ctx.slots.register({ name: 'tool.call.toolview', key: 'web_fetch', locale: NS }, WebRow)
+      const source = ctx.remote.policySource
+      yield ctx.slots.register(
+        { name: 'tool.call.toolview', key: 'search_policy', locale: NS },
+        function PolicyView(props: ToolCallViewProps & PropsLocale<'conversation'>) {
+          return <PolicyCitationRow {...props} policySource={source} />
+        },
+      )
     })
   },
 }
