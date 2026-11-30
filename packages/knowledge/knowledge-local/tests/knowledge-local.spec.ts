@@ -33,6 +33,18 @@ describe('local knowledge paths', () => {
     expect(paths.entry).toBe(join(paths.packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'))
   })
 
+  it('gives each folder AND each employee its own index', () => {
+    vi.stubEnv('DSH_HOME', join(homedir(), '.shanqiao'))
+    const alice = resolveKnowledgePaths(config, '/docs', 'alice')
+    const bob = resolveKnowledgePaths(config, '/docs', 'bob')
+    const anonymous = resolveKnowledgePaths(config, '/docs')
+    // Same folder, different employee: never the same index.
+    expect(alice.database).not.toBe(bob.database)
+    expect(alice.database).not.toBe(anonymous.database)
+    // Same employee and folder: stable across restarts.
+    expect(resolveKnowledgePaths(config, '/docs', 'alice').database).toBe(alice.database)
+  })
+
   it('gives each folder its own index', () => {
     vi.stubEnv('DSH_HOME', join(homedir(), '.shanqiao'))
     const first = resolveKnowledgePaths(config, '/docs/alpha')

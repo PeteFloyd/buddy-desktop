@@ -13,6 +13,18 @@
     },
     {
       "path": "../../util/home-paths"
+    },
+    {
+      "path": "../../account/buddy-account"
+    },
+    {
+      "path": "../../mcp/mcp-manager"
+    },
+    {
+      "path": "../../core/system-prompt"
+    },
+    {
+      "path": "../../core/tools"
     }
   ]
 }

@@ -15,6 +15,8 @@ import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-buddy-account'
+import type {} from '@deepseek-ai/dsh-mcp-manager'
+import type {} from '@deepseek-ai/dsh-system-prompt'
 import Schema from '@deepseek-ai/schemastery'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { KnowledgePreparer, prepared } from './prepare.ts'
@@ -145,29 +147,94 @@ export async function apply(
   shell?: { node: string; pnpm: string; registry?: string },
 ): Promise<(() => void) | undefined> {
   const resolved = Config(config)
+  // The model must know how to cite and open what the server returns, whether
+  // or not a folder is open yet.
+  applyGuidance(ctx)
   const documentsRoot = resolved.documentsRoot.trim()
   if (documentsRoot === '') return undefined
-  const account = ctx.get('buddyAccount')?.getState === undefined ? undefined : await ctx.buddyAccount.getState()
-  const accountId = account?.status === 'signed_in' ? folderKey(account.user.id) : ''
-  const paths = resolveKnowledgePaths(resolved, documentsRoot, accountId)
-  await mkdir(paths.database, { recursive: true })
-  await mkdir(paths.modelCache, { recursive: true })
-  if (shell !== undefined) {
-    const preparer = new KnowledgePreparer({
-      node: shell.node,
-      pnpm: shell.pnpm,
-      registry: shell.registry ?? '',
-      packageRoot: paths.packageRoot,
-      entry: paths.entry,
-    })
-    const prepared = await preparer.prepare()
-    if (prepared.status !== 'ready') {
-      throw new Error(`knowledge-local: preparation failed (${prepared.status === 'failed' ? prepared.reason : prepared.status})`)
-    }
-  } else if (!await prepared(paths.entry)) {
-    throw new Error(`knowledge-local: ${PACKAGE_SPEC} is not prepared at ${paths.packageRoot}`)
+
+  /** The mounted server, together with the identity it was prepared for. */
+  let mounted: { accountId: string; dispose: () => void } | undefined
+  /**
+   * Bumped by every scope change and by disposal. A mount that suspends (the
+   * first-use download can take minutes) must observe the current epoch before
+   * publishing, so a sign-out during preparation cannot still mount the old
+   * employee's server afterwards.
+   */
+  let epoch = 0
+  let disposed = false
+  const withdraw = (): void => {
+    epoch++
+    const current = mounted
+    mounted = undefined
+    current?.dispose()
   }
-  return ctx.mcpManager.register(SERVER_NAME, knowledgeServerEntry(resolved, paths, documentsRoot))
+
+  /**
+   * Mount for the signed-in identity, or withdraw when signed out. A different
+   * identity always withdraws first: another employee's server (and the tools
+   * that read its index) must never stay mounted across a sign-out.
+   */
+  const scope = async (accountId: string): Promise<void> => {
+    if (mounted?.accountId === accountId) return
+    withdraw()
+    if (accountId === '' || disposed) return
+    const mine = epoch
+    const paths = resolveKnowledgePaths(resolved, documentsRoot, accountId)
+    await mkdir(paths.database, { recursive: true })
+    await mkdir(paths.modelCache, { recursive: true })
+    if (shell !== undefined) {
+      const preparer = new KnowledgePreparer({
+        node: shell.node,
+        pnpm: shell.pnpm,
+        registry: shell.registry ?? '',
+        packageRoot: paths.packageRoot,
+        entry: paths.entry,
+      })
+      const prepared = await preparer.prepare()
+      if (prepared.status !== 'ready') {
+        throw new Error(`knowledge-local: preparation failed (${prepared.status === 'failed' ? prepared.reason : prepared.status})`)
+      }
+    } else if (!await prepared(paths.entry)) {
+      throw new Error(`knowledge-local: ${PACKAGE_SPEC} is not prepared at ${paths.packageRoot}`)
+    }
+    // The identity may have changed, or the plugin been disposed, while the
+    // preparation ran: then this one may never be published.
+    if (disposed || epoch !== mine) return
+    const dispose = ctx.mcpManager.register(SERVER_NAME, knowledgeServerEntry(resolved, paths, documentsRoot))
+    mounted = { accountId, dispose }
+  }
+
+  const identityOf = async (): Promise<string> => {
+    const account = ctx.get('buddyAccount')
+    if (account === undefined) return ''
+    const state = await account.getState()
+    return state.status === 'signed_in' ? folderKey(state.user.id) : ''
+  }
+
+  // Follow the account for this plugin's lifetime, so a sign-out that lands
+  // during the first mount is observed too.
+  const lifetime = new AbortController()
+  ctx.effect(() => () => {
+    disposed = true
+    lifetime.abort()
+    withdraw()
+  }, 'knowledge-local: account scope')
+  void (async () => {
+    const account = ctx.get('buddyAccount')
+    if (account === undefined) return
+    try {
+      for await (const state of account.watch(lifetime.signal)) {
+        await scope(state.status === 'signed_in' ? folderKey(state.user.id) : '')
+      }
+    } catch (_closed) {
+      // A closed stream ends this plugin's follow, not its mounted server.
+    }
+  })()
+
+  await scope(await identityOf())
+
+  return withdraw
 }
 
 /** What the model reads about the local document search in the system prompt. */
