@@ -141,4 +141,50 @@ describe('folder selection', () => {
     }).catch(() => undefined)
     expect(calls).toContain(join(root, 'docs', 'chosen'))
   })
+
+  it('follows the employee to another project after startup', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-move-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    vi.stubEnv('DSH_HOME', join(root, 'home'))
+    const packageRoot = join(root, 'pkg')
+    await mkdir(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist'), { recursive: true })
+    await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'), '{}')
+    await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'package.json'),
+      JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))
+    const calls: string[] = []
+    const listeners = new Set<(session: unknown, event: unknown) => void>()
+    let cwd = join(root, 'project-a')
+    const ctx = {
+      get: (key: string) => {
+        if (key === 'buddyAccount') return {
+          getState: async () => ({ status: 'signed_in', user: { id: 'alice', username: 'alice', displayName: 'alice' } }),
+          watch: async function* (signal: AbortSignal) { while (!signal.aborted) await new Promise(() => {}) },
+        }
+        if (key === 'workingDirectory') return { get: () => cwd, defaultDirectory: join(root, 'project-default') }
+        if (key === 'sessions') return { list: () => [{ id: 's1' }] }
+        return undefined
+      },
+      systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
+      effect: (factory: () => () => void) => { factory(); return () => {} },
+      on: (_name: string, listener: (session: unknown, event: unknown) => void) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      plugin: () => ({ dispose: async () => {} }),
+      mcpManager: { register: (_n: string, entry: { cwd: string }) => { calls.push(entry.cwd); return () => {} } },
+    }
+    await apply(ctx as never, {
+      documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: '',
+    })
+    // A starts mounted; then the employee moves the session to B.
+    expect(calls).toEqual([join(root, 'project-a')])
+    expect(listeners.size).toBeGreaterThan(0)
+    cwd = join(root, 'project-b')
+    // `scope` is async, so the event is dispatched and then awaited.
+    for (const listener of listeners) listener({}, { type: 'workspace-root/change' })
+    await new Promise((resolve) => { setTimeout(resolve, 50) })
+    expect(calls).toContain(join(root, 'project-b'))
+    // B's mount comes after A's, and A is torn down first.
+    expect(calls.at(-1)).toBe(join(root, 'project-b'))
+  })
 })

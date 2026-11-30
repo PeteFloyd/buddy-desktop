@@ -16,6 +16,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-buddy-account'
 import type {} from '@deepseek-ai/dsh-mcp-manager'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import Schema from '@deepseek-ai/schemastery'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
@@ -150,8 +151,9 @@ export async function apply(
   // The model must know how to cite and open what the server returns, whether
   // or not a folder is open yet.
   applyGuidance(ctx)
-  // A configured folder wins; otherwise the Session's own working directory is
-  // the folder the employee opened, so choosing a project is the only step.
+  // A configured folder wins; otherwise the folder is whatever directory the
+  // employee's session works in, which changes when they move to another
+  // project. Reading it through a call keeps a later move visible.
   const folderOf = (): string => {
     const configured = resolved.documentsRoot.trim()
     if (configured !== '') return configured
@@ -161,11 +163,14 @@ export async function apply(
     const live = session.list().at(-1)
     return live === undefined ? directory.defaultDirectory : directory.get(live)
   }
-  const documentsRoot = folderOf()
+  let documentsRoot = folderOf()
   if (documentsRoot === '') return undefined
 
-  /** The mounted server, together with the identity it was prepared for. */
-  let mounted: { accountId: string; dispose: () => void } | undefined
+  /**
+   * The mounted server, together with the identity AND folder it was prepared
+   * for: a different folder needs its own index even for the same employee.
+   */
+  let mounted: { accountId: string; folder: string; dispose: () => void } | undefined
   /**
    * Bumped by every scope change and by disposal. A mount that suspends (the
    * first-use download can take minutes) must observe the current epoch before
@@ -187,7 +192,7 @@ export async function apply(
    * that read its index) must never stay mounted across a sign-out.
    */
   const scope = async (accountId: string): Promise<void> => {
-    if (mounted?.accountId === accountId) return
+    if (mounted?.accountId === accountId && mounted.folder === documentsRoot) return
     withdraw()
     if (accountId === '' || disposed) return
     const mine = epoch
@@ -213,7 +218,7 @@ export async function apply(
     // preparation ran: then this one may never be published.
     if (disposed || epoch !== mine) return
     const dispose = ctx.mcpManager.register(SERVER_NAME, knowledgeServerEntry(resolved, paths, documentsRoot))
-    mounted = { accountId, dispose }
+    mounted = { accountId, folder: documentsRoot, dispose }
   }
 
   const identityOf = async (): Promise<string> => {
@@ -242,6 +247,22 @@ export async function apply(
       // A closed stream ends this plugin's follow, not its mounted server.
     }
   })()
+
+  // Moving the session to another project must re-scope too: the old folder's
+  // index is not what the employee is working in any more.
+  if (resolved.documentsRoot.trim() === '') {
+    ctx.effect(() => {
+      // A Session event, not a Cordis event: the header records the move.
+      const off = ctx.on('session/event', (_session: unknown, event: { type?: string }) => {
+        if (disposed || event.type !== 'workspace-root/change') return
+        const next = folderOf()
+        if (next === '' || next === documentsRoot) return
+        documentsRoot = next
+        void identityOf().then(id => scope(id)).catch(() => undefined)
+      })
+      return () => { off() }
+    }, 'knowledge-local: follow workspace moves')
+  }
 
   await scope(await identityOf())
 
