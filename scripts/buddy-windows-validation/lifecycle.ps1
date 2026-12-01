@@ -33,16 +33,10 @@ function Stop-Owned([string]$Directory) {
 function Boot([string]$Executable, [int]$Port, [string]$Name) {
     $process = Start-Process -FilePath $Executable -ArgumentList ("--remote-debugging-port=" + $Port + " --remote-debugging-address=127.0.0.1") -PassThru
     try {
-        $deadline = [DateTime]::UtcNow.AddSeconds(90)
-        $pages = $null
-        do {
-            Start-Sleep -Milliseconds 250
-            $process.Refresh()
-            Check (-not $process.HasExited) ("Desktop exited before " + $Name)
-            try { $pages = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $Port + "/json/list") -TimeoutSec 2 } catch { $pages = $null }
-        } while (@($pages | Where-Object { $_.type -eq 'page' }).Count -eq 0 -and [DateTime]::UtcNow -lt $deadline)
-        Check (@($pages | Where-Object { $_.type -eq 'page' }).Count -gt 0) ("No actual desktop page for " + $Name)
-        Record ($Name + '.json') @{ executable = $Executable; pages = @($pages | ForEach-Object { @{ title = $_.title; url = ([string]$_.url).Split('?')[0] } }) }
+        & node (Join-Path $PSScriptRoot 'ready.mjs') $Port (Join-Path $evidence ($Name + '.json'))
+        Check ($LASTEXITCODE -eq 0) ("No ready welcome or workspace for " + $Name)
+        $process.Refresh()
+        Check (-not $process.HasExited) ("Desktop exited during " + $Name)
     } finally {
         Stop-Owned ([IO.Path]::GetDirectoryName($Executable))
         $process.Dispose()

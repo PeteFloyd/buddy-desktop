@@ -169,8 +169,10 @@ async function chooseDirectory(directory, first = false) {
   const picker = native('pick', ['-ProductPid', String(child.pid), '-Directory', directory, '-Output', join(evidence, `folder-${Date.now()}.json`)])
   // Attach rejection immediately while the browser action opens the OS dialog.
   const settled = picker.then(() => ({ ok: true }), error => ({ error }))
-  if (first) await page.getByRole('button', { name: '选择工作区', exact: true }).click()
-  else await page.getByRole('button', { name: '添加工作区', exact: true }).click()
+  if (first) {
+    await page.getByRole('button', { name: '选择工作区', exact: true }).click()
+    await page.getByRole('menuitem', { name: '添加工作区…', exact: true }).click()
+  } else await page.getByRole('button', { name: '添加工作区', exact: true }).click()
   const outcome = await settled
   if (outcome.error) throw outcome.error
   await page.locator('[data-composer-input][contenteditable="true"]').last().waitFor()
