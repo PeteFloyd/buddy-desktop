@@ -53,7 +53,7 @@ export interface SsoCoordinatorDeps {
   start(): Promise<SsoStartResult>
   /** Finish one attempt with the callback it received. */
   complete(input: { attemptId: string; proof: string; code: string; state: string }): Promise<WelcomeSsoResult>
-  /** Cancel one attempt; a completed sign-in is unaffected by the gateway. */
+  /** Cancel an abandoned attempt, including a grant issued while it was being abandoned. */
   cancel(attemptId: string, proof: string): Promise<void>
   /**
    * Report a cancellation the gateway did not accept. The attempt is over

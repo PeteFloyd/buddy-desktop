@@ -570,7 +570,9 @@ async function main(): Promise<void> {
         stopAccount = accountBackend.watch((state) => {
           if (quitting) return
           if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
-          if (state.status === 'signed_in' && welcomeWindow !== undefined) void enterWorkspace({ activate: welcomeSsoActive, focus: welcomeSsoActive }).catch(() => undefined)
+          // The SSO RPC publishes account state before its result settles the coordinator.
+          // Closing Welcome during that interval cancels and revokes the newly adopted session.
+          if (state.status === 'signed_in' && welcomeWindow !== undefined && !welcomeSsoActive) void enterWorkspace({ activate: false }).catch(() => undefined)
           if (previousAccountStatus === 'signed_in' && state.status === 'signed_out') {
             void readWelcomeState().then(async (value) => {
               if (needsWelcome(value) && !quitting) {
@@ -1438,6 +1440,7 @@ async function main(): Promise<void> {
         onResult: (result) => {
           if (!result.ok) welcomeSsoActive = false
           for (const listener of ssoResults) listener(result)
+          if (result.ok) void enterWorkspace({ activate: welcomeSsoActive, focus: welcomeSsoActive }).catch(() => undefined)
         },
         // A cancellation the gateway refused still ends the wait locally, so
         // the window is told the outcome instead of staying busy forever. The

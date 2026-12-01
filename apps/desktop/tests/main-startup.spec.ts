@@ -7,6 +7,9 @@ import type { IpcMainInvokeEvent } from 'electron'
 import { join } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createServer } from 'node:http'
+import type { DesktopWelcomeBackend } from '../src/welcome-backend.ts'
+import { WELCOME_IPC } from '../src/welcome-api.ts'
 import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
 import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
 import { MANDATORY_IPC } from '../src/mandatory-update-ipc.ts'
@@ -232,6 +235,9 @@ const harness = await vi.hoisted(async () => {
     trays, FakeTray, backgroundNotice, shellDialog,
     menu, popup, socketHeaders: vi.fn(), connectWelcome: vi.fn(), removeLegacyHostCookies: vi.fn(async () => {}), hostCookies: {},
     loginShell, readLoginShell, updateCheck, updateDownload, updateInstall,
+    ssoStart: vi.fn<DesktopWelcomeBackend['startSso']>(),
+    ssoComplete: vi.fn<DesktopWelcomeBackend['completeSso']>(),
+    ssoCancel: vi.fn<DesktopWelcomeBackend['cancelSso']>(),
     platformDispose,
     platformCloseAndWait,
 
@@ -439,6 +445,9 @@ vi.mock('../src/welcome-backend.ts', () => ({
       read: async (): Promise<unknown> => (await harness.hosts.at(-1)!.fetch()).json() as Promise<unknown>,
       save: async () => ({ ok: true }),
       account: { watch: harness.watchAccount, state: async () => ({ status: 'signed_out', reason: 'initial' }) },
+      startSso: harness.ssoStart,
+      completeSso: harness.ssoComplete,
+      cancelSso: harness.ssoCancel,
     }
   },
 }))
@@ -477,6 +486,9 @@ beforeEach(() => {
   testAuth.login.mockResolvedValue('cancelled')
   vi.useFakeTimers()
   harness.reset()
+  harness.ssoStart.mockReset()
+  harness.ssoComplete.mockReset()
+  harness.ssoCancel.mockReset().mockResolvedValue(undefined)
   const userData = mkdtempSync(join(tmpdir(), 'dsh-main-user-data-'))
   onTestFinished(() => { rmSync(userData, { recursive: true, force: true }) })
   harness.app.getPath.mockImplementation(name => name === 'userData' ? userData : join(userData, `desktop-test-${name}`))
@@ -1472,6 +1484,58 @@ describe('desktop main startup', () => {
         .toMatchFileSnapshot(`./expected/application-menu-${locale}.json`)
       expect(harness.app.name).toBe('@deepseek-ai/dsh-desktop')
     } finally { harness.app.name = originalName }
+  })
+
+  it.each(['complete', 'manual-close', 'manual-cancel'] as const)('keeps the welcome owned until SSO completion while preserving %s behavior', async (action) => {
+    const probe = createServer()
+    await new Promise<void>((resolve) => { probe.listen(0, '127.0.0.1', resolve) })
+    const address = probe.address()
+    if (address === null || typeof address === 'string') throw new Error('Missing loopback test port')
+    await new Promise<void>((resolve) => { probe.close(() => { resolve() }) })
+    vi.stubEnv('DSH_DESKTOP_SSO_CALLBACK', `http://127.0.0.1:${address.port}/callback`)
+    const signedIn = { status: 'signed_in' as const, user: { id: 'u1', username: 'demo', displayName: '演示用户' } }
+    const completion = Promise.withResolvers<undefined>()
+    const exchangeEntered = Promise.withResolvers<undefined>()
+    harness.ssoStart.mockResolvedValue({ ok: true, attempt: {
+      attemptId: 'sso-window-race', authorizeUrl: 'https://identity.example/authorize?state=window-race', proof: 'window-proof', expiresAt: Date.now() + 60_000,
+    } })
+    harness.ssoComplete.mockImplementation(async () => {
+      harness.publishAccount(signedIn)
+      exchangeEntered.resolve(undefined)
+      await completion.promise
+      return { ok: true, state: signedIn }
+    })
+    try {
+      await import('../src/main.ts')
+      await harness.preparing.promise
+      harness.prepared.resolve()
+      await harness.hostStarted.promise
+      harness.hosts[0]!.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, writable: true, localePreference: null, themePreference: 'system' }))
+      harness.hosts[0]!.ready.resolve()
+      await vi.waitFor(() => { expect(harness.windows).toHaveLength(2) })
+      const welcome = harness.windows[1]!
+      const sender = { sender: welcome.webContents, senderFrame: welcome.webContents.mainFrame }
+      await harness.handlers.get(WELCOME_IPC.startSso)!(sender)
+      const response = await fetch(`http://127.0.0.1:${address.port}/callback?code=company-code&state=window-race`)
+      expect(response.status).toBe(200)
+      await response.text()
+      await exchangeEntered.promise
+      await vi.advanceTimersByTimeAsync(0)
+      expect(welcome.isDestroyed()).toBe(false)
+      expect(harness.ssoCancel).not.toHaveBeenCalled()
+      if (action === 'manual-close') welcome.close()
+      if (action === 'manual-cancel') await harness.handlers.get(WELCOME_IPC.cancelSso)!(sender, 'sso-window-race')
+      completion.resolve(undefined)
+      await vi.advanceTimersByTimeAsync(0)
+      if (action === 'complete') {
+        await vi.waitFor(() => { expect(welcome.isDestroyed()).toBe(true) })
+        expect(harness.ssoCancel).not.toHaveBeenCalled()
+        expect(harness.windows[0]!.show).toHaveBeenCalled()
+      } else {
+        expect(harness.ssoCancel).toHaveBeenCalledExactlyOnceWith('sso-window-race', 'window-proof')
+        if (action === 'manual-cancel') expect(welcome.isDestroyed()).toBe(false)
+      }
+    } finally { completion.resolve(undefined) }
   })
 
   it.each([
