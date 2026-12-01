@@ -27,6 +27,8 @@ afterEach(async () => { while (running.length > 0) await running.pop()!() })
 interface GatewayScript {
   /** `200`, a refusal status, `503`, or `500`. */
   status: number
+  /** Gateway refusal code, when the case is a specific account state. */
+  code?: string
   /** Receipt for a successful search; `empty` returns no passages. */
   receipt?: { query: string; passages: readonly unknown[] }
   /** Answer for a read-back. */
@@ -64,7 +66,12 @@ async function gateway(script: GatewayScript): Promise<string> {
       }
       if (url.pathname === SEARCH_PATH) {
         if (script.status !== 200) {
-          answer(script.status, { code: script.status === 403 ? 'POLICY_FORBIDDEN' : 'POLICY_UPSTREAM_ERROR', message: 'denied by HQ' })
+          answer(script.status, {
+            code: script.code ?? (script.status === 403 ? 'POLICY_FORBIDDEN' : 'POLICY_UPSTREAM_ERROR'),
+            // An account state's own sentence, when the case names one.
+            message: script.code === 'POLICY_CREDENTIAL_INVALID'
+              ? '规章制度访问凭据已失效，请重新绑定' : 'denied by HQ',
+          })
           return
         }
         answer(200, { retrievalId: 'r1', status: 'success', query: script.receipt?.query ?? '', passages: script.receipt?.passages ?? [] })
@@ -86,6 +93,8 @@ async function gateway(script: GatewayScript): Promise<string> {
 interface SearchValue {
   readonly text: string
   readonly state: string
+  /** The card's own sentence; carries an account state's own wording. */
+  readonly message?: string
   readonly citations?: readonly { readonly filename: string; readonly pages: readonly number[] }[]
 }
 
@@ -268,20 +277,23 @@ describe('policy tools', () => {
     expect(describeOutcome({ kind: 'unavailable', reason: 'upstream', message: 'x' })).toContain('unavailable')
   })
 
-  it('keeps the account state sentence for the card', async () => {
-    // HQ says this employee's credential expired: the card must name that, not
-    // report a generic outage or a missing permission.
-    const script: GatewayScript = { status: 403, seen: [] }
+  it('carries the account state sentence into the card projection', async () => {
+    // HQ says this employee's credential expired: the card must name that state,
+    // not report a generic outage and not claim a missing permission.
+    const script: GatewayScript = { status: 403, seen: [], code: 'POLICY_CREDENTIAL_INVALID' }
     const origin = await gateway(script)
     const host = mountPlugin(origin)
-    // The gateway stand-in answers 403 without a code; a coded answer is covered
-    // by `classifyResponse` above, so the state here is the refusal it produces.
-    const value = await host.tools.get('search_policy')!.execute(
+    const search = host.tools.get('search_policy')!
+    const value = await search.execute(
       { query: '差旅报销？' },
       { signal: new AbortController().signal },
     ) as SearchValue
-    expect(value.state).toBe('denied')
-    expect(value.message).toBe('当前账号无权查看规章制度知识库')
+    expect(value.state).toBe('unavailable')
+    expect(value.message).toBe('规章制度访问凭据已失效，请重新绑定')
+    // The card reads `presentationMeta`, so that is what must carry the sentence.
+    const meta = search.output.presentationMeta!({}, value as never) as { state: string; message?: string }
+    expect(meta.state).toBe('unavailable')
+    expect(meta.message).toBe('规章制度访问凭据已失效，请重新绑定')
   })
 
   it('refuses to search before anyone is signed in', async () => {

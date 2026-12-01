@@ -52,11 +52,19 @@ inline bool Normalize(LPCWSTR input, std::wstring& result) {
 // installation could never be uninstalled. Nothing here reads DSH's `DSH_HOME`.
 inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
     std::wstring value = input ? input : L"";
-    // The application trims the value too (`data-root.ts`), so `" docs "` must
-    // resolve to the same protected root on both sides.
-    const auto first = value.find_first_not_of(L" \t\r\n");
-    const auto last = value.find_last_not_of(L" \t\r\n");
-    value = first == std::wstring::npos ? L"" : value.substr(first, last - first + 1);
+    // The application trims the value too (JavaScript `String.prototype.trim`,
+    // which covers WhiteSpace and LineTerminator code points), so the very same
+    // value must resolve to the same protected root on both sides.
+    const auto trimmable = [](wchar_t c) {
+        return c <= L' ' || c == 0x0085 || c == 0x00A0 || c == 0x1680
+            || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+            || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF;
+    };
+    auto begin = value.begin();
+    auto end = value.end();
+    while (begin != end && trimmable(*begin)) ++begin;
+    while (begin != end && trimmable(*(end - 1))) --end;
+    value.assign(begin, end);
     if (value.empty()) value = L"~/.shanqiao";
     for (auto& character : value) if (character == L'/') character = L'\\';
     const bool absolute = value.size() >= 3 && value[1] == L':' && value[2] == L'\\';
