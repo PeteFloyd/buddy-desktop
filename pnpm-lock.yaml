@@ -1639,12 +1639,12 @@ importers:
 
   packages/api/remotes:
     dependencies:
-      '@deepseek-ai/dsh-knowledge-policy':
-        specifier: workspace:*
-        version: link:../../knowledge/knowledge-policy
       '@deepseek-ai/dsh-deque':
         specifier: workspace:*
         version: link:../../util/deque
+      '@deepseek-ai/dsh-knowledge-policy':
+        specifier: workspace:*
+        version: link:../../knowledge/knowledge-policy
       '@deepseek-ai/dsh-util-values':
         specifier: workspace:*
         version: link:../../util/values
@@ -7672,9 +7672,6 @@ importers:
       '@deepseek-ai/cordis':
         specifier: workspace:~
         version: link:../../../vendor/cordis
-      '@deepseek-ai/dsh-knowledge-policy':
-        specifier: workspace:*
-        version: link:../../knowledge/knowledge-policy
       '@deepseek-ai/dsh-agent':
         specifier: workspace:*
         version: link:../../core/agent
@@ -7726,6 +7723,9 @@ importers:
       '@deepseek-ai/dsh-fs-patch':
         specifier: workspace:*
         version: link:../../fs/fs-patch
+      '@deepseek-ai/dsh-knowledge-policy':
+        specifier: workspace:*
+        version: link:../../knowledge/knowledge-policy
       '@deepseek-ai/dsh-llm':
         specifier: workspace:*
         version: link:../../llm/llm
@@ -15041,6 +15041,9 @@ importers:
       '@deepseek-ai/dsh-home-paths':
         specifier: workspace:*
         version: link:../../util/home-paths
+      '@deepseek-ai/dsh-tools':
+        specifier: workspace:*
+        version: link:../../core/tools
       '@deepseek-ai/dsh-working-directory':
         specifier: workspace:*
         version: link:../../session/working-directory
@@ -15051,6 +15054,9 @@ importers:
       '@deepseek-ai/dsh-home-paths':
         specifier: workspace:*
         version: link:../../util/home-paths
+      '@deepseek-ai/dsh-tools':
+        specifier: workspace:*
+        version: link:../../core/tools
       '@deepseek-ai/dsh-working-directory':
         specifier: workspace:*
         version: link:../../session/working-directory
