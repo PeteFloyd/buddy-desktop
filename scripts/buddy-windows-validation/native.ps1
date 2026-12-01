@@ -60,6 +60,7 @@ switch ($Action) {
     # Only the real dialog receives input; no renderer or picker implementation is replaced.
     $shell = New-Object -ComObject WScript.Shell
     if (-not $shell.AppActivate($ProductPid)) { throw 'Cannot focus Electron folder dialog' }
+    $dialog.SetFocus()
     [System.Windows.Forms.Clipboard]::SetText($Directory)
     [System.Windows.Forms.SendKeys]::SendWait('%d')
     [System.Windows.Forms.SendKeys]::SendWait('^v')
@@ -74,7 +75,12 @@ switch ($Action) {
       }
       if ($null -eq $select) { Start-Sleep -Milliseconds 200 }
     }
-    if ($null -eq $select) { throw 'Native Select Folder button not found' }
+    if ($null -eq $select) {
+      $nodes = $dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      @($nodes | ForEach-Object { @{ name = $_.Current.Name; id = $_.Current.AutomationId; type = $_.Current.ControlType.ProgrammaticName } }) |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$Output.controls.json" -Encoding utf8
+      throw 'Native Select Folder button not found'
+    }
     # Explorer finishes address navigation asynchronously. Verify its address exposes our path.
     $matched = $false
     while (-not $matched -and [DateTime]::UtcNow -lt $deadline) {

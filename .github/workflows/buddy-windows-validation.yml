@@ -60,7 +60,7 @@ jobs:
           path: ${{ env.VALIDATION_ROOT }}/artifact
       - name: Validate the installed Windows product and its lifecycle
         timeout-minutes: 52
-        run: ./scripts/buddy-windows-validation/run.ps1
+        run: pwsh -NoProfile -STA -File ./scripts/buddy-windows-validation/run.ps1
       - name: Upload only sanitized validation evidence
         if: always()
         uses: actions/upload-artifact@v4

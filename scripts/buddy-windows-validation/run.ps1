@@ -54,6 +54,7 @@ function Invoke-Stage([string] $Name, [scriptblock] $Action) {
         $row.status = 'failed'
         # No process output, environment dumps, DB contents or credentials enter evidence.
         $row.error = $_.Exception.Message
+        $row.error_line = $_.InvocationInfo.ScriptLineNumber
         Write-Warning ('Validation stage failed: ' + $Name + '. See lifecycle.json; raw process logs remain private.')
     } finally {
         $row.finished_at = [DateTime]::UtcNow.ToString('o')
@@ -245,6 +246,10 @@ function Assert-InstalledIntegrations($Value) {
 
 try {
     Invoke-Stage 'prepare-isolated-windows-environment' {
+        $edgePolicy = 'HKCU:\Software\Policies\Microsoft\Edge'
+        New-Item -Path $edgePolicy -Force | Out-Null
+        New-ItemProperty -Path $edgePolicy -Name HideFirstRunExperience -Value 1 -PropertyType DWord -Force | Out-Null
+        Write-Evidence 'windows-thread.json' @{ apartment = [Threading.Thread]::CurrentThread.ApartmentState.ToString() }
         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
