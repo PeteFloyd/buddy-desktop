@@ -292,7 +292,7 @@ try {
       else page = await findPage('[data-signed-out="false"]')
     }
     await chooseDirectory(a.directory, true)
-    await page.getByRole('button', { name: '新建会话', exact: true }).click()
+    await page.getByRole('button', { name: '新建会话', exact: true }).last().click()
     const plan = await ask('ordinary-chat', '你好，请确认收到这条普通问候。', [])
     assert.equal(plan.results.length, 0)
     assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package')), false)
