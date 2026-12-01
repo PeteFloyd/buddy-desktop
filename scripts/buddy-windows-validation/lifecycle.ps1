@@ -79,21 +79,21 @@ try {
         $row = [ordered]@{ mode = $mode; status = 'running' }
         $results.Add($row)
         $directory = Join-Path $root ($mode + '-installed')
-        $home = switch ($mode) {
+        $profileHome = switch ($mode) {
             'default' { Remove-Item Env:SHANQIAO_HOME -ErrorAction SilentlyContinue; Join-Path $env:USERPROFILE '.shanqiao' }
             'relative' { $env:SHANQIAO_HOME = "buddy-relative-$env:GITHUB_RUN_ID"; Join-Path $env:USERPROFILE $env:SHANQIAO_HOME }
             'absolute' { $env:SHANQIAO_HOME = Join-Path $root 'absolute-home'; $env:SHANQIAO_HOME }
         }
         try {
-            Check (-not (Test-Path -LiteralPath $home)) ("Expected fresh test-owned home: " + $home)
-            $marker = Join-Path $home 'upgrade-preservation.marker'
+            Check (-not (Test-Path -LiteralPath $profileHome)) ("Expected fresh test-owned home: " + $profileHome)
+            $marker = Join-Path $profileHome 'upgrade-preservation.marker'
             Write-Marker $marker ("preserve " + $mode)
             Run-Installer $previous ("/S /D=" + $directory)
             $exe = Join-Path $directory '山桥AI平台.exe'
             $oldVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
             Boot $exe 19302 ("previous-" + $mode)
             $files = @($marker, $legacyMarker, $projectMarker)
-            $profilePatch = Join-Path $home 'profiles\desktop\cordis.patch.yml'
+            $profilePatch = Join-Path $profileHome 'profiles\desktop\cordis.patch.yml'
             Check (Test-Path -LiteralPath $profilePatch) 'Previous desktop did not load the expected home.'
             $files += $profilePatch
             $baseline = Snapshot $files
@@ -104,7 +104,7 @@ try {
             Preserved $baseline
             Preserved $legacyBaseline
             Boot $exe 19303 ("final-" + $mode)
-            Check (Test-Path -LiteralPath (Join-Path $home 'profiles\desktop')) 'Final desktop did not use the expected data root.'
+            Check (Test-Path -LiteralPath (Join-Path $profileHome 'profiles\desktop')) 'Final desktop did not use the expected data root.'
             $uninstaller = @(Get-ChildItem -LiteralPath $directory -Filter 'Uninstall *.exe' -File)
             Check ($uninstaller.Count -eq 1) 'Missing unique uninstaller.'
             $copy = Join-Path $root ("uninstall-" + $mode + ".exe")
@@ -117,7 +117,7 @@ try {
             $row.status = 'passed'
             $row.previousVersion = $oldVersion
             $row.finalVersion = $newVersion
-            $row.expectedHome = $home
+            $row.expectedHome = $profileHome
             $row.preservedFiles = $baseline
         } catch {
             $row.status = 'failed'
