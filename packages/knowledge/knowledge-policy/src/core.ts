@@ -237,6 +237,8 @@ export type PolicyState = 'match' | 'empty' | 'denied' | 'signed-out' | 'unavail
 export interface SearchToolValue {
   readonly text: string
   readonly state: PolicyState
+  /** The sentence the card shows; carries an account state's own wording. */
+  readonly message?: string
   readonly citations?: {
     citationId: string
     filename: string

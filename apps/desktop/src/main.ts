@@ -1440,7 +1440,8 @@ async function main(): Promise<void> {
           for (const listener of ssoResults) listener(result)
         },
         // A cancellation the gateway refused still ends the wait locally, so
-        // the window is told the outcome instead of staying busy forever.
+        // the window is told the outcome instead of staying busy forever. The
+        // coordinator only reports it while that attempt still owns the window.
         onCancelFailure: () => { ssoResults.forEach((listener) => { listener({ ok: false, errorCode: 'SSO_UNAVAILABLE' }) }) },
       })
       disposeWelcomeSso = () => sso.dispose()

@@ -258,8 +258,27 @@ export class BuddyAccount extends TypertRemoteService {
     if (!response.ok) return failed(ssoErrorCode(response.status, await this.errorCodeOf(response)))
     const payload = parseLoginResponse(await response.json().catch(() => undefined))
     if (payload === undefined) return failed('SSO_FAILED')
-    if (!this.isCurrent(epoch)) return failed('SSO_CANCELLED')
-    if (operation.attempt.expiresAt <= Date.now()) return failed('SSO_ATTEMPT_EXPIRED')
+    // A success that arrives after this attempt was abandoned still carries a
+    // real session. It may never be published, so the gateway must be told to
+    // revoke it — dropping the token alone would leave it usable.
+    const abandoned = async (): Promise<void> => {
+      await this.request('/api/auth/sso/cancel', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ attemptId: input.attemptId, proof: input.proof }),
+      }).catch(() => undefined)
+    }
+    // A sign-out revokes the stored grant but not this in-flight exchange, so
+    // the session it just produced must still be revoked. A cancellation already
+    // told the gateway, and that call is idempotent, so a second one is harmless.
+    if (!this.isCurrent(epoch)) {
+      await abandoned()
+      return failed('SSO_CANCELLED')
+    }
+    if (operation.attempt.expiresAt <= Date.now()) {
+      await abandoned()
+      return failed('SSO_ATTEMPT_EXPIRED')
+    }
     const grant: BuddyGrantPayload = { version: 1, token: payload.token, origin: this.origin, user: payload.user }
     const committed = await this.commitGrant(epoch, grant)
     if (operation.attempt.expiresAt <= Date.now()) {
@@ -268,15 +287,19 @@ export class BuddyAccount extends TypertRemoteService {
     }
     // No suspension between the epoch check and publication, so a concurrent
     // sign-out cannot slip between them.
-    if (!committed || !this.isCurrent(epoch)) return failed('SSO_FAILED')
+    if (!committed || !this.isCurrent(epoch)) {
+      await abandoned()
+      return failed('SSO_FAILED')
+    }
     this.sso = undefined
     this.activate(grant)
     return { ok: true, state: this.state }
   }
 
   /**
-   * Cancel an attempt this window no longer wants. The gateway leaves a
-   * completed sign-in alone, so this can never end someone's session.
+   * Cancel an attempt this window no longer wants. A completed sign-in the
+   * window never published is revoked, so an abandoned response leaves no
+   * usable session behind.
    * @param attemptId - attempt to cancel. @param proof - the proof that attempt issued.
    */
   @Remote

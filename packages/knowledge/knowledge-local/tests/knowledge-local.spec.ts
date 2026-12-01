@@ -5,11 +5,13 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import * as KnowledgeLocal from '../src/index.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   EMBEDDING_MODEL,
-  inject,
+  FIRST_USE_TOOL,
   PACKAGE_SPEC,
   PLUGIN_VERSION,
   folderKey,
@@ -86,21 +88,35 @@ describe('local knowledge paths', () => {
   })
 })
 
+/** The two deployment services a first use reads; only this test needs stubs. */
+class FakeAccount extends Service {
+  constructor(ctx: Context) { super(ctx, 'buddyAccount') }
+  originOf(): string { return '' }
+  getState(): Promise<{ status: 'signed_out'; reason: 'initial' }> { return Promise.resolve({ status: 'signed_out', reason: 'initial' }) }
+  async *watch(signal: AbortSignal): AsyncIterable<{ status: 'signed_out'; reason: 'initial' }> {
+    while (!signal.aborted) await new Promise(() => {})
+  }
+}
+class FakeManager extends Service {
+  constructor(ctx: Context) { super(ctx, 'mcpManager') }
+  register(): () => void { return () => {} }
+  list(): never[] { return [] }
+}
+
 describe('Cordis loading', () => {
-  it('declares every service it reads, so the real context admits the access', async () => {
-    // Cordis refuses any read of a service the plugin did not declare; this is
-    // the check ordinary object stand-ins skipped.
-    expect(inject).toContain('mcpManager')
-    expect(inject).toContain('systemPrompt')
-    expect(inject).toContain('buddyAccount')
+  it('activates on a real Cordis context and registers its first-use tool', async () => {
+    // The failure the review reproduced came from a bare function plugin: only
+    // the module object carries `inject`, and Cordis refuses an undeclared read.
     const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+    await ctx.plugin(FakeAccount)
+    await ctx.plugin(FakeManager)
     try {
-      // The plugin cannot activate without its injected services; what matters
-      // here is that the declaration is present and names only real services.
-      const activation = ctx.plugin(apply, { documentsRoot: '' })
-      await expect(activation).rejects.toThrow()
-      // A declared service name is not a typo: each one is registered here.
-      for (const name of inject) expect(name).toMatch(/^(?:buddyAccount|mcpManager|sessions|systemPrompt|workingDirectory)$/u)
+      // Import the whole module so its `inject` reaches Cordis with `apply`.
+      await ctx.plugin(KnowledgeLocal as never, { documentsRoot: '' })
+      // Activation succeeded: the undeclared-access failure is gone, and the
+      // plugin published exactly the tool a first use needs.
+      expect(ctx.get('tools')!.get(FIRST_USE_TOOL, undefined)).toBeDefined()
     } finally {
       await ctx.fiber.dispose()
     }

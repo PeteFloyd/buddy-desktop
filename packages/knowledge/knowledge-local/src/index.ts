@@ -36,7 +36,7 @@ export const FIRST_USE_TOOL = 'prepare_personal_documents'
  * Services this plugin reads. Cordis refuses an undeclared access, so every
  * service the mount touches is declared here and waited for before `apply`.
  */
-export const inject = ['buddyAccount', 'mcpManager', 'sessions', 'systemPrompt', 'workingDirectory']
+export const inject = ['buddyAccount', 'mcpManager', 'sessions', 'systemPrompt', 'tools', 'workingDirectory']
 
 /** Pinned plugin version. Upgrading is a reviewed change, not a floating range. */
 export const PLUGIN_VERSION = '0.23.3'

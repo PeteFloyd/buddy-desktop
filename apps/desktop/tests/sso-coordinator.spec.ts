@@ -304,6 +304,33 @@ describe('SSO coordinator', () => {
     expect(await coordinator.begin()).toMatchObject({ ok: true, attempt: { attemptId: 'a2' } })
   })
 
+  it('does not report a cancellation failure for an attempt nobody owns any more', async () => {
+    const h = harness(port)
+    const failures: string[] = []
+    // The attempt's cancellation is held, then rejected after the window closed.
+    let releaseRejection = (): void => {}
+    const rejected = new Promise<void>((resolve) => { releaseRejection = resolve })
+    let calls = 0
+    const coordinator = createSsoCoordinator({
+      ...h.deps,
+      cancel: async () => {
+        calls += 1
+        if (calls !== 1) return
+        await rejected
+        throw new Error('gateway unreachable')
+      },
+      onCancelFailure: (attemptId) => { failures.push(attemptId) },
+    })
+    h.attempts.push(attempt('a1'))
+    await coordinator.begin()
+    const closing = coordinator.dispose()
+    releaseRejection()
+    await closing
+    // Closed window: the stale failure must not reach any surface.
+    expect(failures).toEqual([])
+    expect(h.results).toEqual([])
+  })
+
   it('reports a Host cancellation failure instead of staying busy', async () => {
     const h = harness(port)
     const failures: unknown[] = []

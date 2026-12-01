@@ -57,10 +57,12 @@ export interface SsoCoordinatorDeps {
   cancel(attemptId: string, proof: string): Promise<void>
   /**
    * Report a cancellation the gateway did not accept. The attempt is over
-   * locally, so the surface must be told rather than left waiting.
+   * locally, so the surface is told rather than left waiting — but only while
+   * no newer attempt owns the window, so a stale failure cannot clear it.
+   * @param attemptId - the attempt whose cancellation failed.
    * @param error - what the Host cancellation rejected with.
    */
-  onCancelFailure?(error: unknown): void
+  onCancelFailure?(attemptId: string, error: unknown): void
   /** Open the company authorization entry in the system browser. */
   openUrl(url: string): Promise<void>
   /** Deliver the single terminal result of one attempt. */
@@ -109,9 +111,13 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
       ? deps.cancel(operation.attempt.attemptId, operation.attempt.proof)
         .catch((error: unknown) => {
           // A cancellation that could not be delivered is named, not swallowed:
-          // the attempt's local ownership is already gone.
+          // the attempt's local ownership is already gone. A newer attempt now
+          // owns the window, though, and its state must not be cleared by this.
           console.warn('desktop SSO: Host cancellation failed', error)
-          deps.onCancelFailure?.(error)
+          const attemptId = operation.attempt?.attemptId ?? ''
+          // Only a live wait is told: after a dispose or a replacement nobody is
+          // waiting on this attempt, and its failure must not clear a newer one.
+          if (!closed && pending === operation) deps.onCancelFailure?.(attemptId, error)
         })
       : Promise.resolve()
     operation.cleanup = (async () => {

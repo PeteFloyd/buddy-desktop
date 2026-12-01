@@ -208,13 +208,17 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
         properties: {
           text: { type: 'string', required: true },
           state: { type: 'string', required: true },
+          message: { type: 'string' },
           citations: { type: 'array' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: value.text ?? '' }],
       presentationMeta: (_args, value) => {
         const state = value.state ?? 'empty'
-        return 'citations' in value ? { state, citations: value.citations } : { state }
+        // The card's own sentence travels with the call, so an expired HQ
+        // credential is never shown as a generic outage.
+        const meta = { state, ...(typeof value.message === 'string' ? { message: value.message } : {}) }
+        return 'citations' in value ? { ...meta, citations: value.citations } : meta
       },
     },
     async execute(args, exec) {
@@ -238,8 +242,8 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
       // Plain JSON: the value crosses a projection snapshot unchanged.
       const citations: JsonValue[] | undefined = meta.citations as JsonValue[] | undefined
       return citations === undefined
-        ? { text, state: meta.state }
-        : { text, state: meta.state, citations }
+        ? { text, state: meta.state, message: meta.message }
+        : { text, state: meta.state, message: meta.message, citations }
     },
   }))
 

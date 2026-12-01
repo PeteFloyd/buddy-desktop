@@ -28,6 +28,9 @@ function fixture() {
   mkdirSync(dirname(electron), { recursive: true })
   if (platform === 'win32') copyFileSync(process.execPath, electron)
   else symlinkSync(process.execPath, electron)
+  // Windows keeps an uninstaller beside the executable; the launcher must never
+  // pick it up as the product.
+  if (platform === 'win32') copyFileSync(process.execPath, join(application, 'Uninstall 山桥AI平台.exe'))
   const entry = join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
   mkdirSync(dirname(entry), { recursive: true })
   writeFileSync(join(dirname(entry), 'package.json'), '{"type":"module"}\n')

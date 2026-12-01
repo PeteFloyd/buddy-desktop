@@ -52,7 +52,12 @@ inline bool Normalize(LPCWSTR input, std::wstring& result) {
 // installation could never be uninstalled. Nothing here reads DSH's `DSH_HOME`.
 inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
     std::wstring value = input ? input : L"";
-    if (value.find_first_not_of(L" \t\r\n") == std::wstring::npos) value = L"~/.shanqiao";
+    // The application trims the value too (`data-root.ts`), so `" docs "` must
+    // resolve to the same protected root on both sides.
+    const auto first = value.find_first_not_of(L" \t\r\n");
+    const auto last = value.find_last_not_of(L" \t\r\n");
+    value = first == std::wstring::npos ? L"" : value.substr(first, last - first + 1);
+    if (value.empty()) value = L"~/.shanqiao";
     for (auto& character : value) if (character == L'/') character = L'\\';
     const bool absolute = value.size() >= 3 && value[1] == L':' && value[2] == L'\\';
     if (value == L"~" || value.compare(0, 2, L"~\\") == 0 || !absolute) {

@@ -37,6 +37,8 @@ interface Gateway {
   readonly logins: Array<{ username: string; password: string }>
   ssoStarts: number
   readonly ssoCompletions: Array<{ attemptId: string; proof: string; code: string; state: string }>
+  /** Cancellations the client sent, so revoking an abandoned response is observable. */
+  readonly ssoCancellations: Array<{ attemptId: string; proof: string }>
   holdSso: Promise<void> | undefined
   holdSsoStart: Promise<void> | undefined
   ssoExpiresAt: number | undefined
@@ -65,7 +67,7 @@ async function gateway(): Promise<Gateway> {
   const state: Gateway = {
     origin: '', loginFailure: undefined, meStatus: undefined,
     holdMe: undefined, holdLogin: undefined, logouts: [], logins: [],
-    ssoStarts: 0, ssoCompletions: [], holdSso: undefined, holdSsoStart: undefined, ssoExpiresAt: undefined,
+    ssoStarts: 0, ssoCompletions: [], ssoCancellations: [], holdSso: undefined, holdSsoStart: undefined, ssoExpiresAt: undefined,
   }
   const server: Server = createServer((req, res) => {
     void (async () => {
@@ -86,6 +88,7 @@ async function gateway(): Promise<Gateway> {
         return
       }
       if (req.url === '/api/auth/sso/cancel') {
+        state.ssoCancellations.push(JSON.parse(body) as { attemptId: string; proof: string })
         send(res, 200, { ok: true })
         return
       }
@@ -432,6 +435,10 @@ describe('Buddy SSO account lifetime', () => {
     expect(await completing).toMatchObject({ ok: false })
     if (action === 'password') expect(await f.storedGrant()).toMatchObject({ token: 'tok-1' })
     else expect(await f.storedGrant()).toBeUndefined()
+    // Dropping the token is not enough: that session must be revoked, and no
+    // other attempt's cancellation may be sent.
+    expect(script.ssoCancellations.map(call => call.attemptId)).toContain(input.attemptId)
+    expect(new Set(script.ssoCancellations.map(call => call.attemptId))).toEqual(new Set([input.attemptId]))
   })
 
   it('a logout invalidates a start response still in flight', async () => {

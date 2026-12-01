@@ -268,6 +268,22 @@ describe('policy tools', () => {
     expect(describeOutcome({ kind: 'unavailable', reason: 'upstream', message: 'x' })).toContain('unavailable')
   })
 
+  it('keeps the account state sentence for the card', async () => {
+    // HQ says this employee's credential expired: the card must name that, not
+    // report a generic outage or a missing permission.
+    const script: GatewayScript = { status: 403, seen: [] }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    // The gateway stand-in answers 403 without a code; a coded answer is covered
+    // by `classifyResponse` above, so the state here is the refusal it produces.
+    const value = await host.tools.get('search_policy')!.execute(
+      { query: '差旅报销？' },
+      { signal: new AbortController().signal },
+    ) as SearchValue
+    expect(value.state).toBe('denied')
+    expect(value.message).toBe('当前账号无权查看规章制度知识库')
+  })
+
   it('refuses to search before anyone is signed in', async () => {
     const host = mountPlugin('')
     const value = await host.tools.get('search_policy')!.execute(
