@@ -31,6 +31,11 @@ $installer = $null
 $firstVersion = $null
 $firstExeHash = $null
 $knownFolders = [Collections.Generic.List[object]]::new()
+$localCacheRoot = [IO.Path]::GetFullPath($env:LOCALAPPDATA)
+$localCacheMarkers = @(
+    (Join-Path $localCacheRoot ("dsh-desktop-updater\buddy-validation-$env:GITHUB_RUN_ID.marker")),
+    (Join-Path $localCacheRoot ("@deepseek-aidsh-desktop-updater\buddy-validation-$env:GITHUB_RUN_ID.marker"))
+)
 $setupReady = $false
 $installAttempted = $false
 New-Item -ItemType Directory -Path $private -ErrorAction Stop | Out-Null
@@ -131,10 +136,12 @@ function Stop-ProductProcesses {
 
 function Assert-PrivatePath([string] $Path) {
     $full = [IO.Path]::GetFullPath($Path)
-    if (-not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or
-        $full.StartsWith($evidence + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Preservation file is outside the private validation directory.' }
+    $localMarker = $localCacheMarkers -contains $full
+    if ((-not $localMarker -and -not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) -or
+        $full.StartsWith($evidence + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Preservation file is outside the allowed validation paths.' }
+    $boundary = if ($localMarker) { $localCacheRoot } else { $root }
     $cursor = $full
-    while ($cursor -ne $root) {
+    while ($cursor -ne $boundary) {
         $item = Get-Item -LiteralPath $cursor -Force
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Preservation paths must not traverse links or junctions.' }
         $cursor = [IO.Path]::GetDirectoryName($cursor)
@@ -254,13 +261,13 @@ public static class ValidationKnownFolders {
 }
 '@
         foreach ($folder in @(
-            @{ id = [Guid]'3EB685DB-65F9-4CF6-A03A-E3EF65729F3D'; env = 'APPDATA'; name = 'Roaming' },
-            @{ id = [Guid]'F1B32785-6FBA-4FCF-9D55-7B8E7F157091'; env = 'LOCALAPPDATA'; name = 'Local' }
+            @{ id = [Guid]'3EB685DB-65F9-4CF6-A03A-E3EF65729F3D'; env = 'APPDATA'; name = 'Roaming' }
         )) {
             $path = Join-Path $root ('user\' + $folder.name)
             New-Item -ItemType Directory -Path $path -Force | Out-Null
-            $knownFolders.Add(@{ id = $folder.id; original = [ValidationKnownFolders]::Get($folder.id) })
+            $original = [ValidationKnownFolders]::Get($folder.id)
             [ValidationKnownFolders]::Set($folder.id, $path)
+            $knownFolders.Add(@{ id = $folder.id; original = $original })
             if ([ValidationKnownFolders]::Get($folder.id) -ne $path) { throw 'Windows Known Folder redirection did not take effect.' }
             [Environment]::SetEnvironmentVariable($folder.env, $path)
         }
@@ -276,7 +283,10 @@ public static class ValidationKnownFolders {
             Seed-File (Join-Path $env:APPDATA ($legacyName + '\desktop\locale-cache')) 'en-US' -Legacy
             Seed-File (Join-Path $env:APPDATA ($legacyName + '\legacy.marker')) 'legacy-brand-appdata-must-survive' -Legacy
         }
-        Seed-File (Join-Path $env:LOCALAPPDATA 'dsh-desktop-updater\legacy.marker') 'legacy-updater-cache-must-survive' -Legacy
+        foreach ($marker in $localCacheMarkers) {
+            if (Test-Path -LiteralPath $marker) { throw 'Legacy cache marker already exists.' }
+            Seed-File $marker 'legacy-updater-cache-must-survive' -Legacy
+        }
         Seed-File (Join-Path $env:APPDATA '山桥AI平台\desktop\locale-cache') 'zh-CN'
         Seed-File (Join-Path $env:SHANQIAO_HOME 'preservation.marker') 'shanqiao-home-must-survive'
         Seed-File (Join-Path $root 'projects\shanqiao-project\project.marker') 'shanqiao-project-must-survive'
@@ -396,6 +406,9 @@ public static class ValidationKnownFolders {
     }
     foreach ($folder in $knownFolders) {
         Invoke-Stage ('restore-known-folder-' + $folder.id) { [ValidationKnownFolders]::Set($folder.id, $folder.original) }
+    }
+    foreach ($marker in $localCacheMarkers) {
+        if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
     }
     foreach ($key in $oldEnvironment.Keys) { [Environment]::SetEnvironmentVariable($key, $oldEnvironment[$key]) }
     $failed = @($stages | Where-Object { $_.status -ne 'passed' })
