@@ -155,6 +155,10 @@ export function knowledgeServerEntry(config: Config, paths: KnowledgePaths, docu
       DB_PATH: paths.database,
       CACHE_DIR: paths.modelCache,
       MODEL_NAME: EMBEDDING_MODEL,
+      // The server defaults to dropping chunks shorter than 50 characters.
+      // Chinese notes can be meaningful well below that; retain them through
+      // its native option while leaving garbage filtering to the server.
+      CHUNK_MIN_LENGTH: '1',
     },
     // The first start downloads the embedding model; that is far longer than a
     // managed server's ordinary discovery budget, so it is budgeted explicitly.

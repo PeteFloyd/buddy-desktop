@@ -131,7 +131,7 @@ describe('the managed server entry', () => {
       transport: 'stdio',
       args: [paths.entry],
       cwd: '/docs',
-      env: { BASE_DIR: '/docs', DB_PATH: paths.database, CACHE_DIR: paths.modelCache, MODEL_NAME: EMBEDDING_MODEL },
+      env: { BASE_DIR: '/docs', DB_PATH: paths.database, CACHE_DIR: paths.modelCache, MODEL_NAME: EMBEDDING_MODEL, CHUNK_MIN_LENGTH: '1' },
       toolLoading: 'on-demand',
     })
     // The first start downloads the embedding model, so discovery is budgeted well above the default.
