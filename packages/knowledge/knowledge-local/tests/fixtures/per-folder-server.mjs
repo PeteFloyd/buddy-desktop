@@ -14,6 +14,8 @@ import { join } from 'node:path'
 const baseDir = process.env.BASE_DIR ?? ''
 const indexed = new Set()
 const jobs = new Map()
+/** Epoch ms until which a `sync_status` answer is withheld. */
+let holdUntil = 0
 let jobsStarted = 0
 
 /** The folder's Markdown files, as the server scans them. */
@@ -72,6 +74,16 @@ function call(name, args) {
     }, 20)
     return text({ jobId })
   }
+  if (name === 'hold_sync') {
+    // Hold the next sync_status answer, so a test can observe the window in
+    // which the mount is still reconciling.
+    holdUntil = Date.now() + Number(args.ms ?? 0)
+    return text({ held: Number(args.ms ?? 0) })
+  }
+  if (Date.now() < holdUntil) {
+    // Answer late: the caller must be waiting on this very response.
+    return new Promise(resolve => { setTimeout(() => { resolve(text(jobs.get(args.jobId ?? '') ?? { state: 'failed' })) }, holdUntil - Date.now()) })
+  }
   const job = jobs.get(args.jobId ?? '')
   if (job === undefined) return { content: [{ type: 'text', text: `Unknown sync job: ${args.jobId}. Only the current or latest job is kept` }], isError: true }
   return text(job)
@@ -90,8 +102,10 @@ function answer(message) {
       return
     case 'tools/call': {
       const params = message.params
-      const result = call(params?.name ?? '', params?.arguments ?? {})
-      reply({ ...result, isError: false })
+      // A held answer is a promise; replies keep their request order anyway
+      // because each carries its own id.
+      void Promise.resolve(call(params?.name ?? '', params?.arguments ?? {}))
+        .then((result) => { reply({ ...result, isError: false }) })
       return
     }
     default:

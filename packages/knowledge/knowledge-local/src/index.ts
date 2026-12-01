@@ -11,6 +11,7 @@
  * @module @deepseek-ai/dsh-knowledge-local
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -215,6 +216,11 @@ export async function apply(
    */
   const inFlight = new WeakMap<Agent, { accountId: string; folder: string; ready: Promise<string | undefined> }>()
   /**
+   * Marks the async chain of one plugin-owned dispatch. An execution-identity
+   * exemption, not an interval: concurrent unrelated calls never inherit it.
+   */
+  const internalCalls = new AsyncLocalStorage<true>()
+  /**
    * The lifecycle generation: bumped when the identity changes or the plugin
    * is disposed, never by one Session's own withdrawal. A mount that suspends
    * (the first-use download can take minutes) checks it before publishing, so
@@ -321,7 +327,23 @@ export async function apply(
     const claimed = inFlight.get(agent)
     if (claimed !== undefined) {
       if (claimed.accountId === accountId && claimed.folder === folder) return claimed.ready
-      return claimed.ready.catch(() => undefined).then(() => mountScope(agent, accountId, folder, signal))
+      // A different folder is queued behind the current one. That queued work
+      // is itself the Session's pending mount, so it is registered too: later
+      // callers join it instead of each starting a successor. The account and
+      // generation it was accepted under are re-checked when it starts.
+      const accepted = epoch
+      const ready: Promise<string | undefined> = claimed.ready
+        .catch(() => undefined)
+        .then(() => {
+          // Signed out, or replaced by a newer identity, while this waited.
+          if (disposed || accepted !== epoch) return undefined
+          return mountScope(agent, accountId, folder, signal)
+        })
+      inFlight.set(agent, { accountId, folder, ready })
+      void ready.catch(() => undefined).finally(() => {
+        if (inFlight.get(agent)?.ready === ready) inFlight.delete(agent)
+      })
+      return ready
     }
     const ready = mountScope(agent, accountId, folder, signal)
     inFlight.set(agent, { accountId, folder, ready })
@@ -444,6 +466,11 @@ export async function apply(
     const call = async (rawName: string, args: Record<string, unknown>): Promise<JsonLike> => {
       const name = `mcp__${SERVER_NAME}__${rawName}`
       const invoke = async (tool: string, payloadArgs: Record<string, unknown>): Promise<JsonLike> => {
+        // This plugin already owns the mount a model call would wait for, so
+        // only this dispatch chain is exempt from the readiness gate.
+        return await internalCalls.run(true, () => invokeOnce(tool, payloadArgs))
+      }
+      const invokeOnce = async (tool: string, payloadArgs: Record<string, unknown>): Promise<JsonLike> => {
         const batch = await executeToolBatch({
           agent,
           signal,
@@ -480,6 +507,28 @@ export async function apply(
     const state = await account.getState()
     return state.status === 'signed_in' ? folderKey(state.user.id) : ''
   }
+
+  /**
+   * Native tool calls answered by this plugin's own server must not run before
+   * that Session's mount has finished activating and reconciling: the server's
+   * `query_documents` only reads what is already indexed, so an early call
+   * would report "no documents" for a folder that is still being indexed.
+   *
+   * Only this Session's own pending mount is awaited, and only while it is
+   * pending; once it is absent the mount is either ready or never happened.
+   */
+  ctx.effect(() => ctx.on('tools/execute', async (exec, next) => {
+    if (!exec.name.startsWith(`mcp__${SERVER_NAME}__`)) return next()
+    if (exec.name.endsWith('__load_tools')) return next()
+    const agent = exec.agent
+    if (agent === undefined) return next()
+    // The plugin's own sync runs these very tools while the mount is pending;
+    // waiting on itself would deadlock, so its marker skips this gate.
+    if (internalCalls.getStore() === true) return next()
+    const pending = inFlight.get(agent)
+    if (pending !== undefined) await pending.ready.catch(() => undefined)
+    return next()
+  }), 'knowledge-local: await sync before serving a query')
 
   // Follow the account for this plugin's lifetime, so a sign-out that lands
   // during the first mount is observed too.

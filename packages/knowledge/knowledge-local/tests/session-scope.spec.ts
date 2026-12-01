@@ -253,6 +253,61 @@ describe('per-Session document scope', () => {
     expect(hitsOf(batch.results[0]!.result).map(hit => hit.filePath)).toEqual([join(folder, 'note.md')])
   }, 120_000)
 
+  it('holds a query that starts while that session is still syncing', async () => {
+    // The window this closes: the server is mounted and its loader is already
+    // visible, but the folder's index is still filling. A query must wait for
+    // the mount, not read an empty index.
+    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-gate-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    const packageRoot = join(root, 'package')
+    await preparedHome(root, packageRoot)
+    vi.stubEnv('DSH_HOME', join(root, 'home'))
+    const folder = join(root, 'gate-docs')
+    await mkdir(folder)
+    await writeFile(join(folder, 'note.md'), 'GATE-MARKER 门')
+
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+    await ctx.plugin(FakeAccount)
+    const harness = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
+    })
+    const agent = await harness.create(brandString<SessionId>('gate-one'), { provider: 'mock', model: 'mock' }, { cwd: folder })
+
+    // The first use mounts and then syncs; the query below races that window.
+    const firstUse = ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
+      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
+    }) as Promise<string>
+
+    // Give the mount time to publish its loader while sync is still pending.
+    let queryFinished = false
+    let query: Promise<unknown> | undefined
+    for (let attempt = 0; attempt < 50 && query === undefined; attempt++) {
+      await new Promise((resolve) => { setTimeout(resolve, 20) })
+      if (ctx.tools.get('mcp__local-knowledge__load_tools', agent) === undefined) continue
+      if (ctx.tools.get('mcp__local-knowledge__query_documents', agent) !== undefined) continue
+      // Load the query tool directly (the loader itself is never gated), then
+      // issue a query that must not settle before the sync does.
+      await ctx.tools.execute({
+        agent, signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+      })
+      query = ctx.tools.execute({
+        agent, signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'GATE-MARKER' }) }],
+      }).then((batch) => { queryFinished = true; return batch })
+      break
+    }
+    expect(query).toBeDefined()
+    // While the first use is unfinished, the query has not settled.
+    expect(queryFinished).toBe(false)
+    await firstUse
+    const batch = await query as { results: Array<{ result: unknown }> }
+    expect(hitsOf(batch.results[0]!.result).map(hit => hit.filePath)).toEqual([join(folder, 'note.md')])
+  }, 120_000)
+
   it('re-scopes only the Session that moved, never the other', async () => {
     // A Session's own move must not change what another open Session sees.
     const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-move-'))
