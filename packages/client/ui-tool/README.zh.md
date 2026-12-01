@@ -107,6 +107,8 @@ terminal model 使用浏览器安全入口 `@deepseek-ai/dsh-spill-policy/notice
 
 本包声明可选的 `UserQuestionPanels` 能力；`ui-user-questions` 提供它。`reveal(sessionId, callId)` 打开可回答的面板，`review(sessionId, callId, record)` 以只读方式打开已记录的答案。行通过 `ctx.get('userQuestionPanels')` 读取此能力；未组合问题 UI 时仍保留文本记录。
 
+`search_policy` 引用视图通过独立的 `remote.policySource` 注入激活，按当前员工权限回读条文。此服务缺失时，普通网页搜索和抓取视图仍可使用。
+
 </details>
 
 -----

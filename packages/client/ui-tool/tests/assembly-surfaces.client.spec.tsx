@@ -156,6 +156,31 @@ describe('todo_write assembly (product registrations, no outlet twins)', () => {
   })
 })
 
+describe('policy citation assembly', () => {
+  it('activates a late policy remote without blocking ordinary web rows', async () => {
+    const block = bashResult(3, 'policy-citation', {
+      name: 'search_policy', call: { name: 'search_policy', argsRaw: '{"query":"差旅材料"}' },
+      meta: { state: 'match', citations: [{ citationId: 'K1', filename: '差旅办法.docx', pages: [3], doc: 'policy-doc', chunk: 'policy-chunk', content: 'search excerpt', truncated: false }] },
+    })
+    const runtime = await bench([block])
+    try {
+      const keys = () => runtime.slots.entries('tool.call.toolview').map(entry => entry.options.key)
+      expect(keys()).toEqual(expect.arrayContaining(['web_search', 'web_fetch']))
+      expect(keys()).not.toContain('search_policy')
+      const read = vi.fn(async () => ({ ok: true, value: { ok: true, content: 'employee-authorized passage', pages: [3] } }))
+      runtime.remote.provideNamespaces({ policySource: { read } })
+      await runtime.flush()
+      expect(keys()).toContain('search_policy')
+      const view = runtime.renderRoot()
+      fireEvent.click(view.getByRole('button', { name: /差旅办法.docx/ }))
+      await waitFor(() => { expect(view.getByText(/employee-authorized passage/)).toBeTruthy() })
+      expect(read).toHaveBeenCalledExactlyOnceWith('policy-doc', 'policy-chunk')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+})
+
 describe('terminal card assembly', () => {
   it('both the keyed bash row and the fallback row reach the terminal card through the whole-row expand', async () => {
     const runtime = await bench([

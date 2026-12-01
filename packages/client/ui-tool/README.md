@@ -107,6 +107,8 @@ The terminal model uses `hasSpillNotice` from the browser-safe `@deepseek-ai/dsh
 
 This package declares the optional `UserQuestionPanels` capability; `ui-user-questions` provides it. `reveal(sessionId, callId)` opens an answerable panel, and `review(sessionId, callId, record)` opens recorded answers read-only. The row reads the capability through `ctx.get('userQuestionPanels')` and keeps its transcript when no question UI is composed.
 
+The `search_policy` citation view activates through a separate `remote.policySource` injection and reads passages under the current employee's authorization. Ordinary web search and fetch views remain available when that service is absent.
+
 </details>
 
 -----

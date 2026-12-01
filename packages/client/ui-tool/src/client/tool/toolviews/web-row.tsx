@@ -73,13 +73,15 @@ export const webToolview = {
     ctx.slots.inject('tool.call.toolview', function* () {
       yield ctx.slots.register({ name: 'tool.call.toolview', key: 'web_search', locale: NS }, WebRow)
       yield ctx.slots.register({ name: 'tool.call.toolview', key: 'web_fetch', locale: NS }, WebRow)
-      const source = ctx.remote.policySource
-      yield ctx.slots.register(
+    })
+    ctx.inject(['remote', 'remote.policySource'], (scope) => {
+      const source = scope.remote.policySource
+      scope.slots.inject('tool.call.toolview', () => scope.slots.register(
         { name: 'tool.call.toolview', key: 'search_policy', locale: NS },
         function PolicyView(props: ToolCallViewProps & PropsLocale<'conversation'>) {
           return <PolicyCitationRow {...props} policySource={source} />
         },
-      )
+      ))
     })
   },
 }
