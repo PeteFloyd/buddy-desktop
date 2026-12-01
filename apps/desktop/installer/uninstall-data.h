@@ -52,11 +52,14 @@ inline bool Normalize(LPCWSTR input, std::wstring& result) {
 // installation could never be uninstalled. Nothing here reads DSH's `DSH_HOME`.
 inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
     std::wstring value = input ? input : L"";
-    // The application trims the value too (JavaScript `String.prototype.trim`,
-    // which covers WhiteSpace and LineTerminator code points), so the very same
-    // value must resolve to the same protected root on both sides.
+    // The application trims the value with JavaScript `String.prototype.trim`,
+    // whose set is exactly WhiteSpace + LineTerminator: TAB, LF, VT, FF, CR,
+    // SPACE, NBSP, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F,
+    // U+3000 and U+FEFF. Trimming anything else would resolve a different
+    // directory than the application protects — U+0085, for instance, is part
+    // of a legal directory name there.
     const auto trimmable = [](wchar_t c) {
-        return c <= L' ' || c == 0x0085 || c == 0x00A0 || c == 0x1680
+        return (c >= 0x0009 && c <= 0x000D) || c == L' ' || c == 0x00A0 || c == 0x1680
             || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
             || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF;
     };
