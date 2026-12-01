@@ -83,23 +83,43 @@ switch ($Action) {
     $nodes = $dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
     @($nodes | ForEach-Object { @{ name = $_.Current.Name; id = $_.Current.AutomationId; type = $_.Current.ControlType.ProgrammaticName } }) |
       ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$Output.controls.json" -Encoding utf8
-    # The folder picker accepts an absolute directory in its native Folder field.
-    $editCondition = [System.Windows.Automation.AndCondition]::new(
-      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit),
-      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, '1001'))
-    $field = $dialog.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editCondition)
-    if ($null -eq $field) { throw 'Native folder path field 1001 not found; see controls evidence.' }
-    $value = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    $value.SetValue($Directory)
-    if ($value.Current.Value -ne $Directory) { throw 'Native folder field did not accept the requested path.' }
-    $buttonCondition = [System.Windows.Automation.AndCondition]::new(
-      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button),
-      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, '1'))
-    $select = $dialog.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
-    if ($null -eq $select -or -not $select.Current.IsEnabled) { throw 'Native folder confirmation button 1 not available.' }
-    $buttonName = $select.Current.Name
-    $invoke = $select.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    $invoke.Invoke()
+    # The Windows Shell exposes some native dialog controls to UIA only as Panes.
+    # Enumerate their actual HWND classes/ids and drive the standard Folder edit and OK control.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class ValidationFolderControls {
+    private delegate bool EnumProc(IntPtr window, IntPtr parameter);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr parameter);
+    [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr window);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int length);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
+    [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] public static extern IntPtr SetText(IntPtr window, uint message, IntPtr wParam, string value);
+    [DllImport("user32.dll", EntryPoint="SendMessageW")] public static extern IntPtr Send(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
+    public static string ClassName(IntPtr window) { var text=new StringBuilder(256); GetClassName(window,text,text.Capacity); return text.ToString(); }
+    public static string Text(IntPtr window) { var text=new StringBuilder(32768); GetWindowText(window,text,text.Capacity); return text.ToString(); }
+    public static IntPtr[] Children(IntPtr parent) {
+        var windows=new List<IntPtr>();
+        EnumProc visit=(window,parameter)=>{windows.Add(window);return true;};
+        EnumChildWindows(parent,visit,IntPtr.Zero);
+        return windows.ToArray();
+    }
+}
+'@
+    $windows = @([ValidationFolderControls]::Children([IntPtr]$dialog.Current.NativeWindowHandle))
+    @($windows | ForEach-Object { @{ handle = $_.ToInt64(); id = [ValidationFolderControls]::GetDlgCtrlID($_); class = [ValidationFolderControls]::ClassName($_); text = [ValidationFolderControls]::Text($_) } }) |
+      ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$Output.win32-controls.json" -Encoding utf8
+    $fields = @($windows | Where-Object { [ValidationFolderControls]::ClassName($_) -eq 'Edit' -and [ValidationFolderControls]::GetDlgCtrlID($_) -eq 1148 })
+    $buttons = @($windows | Where-Object { [ValidationFolderControls]::ClassName($_) -eq 'Button' -and [ValidationFolderControls]::GetDlgCtrlID($_) -eq 1 })
+    if ($fields.Count -ne 1 -or $buttons.Count -ne 1) { throw 'Unique native Folder edit 1148 and confirmation button 1 not found; see Win32 controls.' }
+    [void][ValidationFolderControls]::SetText($fields[0], 0x000C, [IntPtr]::Zero, $Directory)
+    if ([ValidationFolderControls]::Text($fields[0]) -ne $Directory) { throw 'Native Folder edit did not accept the requested path.' }
+    if (-not [ValidationFolderControls]::IsWindowEnabled($buttons[0])) { throw 'Native folder confirmation is disabled.' }
+    $buttonName = [ValidationFolderControls]::Text($buttons[0])
+    [void][ValidationFolderControls]::Send($buttons[0], 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
     @{ directory = $Directory; processId = $ProductPid; button = $buttonName; nativeDialog = $true } |
       ConvertTo-Json | Set-Content -LiteralPath $Output -Encoding utf8
   }
