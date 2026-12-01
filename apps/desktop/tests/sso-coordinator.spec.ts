@@ -133,17 +133,19 @@ describe('SSO coordinator', () => {
     expect(coordinator.listening()).toBe(false)
   })
 
-  it('refuses a callback without a code and keeps waiting', async () => {
+  it('refuses a malformed callback and keeps waiting for a real one', async () => {
     const h = harness(port)
     const coordinator = createSsoCoordinator(h.deps)
     running.push(() => coordinator.dispose())
     h.attempts.push(attempt('a1'))
     await coordinator.begin()
 
-    expect(await callback(port, 'state=a1')).toBe(400)
+    // Unaddressed or unreadable callbacks cannot belong to this attempt.
+    expect(await callback(port, 'code=c')).toBe(400)
     expect(await callback(port, 'code=c&state=')).toBe(400)
-    expect(h.results).toHaveLength(0)
+    expect(await callback(port, 'state=stale')).toBe(400)
     expect(h.completed).toHaveLength(0)
+    expect(coordinator.busy()).toBe(true)
     expect(await callback(port, 'code=c&state=a1')).toBe(200)
     await vi.waitFor(() => { expect(h.results).toHaveLength(1) })
   })
@@ -284,6 +286,41 @@ describe('SSO coordinator', () => {
     expect(coordinator.listening()).toBe(false)
     await coordinator.cancel('a1')
     expect(h.results).toHaveLength(0)
+  })
+
+  it('treats a provider dismissal as this attempt\'s cancellation and lets the window retry', async () => {
+    const h = harness(port)
+    const coordinator = createSsoCoordinator(h.deps)
+    running.push(() => coordinator.dispose())
+    h.attempts.push(attempt('a1'), attempt('a2'))
+    await coordinator.begin()
+    // The identity provider returns only the state it was given: no code to exchange.
+    expect(await callback(port, 'state=a1')).toBe(200)
+    await vi.waitFor(() => { expect(h.results).toEqual([{ ok: false, errorCode: 'SSO_CANCELLED' }]) })
+    // Nothing was exchanged, and the gateway is told the attempt is abandoned.
+    expect(h.completed).toHaveLength(0)
+    expect(h.cancelled).toEqual([{ attemptId: 'a1', proof: 'proof-a1' }])
+    expect(coordinator.busy()).toBe(false)
+    expect(await coordinator.begin()).toMatchObject({ ok: true, attempt: { attemptId: 'a2' } })
+  })
+
+  it('reports a Host cancellation failure instead of staying busy', async () => {
+    const h = harness(port)
+    const failures: unknown[] = []
+    const coordinator = createSsoCoordinator({
+      ...h.deps,
+      cancel: async () => { throw new Error('gateway unreachable') },
+      onCancelFailure: (error) => { failures.push(error) },
+    })
+    running.push(() => coordinator.dispose())
+    h.attempts.push(attempt('a1'))
+    await coordinator.begin()
+    await coordinator.cancel('a1')
+    // The listener is gone and the window is told; it may retry or switch to a password.
+    expect(coordinator.listening()).toBe(false)
+    expect(coordinator.busy()).toBe(false)
+    expect(h.results).toEqual([{ ok: false, errorCode: 'SSO_CANCELLED' }])
+    expect(failures).toHaveLength(1)
   })
 
   it('surfaces an exchange failure as a retryable result, not a hang', async () => {

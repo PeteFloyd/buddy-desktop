@@ -68,6 +68,27 @@ export interface PolicyToolsOptions {
 }
 
 /**
+ * Name the generation one request carried, so a dead session can be re-signed in.
+ * @returns the credential's own token-generation number, or undefined when signed out.
+ */
+function requestGeneration(ctx: Context): number | undefined {
+  return ctx.get('buddyAccount')?.resolveRequestCredential()?.tokenGeneration
+}
+
+/**
+ * Retire exactly the generation that just came back invalid, and only that one:
+ * a newer sign-in must never be ended by an older request's 401.
+ * @param ctx - Host context carrying the account service.
+ * @param generation - the token generation the failed request carried.
+ */
+async function rejectDeadSession(ctx: Context, generation: number | undefined): Promise<void> {
+  if (generation === undefined) return
+  const credential = ctx.get('buddyAccount')?.resolveRequestCredential()
+  if (credential?.tokenGeneration !== generation) return
+  await credential.reject()
+}
+
+/**
  * Call the gateway as the signed-in employee.
  * @param request - path, method and body.
  * @returns the outcome derived from the response, or `denied` when signed out.
@@ -107,7 +128,7 @@ async function requestDocument(
   docId: string,
   chunkId: string,
   signal: AbortSignal,
-): Promise<{ kind: 'ok'; document: PolicyDocument } | { kind: 'rejected'; message: string }> {
+): Promise<{ kind: 'ok'; document: PolicyDocument } | { kind: 'rejected'; message: string; signedOut?: true }> {
   const fetchImpl = options.fetch ?? fetch
   const base = options.origin === undefined ? undefined : options.origin()
   if (base === undefined || base === '') return { kind: 'rejected', message: DENIED_MESSAGE }
@@ -124,7 +145,10 @@ async function requestDocument(
     return { kind: 'rejected', message: describeOutcome({ kind: 'unavailable', reason: 'unreachable', message: '不可达' }) }
   }
   const body: unknown = await response.json().catch(() => undefined)
-  if (response.status !== 200) return { kind: 'rejected', message: describeOutcome(classifyResponse(response.status, body)) }
+  if (response.status !== 200) {
+    const outcome = classifyResponse(response.status, body)
+    return { kind: 'rejected', message: describeOutcome(outcome), ...(outcome.kind === 'signed-out' ? { signedOut: true as const } : {}) }
+  }
   const document = parseDocument(body, docId, chunkId)
   return document === undefined
     ? { kind: 'rejected', message: '出处内容无法核对，请重新检索。' }
@@ -193,6 +217,7 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
       exec.signal.throwIfAborted()
       const query = typeof args.query === 'string' ? args.query : ''
       if (!isPolicyQuestion(query)) return { text: '请提出具体的规章制度问题。', state: 'empty' }
+      const generation = requestGeneration(ctx)
       const outcome = await request({ ...options, origin }, SEARCH_PATH, {
         method: 'POST',
         headers: {
@@ -202,6 +227,8 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
         body: JSON.stringify({ query }),
         signal: exec.signal,
       })
+      // Only the generation this call carried is re-signed in; any later one survives.
+      if (outcome.kind === 'signed-out') await rejectDeadSession(ctx, generation)
       const meta = searchPresentationMeta(outcome)
       const text = outcome.kind === 'match' ? renderMatch(outcome) : describeOutcome(outcome)
       // Plain JSON: the value crosses a projection snapshot unchanged.
@@ -233,6 +260,7 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
       const docId = typeof args.doc === 'string' ? args.doc : ''
       const chunkId = typeof args.chunk === 'string' ? args.chunk : ''
       if (docId === '' || chunkId === '') return '请指明搜索结果中的 doc 与 chunk。'
+      const generation = requestGeneration(ctx)
       const answer = await requestDocument(
         { ...options, origin },
         ctx.buddyAccount.resolveRequestCredential()?.headers ?? {},
@@ -240,7 +268,10 @@ export function apply(ctx: Context, options: PolicyToolsOptions = {}): void {
         chunkId,
         exec.signal,
       )
-      if (answer.kind === 'rejected') return answer.message
+      if (answer.kind === 'rejected') {
+        if (answer.signedOut === true) await rejectDeadSession(ctx, generation)
+        return answer.message
+      }
       const document = answer.document
       const pages = document.pages.length === 0 ? '页码未提供' : `第 ${document.pages.join('、')} 页`
       return `${pages}\n\n${document.content}`
@@ -282,6 +313,7 @@ export async function readPolicySource(
   const account = ctx.get('buddyAccount')
   if (account === undefined) return { ok: false, denied: true, message: DENIED_MESSAGE }
   const originOf = (): string => (options.origin === undefined ? account.originOf() : options.origin())
+  const generation = account.resolveRequestCredential()?.tokenGeneration
   const answer = await requestDocument(
     { ...options, origin: originOf },
     account.resolveRequestCredential()?.headers ?? {},
@@ -290,6 +322,9 @@ export async function readPolicySource(
     new AbortController().signal,
   )
   if (answer.kind === 'rejected') {
+    // Re-checking eligibility never re-signs in a reader: the renderer only
+    // reports, and a dead session is retired by the call that carried it.
+    if (answer.signedOut === true) await rejectDeadSession(ctx, generation)
     return { ok: false, denied: answer.message === DENIED_MESSAGE, message: answer.message }
   }
   return { ok: true, content: answer.document.content, pages: [...answer.document.pages] }

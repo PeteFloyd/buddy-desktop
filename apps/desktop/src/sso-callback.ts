@@ -9,16 +9,27 @@ export interface SsoCallback {
   readonly state: string
 }
 
+/** A callback that carries the state of this attempt but no code: the provider cancelled. */
+export interface SsoCancellation {
+  readonly state: string
+}
+
 /**
  * Decode a callback query string.
- * @param query - `code` and `state` as the identity provider appended them.
- * @returns both values, or undefined when either is missing.
+ *
+ * The identity provider returns a `code` for an approval and only the original
+ * `state` for a dismissal, so both callbacks address this exact attempt. A
+ * cancellation is therefore decodable — it just has no code to exchange.
+ * @param query - `code` and/or `state` as the identity provider appended them.
+ * @returns the approval or cancellation for this attempt, or undefined when the
+ * callback is malformed or carries a different attempt's state.
  */
-export function parseSsoCallback(query: string): SsoCallback | undefined {
+export function parseSsoCallback(query: string): SsoCallback | SsoCancellation | undefined {
   const params = new URLSearchParams(query)
-  if (params.getAll('code').length !== 1 || params.getAll('state').length !== 1) return undefined
-  const code = params.get('code') ?? ''
-  const state = params.get('state') ?? ''
-  if (code === '' || state === '') return undefined
+  const [state, ...extraStates] = params.getAll('state')
+  const [code, ...extraCodes] = params.getAll('code')
+  if (extraStates.length !== 0 || state === undefined || state === '') return undefined
+  if (code === undefined) return { state }
+  if (extraCodes.length !== 0 || code === '') return undefined
   return { code, state }
 }

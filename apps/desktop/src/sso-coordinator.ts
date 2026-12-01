@@ -55,6 +55,12 @@ export interface SsoCoordinatorDeps {
   complete(input: { attemptId: string; proof: string; code: string; state: string }): Promise<WelcomeSsoResult>
   /** Cancel one attempt; a completed sign-in is unaffected by the gateway. */
   cancel(attemptId: string, proof: string): Promise<void>
+  /**
+   * Report a cancellation the gateway did not accept. The attempt is over
+   * locally, so the surface must be told rather than left waiting.
+   * @param error - what the Host cancellation rejected with.
+   */
+  onCancelFailure?(error: unknown): void
   /** Open the company authorization entry in the system browser. */
   openUrl(url: string): Promise<void>
   /** Deliver the single terminal result of one attempt. */
@@ -87,12 +93,26 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
 
   const current = (operation: Pending): boolean => !closed && pending === operation && operation.phase !== 'settled'
 
+  /**
+   * Release one attempt's listener and, optionally, tell the gateway it is over.
+   * The Host cancellation is retained and awaited by every waiter, and a failed
+   * one is reported through `onCancelFailure`: the surface must never keep
+   * showing a busy attempt whose listener nobody owns any more.
+   * @param operation - attempt to release.
+   * @param cancel - whether the gateway must also be told.
+   */
   const release = (operation: Pending, cancel: boolean): Promise<void> => {
     if (operation.cleanup !== undefined) return operation.cleanup
     operation.phase = 'settled'
     clearTimeout(operation.timer)
     const cancellation = cancel && operation.attempt !== undefined
       ? deps.cancel(operation.attempt.attemptId, operation.attempt.proof)
+        .catch((error: unknown) => {
+          // A cancellation that could not be delivered is named, not swallowed:
+          // the attempt's local ownership is already gone.
+          console.warn('desktop SSO: Host cancellation failed', error)
+          deps.onCancelFailure?.(error)
+        })
       : Promise.resolve()
     operation.cleanup = (async () => {
       // Binding can finish after the window closes; that listener is still ours.
@@ -140,6 +160,14 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
       if (attempt.expiresAt <= now()) {
         res.writeHead(410).end('attempt expired')
         settle(operation, { ok: false, errorCode: 'SSO_ATTEMPT_EXPIRED' })
+        return
+      }
+      if (!('code' in parsed)) {
+        // The provider dismissed the flow: the same attempt, no code to exchange.
+        // Claim it before answering, so one dismissal can settle only once.
+        operation.phase = 'exchanging'
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end('cancelled')
+        settle(operation, { ok: false, errorCode: 'SSO_CANCELLED' })
         return
       }
       // Claim before calling the Host, including while its exchange is pending.

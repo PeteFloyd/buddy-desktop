@@ -82,7 +82,6 @@ let shuttingDown = false
  * development restart command. The installer handoff has its own before-quit branch.
  */
 let skipQuitConfirmation = false
-let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('userData'))
 /**
  * Whether the backend has reached ready: false until the first ready, back to
  * false when a restart returns it to starting, frozen during shutdown so a
@@ -99,6 +98,9 @@ app.setName(PRODUCT_NAME)
 // Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
 // set before ready so the first fatal report already resolves under it.
 app.setAppLogsPath()
+// Read the cached language only now: the same userData directory that the
+// running shell writes belongs to Shanqiao, never to a sibling installation.
+let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('userData'))
 
 function currentDesktopLocale(): ReturnType<typeof resolveDesktopLocale> {
   return resolveDesktopLocale(windowsLanguage ?? app.getLocale())
@@ -798,7 +800,7 @@ async function main(): Promise<void> {
     // A confirmation on a hidden window would go unseen, so it waits for the next show; the mandatory
     // flow keeps its own taskbar and Dock attention instead.
     if (!isMandatory()) await windowShown()
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- A quit can begin while the show is awaited.
+    // oxlint-disable-next-line typescript/no-unnecessary-condition -- A quit can begin while the show is awaited.
     if (quitting) return state
     return updates.install(version, revision)
   }
@@ -1437,6 +1439,9 @@ async function main(): Promise<void> {
           if (!result.ok) welcomeSsoActive = false
           for (const listener of ssoResults) listener(result)
         },
+        // A cancellation the gateway refused still ends the wait locally, so
+        // the window is told the outcome instead of staying busy forever.
+        onCancelFailure: () => { ssoResults.forEach((listener) => { listener({ ok: false, errorCode: 'SSO_UNAVAILABLE' }) }) },
       })
       disposeWelcomeSso = () => sso.dispose()
       try {

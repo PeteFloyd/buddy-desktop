@@ -162,8 +162,10 @@ export function connectDesktopWelcome(
     },
     async completeSso(input) {
       try {
+        // The generated Host descriptor takes one named parameter, `input`; the
+        // four attempt fields are its value, not the call's argument list.
         const result = await invoke({
-          namespace: 'buddyAccount', method: 'completeSso', args: input,
+          namespace: 'buddyAccount', method: 'completeSso', args: { input },
         })
         if (!record(result)) throw new Error('desktop welcome: invalid SSO result')
         if (result.ok === true) {

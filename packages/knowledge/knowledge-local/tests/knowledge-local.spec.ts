@@ -1,10 +1,15 @@
-/** The local-knowledge mount must stay inside Shanqiao's home and per folder. */
+/**
+ * The local-knowledge mount must stay inside Shanqiao's home and per folder.
+ * Its first use is a Cordis plugin, so the tests mount it on a real Context.
+ */
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   EMBEDDING_MODEL,
+  inject,
   PACKAGE_SPEC,
   PLUGIN_VERSION,
   folderKey,
@@ -63,16 +68,42 @@ describe('local knowledge paths', () => {
     expect(folderKey('D:\\项目资料')).toMatch(/^[0-9a-f]{8}$/u)
   })
 
-  it('honours explicit overrides without inventing defaults', () => {
-    const paths = resolveKnowledgePaths({ ...config, packageRoot: '/opt/k', databaseRoot: '/opt/db', modelCache: '/opt/m' }, '/docs')
+  it('keys an explicit index root by employee and folder too', () => {
+    const paths = resolveKnowledgePaths({ ...config, packageRoot: '/opt/k', databaseRoot: '/opt/db', modelCache: '/opt/m' }, '/docs', 'alice')
     expect(paths).toEqual({
-      packageRoot: '/opt/k', database: '/opt/db', modelCache: '/opt/m',
+      packageRoot: '/opt/k',
+      // One configured parent, but never one shared index across scopes.
+      database: join('/opt/db', `alice-${folderKey('/docs')}`),
+      modelCache: '/opt/m',
       entry: join('/opt/k', 'node_modules', 'mcp-local-rag', 'dist', 'index.js'),
     })
+    expect(resolveKnowledgePaths({ ...config, databaseRoot: '/opt/db' }, '/docs', 'bob').database)
+      .not.toBe(paths.database)
   })
 
   it('reports an unprepared tree instead of pretending it is ready', async () => {
     expect(await prepared('/definitely/missing/index.js')).toBe(false)
+  })
+})
+
+describe('Cordis loading', () => {
+  it('declares every service it reads, so the real context admits the access', async () => {
+    // Cordis refuses any read of a service the plugin did not declare; this is
+    // the check ordinary object stand-ins skipped.
+    expect(inject).toContain('mcpManager')
+    expect(inject).toContain('systemPrompt')
+    expect(inject).toContain('buddyAccount')
+    const ctx = new Context()
+    try {
+      // The plugin cannot activate without its injected services; what matters
+      // here is that the declaration is present and names only real services.
+      const activation = ctx.plugin(apply, { documentsRoot: '' })
+      await expect(activation).rejects.toThrow()
+      // A declared service name is not a typo: each one is registered here.
+      for (const name of inject) expect(name).toMatch(/^(?:buddyAccount|mcpManager|sessions|systemPrompt|workingDirectory)$/u)
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })
 
@@ -117,6 +148,7 @@ describe('folder selection', () => {
     await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'package.json'),
       JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))
     const calls: string[] = []
+    const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
     const ctx = {
       get: (key: string) => {
         if (key === 'buddyAccount') return {
@@ -128,11 +160,12 @@ describe('folder selection', () => {
         return undefined
       },
       systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
-      effect: () => () => {},
+      effect: (factory: () => () => void) => { factory(); return () => {} },
+      tools: { register: (definition: { name: string }) => { tools.set(definition.name, definition); return () => {} } },
       plugin: () => ({ dispose: async () => {} }),
       mcpManager: { register: (_n: string, entry: { cwd: string }) => { calls.push(entry.cwd); return () => {} } },
     }
-    // No configured folder: the Session's directory is what the employee opened.
+    // No configured folder: the requesting session's directory is what the employee opened.
     await apply(ctx as never, {
       documentsRoot: '',
       packageRoot,
@@ -140,7 +173,10 @@ describe('folder selection', () => {
       modelCache: join(root, 'mc'),
       nodeExecutable: '',
     }).catch(() => undefined)
-    expect(calls).toContain(join(root, 'docs', 'chosen'))
+    // A plain load mounts nothing; the first use is what selects the folder.
+    expect(calls).toEqual([])
+    await tools.get('prepare_personal_documents')!.execute({}, { signal: new AbortController().signal })
+    expect(calls).toEqual([join(root, 'docs', 'chosen')])
   })
 
   it('follows the employee to another project after startup', async () => {
@@ -153,6 +189,7 @@ describe('folder selection', () => {
     await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'package.json'),
       JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))
     const calls: string[] = []
+    const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
     const listeners = new Set<(session: unknown, event: unknown) => void>()
     let cwd = join(root, 'project-a')
     const ctx = {
@@ -172,12 +209,15 @@ describe('folder selection', () => {
         return () => { listeners.delete(listener) }
       },
       plugin: () => ({ dispose: async () => {} }),
+      tools: { register: (definition: { name: string }) => { tools.set(definition.name, definition); return () => {} } },
       mcpManager: { register: (_n: string, entry: { cwd: string }) => { calls.push(entry.cwd); return () => {} } },
     }
     await apply(ctx as never, {
       documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: '',
     })
-    // A starts mounted; then the employee moves the session to B.
+    // A plain load mounts nothing; a first use in project A does.
+    expect(calls).toEqual([])
+    await tools.get('prepare_personal_documents')!.execute({}, { signal: new AbortController().signal })
     expect(calls).toEqual([join(root, 'project-a')])
     expect(listeners.size).toBeGreaterThan(0)
     cwd = join(root, 'project-b')

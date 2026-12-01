@@ -28,9 +28,12 @@ interface Citation {
   readonly truncated: boolean
 }
 
+/** What one `search_policy` call ended as. */
+type SearchState = 'match' | 'empty' | 'denied' | 'signed-out' | 'unavailable'
+
 /** The projection `search_policy` records, decoded defensively. */
 interface SearchMeta {
-  readonly state: 'match' | 'empty' | 'denied' | 'unavailable'
+  readonly state: SearchState
   readonly message?: string
   readonly citations?: readonly Citation[]
 }
@@ -56,11 +59,21 @@ export function searchMetaOf(block: ToolCallViewProps['block']): SearchMeta | un
   if (typeof block.meta !== 'object' || block.meta === null || Array.isArray(block.meta)) return undefined
   const meta = block.meta as Record<string, unknown>
   const state = meta.state
-  if (state !== 'match' && state !== 'empty' && state !== 'denied' && state !== 'unavailable') return undefined
+  if (state !== 'match' && state !== 'empty' && state !== 'denied' && state !== 'signed-out' && state !== 'unavailable') return undefined
   if (state !== 'match') return { state, ...(typeof meta.message === 'string' ? { message: meta.message } : {}) }
   if (!Array.isArray(meta.citations)) return undefined
   const citations = meta.citations.map(decodeCitation).filter((c): c is Citation => c !== undefined)
   return { state, citations }
+}
+
+/**
+ * Key of one citation row. A search can return two documents that share a chunk
+ * id, so the chunk alone does not identify a row: the pair does.
+ * @param citation - citation as the projection recorded it.
+ * @returns a key unique within one call.
+ */
+export function citationKey(citation: Citation): string {
+  return `${citation.doc}::${citation.chunk}`
 }
 
 /** What one click produced, so the row can show it without losing the others. */
@@ -94,32 +107,39 @@ export function PolicyCitationRow({ toolName, block, policySource }: PolicyCitat
   if (meta === undefined) return null
   const open = async (citation: Citation): Promise<void> => {
     if (policySource === undefined) return
-    setOpened(current => ({ ...current, [citation.chunk]: { phase: 'loading' } }))
+    const key = citationKey(citation)
+    setOpened(current => ({ ...current, [key]: { phase: 'loading' } }))
     try {
       const result = await policySource.read(citation.doc, citation.chunk)
       if (!result.ok) {
-        setOpened(current => ({ ...current, [citation.chunk]: { phase: 'refused', message: '无法打开出处，请重试。' } }))
+        setOpened(current => ({ ...current, [key]: { phase: 'refused', message: '无法打开出处，请重试。' } }))
         return
       }
       const { ok, content, pages, message } = result.value
       // A refusal keeps the ticket's sentence; never substitute the searched text.
       setOpened(current => ({
         ...current,
-        [citation.chunk]: ok && content !== undefined
+        [key]: ok && content !== undefined
           ? { phase: 'shown', content, pages: pages ?? [] }
           : { phase: 'refused', message: message ?? '无法打开出处，请重试。' },
       }))
     } catch {
-      setOpened(current => ({ ...current, [citation.chunk]: { phase: 'refused', message: '无法打开出处，请重试。' } }))
+      setOpened(current => ({ ...current, [key]: { phase: 'refused', message: '无法打开出处，请重试。' } }))
     }
   }
   if (meta.state !== 'match') {
-    return <div className="policy-citation-empty">{meta.message ?? (meta.state === 'denied' ? '当前账号无权查看规章制度知识库' : '未找到相关制度条文。')}</div>
+    // The call's own message distinguishes an empty library, a refusal, a dead
+    // session and an outage; the fallbacks only cover a projection without one.
+    const fallback = meta.state === 'denied'
+      ? '当前账号无权查看规章制度知识库'
+      : meta.state === 'unavailable' ? '规章制度知识库暂时不可用，请稍后重试。'
+        : meta.state === 'signed-out' ? '山桥登录状态已过期，请重新登录。' : '未找到相关制度条文。'
+    return <div className="policy-citation-empty">{meta.message ?? fallback}</div>
   }
   return (
     <div className="policy-citations">
       {(meta.citations ?? []).map((citation) => {
-        const state = opened[citation.chunk]
+        const state = opened[citationKey(citation)]
         const pages = citation.pages.length === 0 ? '页码未提供' : `第 ${citation.pages.join('、')} 页`
         // The chip is the affordance; it only becomes a control when a service exists.
         return (

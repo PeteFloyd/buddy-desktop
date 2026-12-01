@@ -6,7 +6,13 @@ import { basename, isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 
 const positiveId = z.string().regex(/^[1-9]\d*$/u)
-const filename = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u)
+/**
+ * A retained artifact's name. The downloaded installer deliberately carries the
+ * product's own Chinese name (§4), so names are validated as path components
+ * rather than restricted to ASCII: no separators, no traversal, no control
+ * characters, and never `manifest.json` (checked at write time).
+ */
+const filename = z.string().min(1).max(255).regex(/^[^\/\\\x00-\x1f]+$/u)
 const sourceSchema = z.strictObject({
   repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/u),
   runId: positiveId,

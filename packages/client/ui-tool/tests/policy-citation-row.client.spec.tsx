@@ -78,6 +78,36 @@ describe('policy citation card', () => {
     expect(screen.queryAllByRole('button')).toHaveLength(0)
   })
 
+  it('shows a failed lookup as a fault, never as a successful zero-match', async () => {
+    render(<PolicyCitationRow {...props(settled({ state: 'unavailable', message: '规章制度知识库暂时不可用，请稍后重试。' }))} />)
+    expect(screen.getByText('规章制度知识库暂时不可用，请稍后重试。')).toBeTruthy()
+    expect(screen.queryByText('未找到相关制度条文。')).toBeNull()
+    // Only a successful empty result says nothing matched.
+    render(<PolicyCitationRow {...props(settled({ state: 'empty', message: '未找到相关制度条文。' }))} />)
+    expect(screen.getByText('未找到相关制度条文。')).toBeTruthy()
+  })
+
+  it('opens each row as its own document even when two rows share a chunk id', async () => {
+    const sameChunk = [
+      { ...CITATION, citationId: 'K1', doc: 'doc-1', chunk: 'chunk-8', content: '甲文档正文' },
+      { ...CITATION, citationId: 'K2', doc: 'doc-2', chunk: 'chunk-8', content: '乙文档正文' },
+    ]
+    const remoteCalls = remote(doc => ({ ok: true, content: doc === 'doc-1' ? '甲文档正文·第 3 页' : '乙文档正文·第 7 页', pages: doc === 'doc-1' ? [3] : [7] }))
+    render(<PolicyCitationRow {...props(settled({ state: 'match', citations: sameChunk }), remoteCalls.service as never)} />)
+    const buttons = screen.getAllByRole('button')
+    expect(buttons).toHaveLength(2)
+    fireEvent.click(buttons[1]!)
+    await waitFor(() => { expect(screen.getByText(/乙文档正文·第 7 页/)).toBeTruthy() })
+    expect(screen.queryByText(/甲文档正文/)).toBeNull()
+    // The second row's click carried its own identity, not the first row's.
+    expect(remoteCalls.calls).toEqual([{ doc: 'doc-2', chunk: 'chunk-8' }])
+    fireEvent.click(buttons[0]!)
+    await waitFor(() => { expect(screen.getByText(/甲文档正文·第 3 页/)).toBeTruthy() })
+    // Both rows stay open at once; neither replaces the other.
+    expect(screen.getByText(/乙文档正文·第 7 页/)).toBeTruthy()
+    expect(remoteCalls.calls).toEqual([{ doc: 'doc-2', chunk: 'chunk-8' }, { doc: 'doc-1', chunk: 'chunk-8' }])
+  })
+
   it('shows a refusal from the read-back rather than the searched text', async () => {
     const remoteCalls = remote(() => ({ ok: false, message: '当前账号无权查看规章制度知识库' }))
     render(<PolicyCitationRow {...props(settled({ state: 'match', citations: [CITATION] }), remoteCalls.service as never)} />)

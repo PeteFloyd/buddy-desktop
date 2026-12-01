@@ -74,6 +74,9 @@ export function prepareInvocation(environment: PrepareEnvironment, spec: string,
       // partial tree must never be reused.
       npm_config_ignore_scripts: 'true',
       CI: '1',
+      // The desktop hands over its Electron binary as `node`; without this flag
+      // it would try to interpret pnpm's entry as an application and fail.
+      ELECTRON_RUN_AS_NODE: '1',
     },
   }
 }

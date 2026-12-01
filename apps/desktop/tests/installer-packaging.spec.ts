@@ -99,7 +99,7 @@ describe('installer preparation preserves application dependencies', () => {
       DSH_DESKTOP_TARGET_ARCH: 'x64',
       DSH_DESKTOP_UNSIGNED: '1',
     }, 'win32', 'x64')
-    expect(config.artifactName).toBe('shanqiao-ai-platform-${version}-${os}-${arch}-unsigned.${ext}')
+    expect(config.artifactName).toBe('山桥AI平台-${version}-${os}-${arch}-unsigned.${ext}')
     expect(config.productName).toBe('山桥AI平台')
     // Shanqiao must not share the legacy DSH protocol or install record.
     expect(config.protocols).toEqual([{ name: '山桥AI平台', schemes: ['shanqiao'] }])

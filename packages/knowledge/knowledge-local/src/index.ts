@@ -19,11 +19,24 @@ import type {} from '@deepseek-ai/dsh-mcp-manager'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import Schema from '@deepseek-ai/schemastery'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
-import { KnowledgePreparer, prepared } from './prepare.ts'
+import { KnowledgePreparer, prepared, type PrepareState } from './prepare.ts'
 
 /** Server name the MCP manager keys this registration by; also the tool prefix. */
 export const SERVER_NAME = 'local-knowledge'
+
+/**
+ * The one tool registered up front. It provisions the pinned server on first
+ * use; everything the server offers is discovered from that point on.
+ */
+export const FIRST_USE_TOOL = 'prepare_personal_documents'
+
+/**
+ * Services this plugin reads. Cordis refuses an undeclared access, so every
+ * service the mount touches is declared here and waited for before `apply`.
+ */
+export const inject = ['buddyAccount', 'mcpManager', 'sessions', 'systemPrompt', 'workingDirectory']
 
 /** Pinned plugin version. Upgrading is a reviewed change, not a floating range. */
 export const PLUGIN_VERSION = '0.23.3'
@@ -80,7 +93,9 @@ export function resolveKnowledgePaths(config: Config, documentsRoot: string, acc
   const scope = accountId === '' ? folderKey(documentsRoot) : `${accountId}-${folderKey(documentsRoot)}`
   return {
     packageRoot,
-    database: config.databaseRoot === '' ? dshPath('state', 'knowledge-local', 'index', scope) : config.databaseRoot,
+    // A configured root is a parent, never one shared index: two employees, or
+    // two folders of one employee, must never read each other's passages.
+    database: config.databaseRoot === '' ? dshPath('state', 'knowledge-local', 'index', scope) : join(config.databaseRoot, scope),
     modelCache: config.modelCache === '' ? dshPath('data', 'knowledge-local', 'models') : config.modelCache,
     entry: join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'),
   }
@@ -151,18 +166,24 @@ export async function apply(
   // The model must know how to cite and open what the server returns, whether
   // or not a folder is open yet.
   applyGuidance(ctx)
-  // A configured folder wins; otherwise the folder is whatever directory the
-  // employee's session works in, which changes when they move to another
-  // project. Reading it through a call keeps a later move visible.
-  const folderOf = (): string => {
+  /**
+   * The folder one call belongs to. A configured folder wins; otherwise it is
+   * the requesting session's own working directory — never another session's,
+   * so two open projects cannot answer from each other's index.
+   * @param session - session that initiated the work, when one is known.
+   */
+  const folderOf = (session?: SessionLike): string => {
     const configured = resolved.documentsRoot.trim()
     if (configured !== '') return configured
     const directory = ctx.get('workingDirectory')
-    const session = ctx.get('sessions')
-    if (directory === undefined || session === undefined) return ''
-    const live = session.list().at(-1)
+    if (directory === undefined) return ''
+    if (session !== undefined) return directory.get(session as Parameters<typeof directory.get>[0])
+    const sessions = ctx.get('sessions')
+    const live = sessions?.list().at(-1)
     return live === undefined ? directory.defaultDirectory : directory.get(live)
   }
+  /** The subset of a Session the directory service reads. */
+  type SessionLike = { readonly id: string }
   let documentsRoot = folderOf()
   if (documentsRoot === '') return undefined
 
@@ -203,6 +224,49 @@ export async function apply(
     return node === '' || pnpm === '' ? undefined : { node, pnpm }
   }
 
+  /**
+   * One preparer per install tree, so a concurrent first use waits for the run
+   * already in progress instead of starting a second install into the same
+   * staging directory.
+   */
+  let preparer: { key: string; instance: KnowledgePreparer } | undefined
+  /**
+   * The last failed preparation, keyed the same way. It stays here so the next
+   * use reports the same reason, and retries: a network drop must not end the
+   * session's only attempt.
+   */
+  let lastFailure: { key: string; state: PrepareState } | undefined
+  const prepareOnce = async (
+    paths: KnowledgePaths,
+  ): Promise<PrepareState | { status: 'unavailable'; message: string }> => {
+    const manager = bundledShell()
+    if (manager === undefined) {
+      return { status: 'unavailable', message: `knowledge-local: ${PACKAGE_SPEC} is not prepared at ${paths.packageRoot} and no bundled Node/pnpm is available` }
+    }
+    const key = paths.packageRoot
+    if (preparer?.key !== key) {
+      preparer = {
+        key,
+        instance: new KnowledgePreparer({
+          node: manager.node,
+          pnpm: manager.pnpm,
+          registry: shell?.registry ?? '',
+          packageRoot: paths.packageRoot,
+          entry: paths.entry,
+        }),
+      }
+    }
+    // A failure is retried on the next use by the very same preparer; Cordis
+    // keeps this plugin loaded, so the employee needs no restart.
+    const state = await preparer.instance.prepare()
+    lastFailure = state.status === 'failed' ? { key, state } : undefined
+    return lastFailure?.state.status === 'failed' ? lastFailure.state : state
+  }
+
+  /**
+   * Mount the server for one (employee, folder) scope. Preparation happens here,
+   * on first use, and never at sign-in: a normal conversation downloads nothing.
+   */
   const scope = async (accountId: string): Promise<void> => {
     if (mounted?.accountId === accountId && mounted.folder === documentsRoot) return
     withdraw()
@@ -211,21 +275,12 @@ export async function apply(
     const paths = resolveKnowledgePaths(resolved, documentsRoot, accountId)
     await mkdir(paths.database, { recursive: true })
     await mkdir(paths.modelCache, { recursive: true })
-    const manager = bundledShell()
     if (!await prepared(paths.entry)) {
-      if (manager === undefined) {
-        throw new Error(`knowledge-local: ${PACKAGE_SPEC} is not prepared at ${paths.packageRoot} and no bundled Node/pnpm is available`)
-      }
-      const preparer = new KnowledgePreparer({
-        node: manager.node,
-        pnpm: manager.pnpm,
-        registry: shell?.registry ?? '',
-        packageRoot: paths.packageRoot,
-        entry: paths.entry,
-      })
-      const preparedResult = await preparer.prepare()
-      if (preparedResult.status !== 'ready') {
-        throw new Error(`knowledge-local: preparation failed (${preparedResult.status === 'failed' ? preparedResult.reason : preparedResult.status})`)
+      const state = await prepareOnce(paths)
+      if (state.status === 'unavailable') throw new Error(state.message)
+      if (state.status !== 'ready') {
+        const reason = state.status === 'failed' ? state.reason : state.status
+        throw new Error(`knowledge-local: preparation failed (${reason})`)
       }
     }
     // The identity may have changed, or the plugin been disposed, while the
@@ -250,35 +305,89 @@ export async function apply(
     lifetime.abort()
     withdraw()
   }, 'knowledge-local: account scope')
+  /**
+   * The mounted scope is keyed by the signed-in employee only. A sign-in or
+   * sign-out withdraws the previous scope; it never installs anything, so a
+   * plain sign-in or an ordinary conversation downloads and mounts nothing.
+   */
+  let activeAccount = await identityOf()
   void (async () => {
     const account = ctx.get('buddyAccount')
     if (account === undefined) return
     try {
       for await (const state of account.watch(lifetime.signal)) {
-        await scope(state.status === 'signed_in' ? folderKey(state.user.id) : '')
+        // Only an identity change withdraws: the stream re-announces the same
+        // state, and a withdraw on every frame would tear down a mount that a
+        // first use just published.
+        const next = state.status === 'signed_in' ? folderKey(state.user.id) : ''
+        if (next === activeAccount) continue
+        activeAccount = next
+        withdraw()
       }
     } catch (_closed) {
       // A closed stream ends this plugin's follow, not its mounted server.
     }
   })()
 
-  // Moving the session to another project must re-scope too: the old folder's
-  // index is not what the employee is working in any more.
+  // A first use discovers the tool through this one registrar; it then mounts
+  // the pinned server for the requesting session's own folder. The registrar
+  // stays registered for the plugin's lifetime, so a later folder or employee
+  // is served without a Host restart.
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: FIRST_USE_TOOL,
+    description: [
+      'Prepare and search the employee\'s own document folder ("个人资料").',
+      'Use this the first time personal documents are needed in a session;',
+      'it provisions the local search index for the requesting session\'s folder',
+      'and then lists the available document tools.',
+    ].join(' '),
+    parameters: {},
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(_args, exec) {
+      exec.signal.throwIfAborted()
+      // Read the account now: the watch stream may not have advanced yet.
+      const account = await identityOf()
+      if (account === '') return '请先登录山桥账号后再使用个人资料。'
+      activeAccount = account
+      const next = folderOf(exec.agent?.session as SessionLike | undefined)
+      if (next === '') return '尚未打开任何文件夹，无法检索个人资料。'
+      if (next !== documentsRoot) documentsRoot = next
+      try {
+        await scope(account)
+      } catch (error) {
+        // Only an identity change can cancel a preparation; a failure on the
+        // same account is reported and retried on the next call.
+        if (activeAccount !== account) return '个人资料准备已取消，请重试。'
+        const state = lastFailure?.state
+        if (state === undefined) {
+          return `个人资料首次准备失败：${error instanceof Error ? error.message : String(error)}`
+        }
+        return `个人资料首次准备失败（${state.status === 'failed' ? state.reason : 'unknown'}），请检查网络后重试。`
+      }
+      if (mounted === undefined) return '个人资料尚未就绪，请重试。'
+      return '个人资料已就绪，可继续检索或同步。'
+    },
+  })), 'knowledge-local: first use')
+
+  // Moving the session to another project re-scopes an existing mount; it never
+  // begins one, so a project switch alone still downloads nothing.
   if (resolved.documentsRoot.trim() === '') {
     ctx.effect(() => {
       // A Session event, not a Cordis event: the header records the move.
-      const off = ctx.on('session/event', (_session: unknown, event: { type?: string }) => {
+      const off = ctx.on('session/event', (session: SessionLike, event: { type?: string }) => {
         if (disposed || event.type !== 'workspace-root/change') return
-        const next = folderOf()
+        if (mounted === undefined) return
+        const next = folderOf(session)
         if (next === '' || next === documentsRoot) return
         documentsRoot = next
-        void identityOf().then(id => scope(id)).catch(() => undefined)
+        if (activeAccount !== '') void scope(activeAccount).catch(() => undefined)
       })
       return () => { off() }
     }, 'knowledge-local: follow workspace moves')
   }
-
-  await scope(await identityOf())
 
   return withdraw
 }

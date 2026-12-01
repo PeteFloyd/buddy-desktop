@@ -5,7 +5,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
-import { PRODUCT_APP_ID, PRODUCT_ARTIFACT, PRODUCT_NAME, PRODUCT_SCHEME } from '../scripts/desktop-product-identity.mjs'
+import { PRODUCT_APP_ID, PRODUCT_NAME, PRODUCT_SCHEME } from '../scripts/desktop-product-identity.mjs'
 import { resolveDesktopAppId } from '../scripts/desktop-release-environment.mjs'
 import { createElectronBuilderConfig } from '../scripts/electron-builder-config.mjs'
 
@@ -40,8 +40,8 @@ it('packages under the Shanqiao name, protocol and artifact stem', () => {
   expect(config.appId).toBe(PRODUCT_APP_ID)
   expect(config.protocols).toEqual([{ name: PRODUCT_NAME, schemes: [PRODUCT_SCHEME] }])
   const macro = (name: string): string => '$' + `{${name}}`
-  expect(config.artifactName)
-    .toBe([PRODUCT_ARTIFACT, macro('version'), macro('os'), macro('arch')].join('-') + `-unsigned.${macro('ext')}`)
+  // The downloaded file names the product itself (§4), and one module owns it.
+  expect(config.artifactName).toBe(`${PRODUCT_NAME}-${macro('version')}-${macro('os')}-${macro('arch')}-unsigned.${macro('ext')}`)
   expect(config.nsis.uninstallDisplayName).toBe(macro('productName'))
 })
 

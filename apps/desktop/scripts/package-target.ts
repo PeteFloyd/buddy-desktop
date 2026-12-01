@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { parseArgs } from 'node:util'
 import { join, resolve } from 'node:path'
 import {
+  desktopArtifactBasename,
   desktopBuildRecordFilename,
   resolveDesktopAutoUpdateConfig,
 } from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
@@ -403,7 +404,7 @@ async function main(): Promise<void> {
   if (success && target.platform === 'darwin' && !invocation.directory && !invocation.prepareOnly) {
     const paths = desktopTargetBuildPaths(target.name, environment)
     const output = desktopArtifactOutput(paths, invocation)
-    const filename = `deepseek-harness-${buildVersion}-mac-${target.arch}${output.suffix}.dmg`
+    const filename = `${desktopArtifactBasename({ version: buildVersion, os: 'mac', arch: target.arch, suffix: output.suffix })}.dmg`
     console.log(`DMG: ${join(output.directory, filename)}`)
   }
 }

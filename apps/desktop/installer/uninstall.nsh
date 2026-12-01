@@ -42,13 +42,11 @@ Function un.BeginCleanup
     SetErrorLevel 2
     Quit
   ${EndIf}
-  ; Shanqiao's own data root is what uninstall must leave intact. Its variable is
-  ; read first so a machine that also runs DeepSeek Harness keeps that product's
-  ; `DSH_HOME` as well; the helper protects both spellings' defaults.
+  ; Shanqiao's own data root is what uninstall must leave intact. Only
+  ; `SHANQIAO_HOME` names it: adopting DeepSeek Harness's `DSH_HOME` here would
+  ; protect another product's directory and leave Shanqiao's own data unprotected.
+  ; The helper resolves the relative and tilde forms exactly as the application does.
   ReadEnvStr $UnHome SHANQIAO_HOME
-  ${If} $UnHome == ""
-    ReadEnvStr $UnHome DSH_HOME
-  ${EndIf}
   System::Call '$PLUGINSDIR\window-frame.dll::UninstallPrepare(p $UnSession, w "$INSTDIR", w "$UnHome") i.r0 ?c'
   ${If} $0 != 0
     StrCpy $UnMode 4
@@ -134,10 +132,11 @@ Function un.CleanData
   ${EndIf}
   ; Only a home published as a Windows environment variable is visible here.
   ReadEnvStr $UnHome SHANQIAO_HOME
-  ${If} $UnHome == ""
-    ReadEnvStr $UnHome DSH_HOME
-  ${EndIf}
   ClearErrors
+  ; Every directory selected here is Shanqiao's own: the packaged manifest
+  ; declares Shanqiao's package name, so ${PRODUCT_FILENAME}, ${APP_PACKAGE_NAME}
+  ; and ${DSH_UPDATER_CACHE_NAME} all resolve under it. Nothing the legacy
+  ; DeepSeek Harness owns — its profile, updater cache or data root — is chosen.
   StrCpy $UnTarget "$APPDATA\${PRODUCT_FILENAME}"
   Call un.RemoveData
   !ifdef APP_PACKAGE_NAME

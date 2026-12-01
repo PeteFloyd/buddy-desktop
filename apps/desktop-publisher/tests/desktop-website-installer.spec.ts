@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
+import { desktopContentDisposition } from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
 import { createDesktopCos } from '@deepseek-ai/dsh-desktop-publisher/desktop-cos.ts'
 import { desktopPublishCos } from '@deepseek-ai/dsh-desktop-publisher/desktop-publish-cos.ts'
 import { answer, cosError, startCosLoopback } from './cos-loopback.ts'
@@ -18,7 +19,7 @@ async function fixture(target: DesktopPublishRoute['target'] = 'mac-arm64') {
   const bytes = Buffer.from('final installer bytes')
   const route: DesktopPublishRoute = { runId: '12', attempt: '1', commit: 'a'.repeat(40), sourceRef: 'master',
     channel: 'nightly', runnerName: 'mini', runnerLabel: 'dsh-mini', target, preset: 'production' }
-  const filename = `deepseek-harness-0.2.1-rc.5-${target}.${target === 'win-x64' ? 'exe' : 'dmg'}`
+  const filename = `山桥AI平台-0.2.1-rc.5-${target}.${target === 'win-x64' ? 'exe' : 'dmg'}`
   await writeFile(join(directory, filename), bytes)
   const manifest: DesktopRetainedManifest = { schemaVersion: 1, source: {
     runId: route.runId, attempt: route.attempt, commit: route.commit, sourceRef: route.sourceRef,
@@ -66,7 +67,8 @@ it.each(['absent', 'missing-header', 'wrong-header', 'header-not-retained'] as c
   const f = await fixture()
   const installer = await prepareWebsiteInstaller(f.directory, f.manifest, f.route, 'owner/repo', 'production-123')
   let stored: Buffer | undefined = initial === 'absent' ? undefined : f.bytes
-  const disposition = `attachment; filename="${f.manifest.files[0]!.name}"`
+  // The header is Latin-1 only, so the installer name is carried encoded.
+  const disposition = desktopContentDisposition(f.manifest.files[0]!.name)
   let storedDisposition = initial === 'wrong-header' ? 'attachment; filename="old.dmg"' : undefined
   const server = await startCosLoopback((request, response) => {
     if (request.method === 'PUT') {

@@ -45,13 +45,17 @@ inline bool Normalize(LPCWSTR input, std::wstring& result) {
     return true;
 }
 
-// The Shanqiao home accepts Node's tilde and separator spellings; relative roots
-// remain unverifiable because the application's working directory is not
-// available here. An unset value protects Shanqiao's own default, never DSH's.
+// The Shanqiao home accepts exactly the spellings the application resolves: an
+// unset or blank value means its own default, `~` and `~/…` are relative to the
+// user profile, and a relative root is relative to that same profile — the
+// application expands it with `homedir()`, so both sides must agree or a valid
+// installation could never be uninstalled. Nothing here reads DSH's `DSH_HOME`.
 inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
     std::wstring value = input ? input : L"";
     if (value.find_first_not_of(L" \t\r\n") == std::wstring::npos) value = L"~/.shanqiao";
-    if (value == L"~" || value.compare(0, 2, L"~/") == 0 || value.compare(0, 2, L"~\\") == 0) {
+    for (auto& character : value) if (character == L'/') character = L'\\';
+    const bool absolute = value.size() >= 3 && value[1] == L':' && value[2] == L'\\';
+    if (value == L"~" || value.compare(0, 2, L"~\\") == 0 || !absolute) {
         WCHAR buffer[32768];
         DWORD length = GetEnvironmentVariableW(L"USERPROFILE", buffer, ARRAYSIZE(buffer));
         std::wstring profile;
@@ -63,9 +67,10 @@ inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
             profile = folder;
             CoTaskMemFree(folder);
         }
-        value = profile + (value.size() > 1 ? L"\\" + value.substr(2) : L"");
+        if (value == L"~") value = profile;
+        else if (value.compare(0, 2, L"~\\") == 0) value = profile + value.substr(1);
+        else value = profile + L"\\" + value;
     }
-    for (auto& character : value) if (character == L'/') character = L'\\';
     return Normalize(value.c_str(), result);
 }
 

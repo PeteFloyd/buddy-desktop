@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { desktopContentDisposition } from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
 import * as desktopCos from '@deepseek-ai/dsh-desktop-publisher/desktop-cos.ts'
 import { answer, cosError, startCosLoopback } from './cos-loopback.ts'
 import { teo } from 'tencentcloud-sdk-nodejs-teo'
@@ -30,7 +31,7 @@ it.each(['accepted', 'unconfirmed', 'incomplete', 'wrong-journal', 'upload', 'pu
     const manifest = { schemaVersion: 1, source: { repository: 'owner/repo', runId: '12', attempt: '1', commit: route.commit,
       workflowCommit: route.commit, sourceRef: 'master', channel: route.channel, runnerName: 'mini', target: 'mac-arm64',
       preset: 'production', productVersion: '1.0.0', version: '1.0.0', testReleaseId: null, qualification: 'notarized' },
-    files: [{ name: 'deepseek-harness-1.0.0-mac-arm64.dmg', size: 1, sha512: createHash('sha512').update('x').digest('base64') }] }
+    files: [{ name: '山桥AI平台-1.0.0-mac-arm64.dmg', size: 1, sha512: createHash('sha512').update('x').digest('base64') }] }
     await writeFile(join(root, 'releases', '12', '1', 'manifest.json'), JSON.stringify(manifest))
     const approval = websiteApproval(manifest, 'production-123')
     await writeFile(join(records, 'state.json'), JSON.stringify({ approval, upload: 'uploaded' }))
@@ -61,14 +62,14 @@ it.each(['accepted', 'unconfirmed', 'incomplete', 'wrong-journal', 'upload', 'pu
             expect(state).not.toHaveProperty('purge')
             expect(state).not.toHaveProperty('purgeAttempt')
           }
-          expect(request.headers['content-disposition']).toBe(`attachment; filename="${manifest.files[0]!.name}"`)
+          expect(request.headers['content-disposition']).toBe(desktopContentDisposition(manifest.files[0]!.name))
           stored = true
           headerStored = true
           answer(response)
           return
         }
         if (!stored) answer(response, 404, cosError('NoSuchKey'))
-        else answer(response, 200, scenario === 'metadata-retry' ? 'y' : 'x', headerStored ? { 'content-disposition': `attachment; filename="${manifest.files[0]!.name}"` } : {})
+        else answer(response, 200, scenario === 'metadata-retry' ? 'y' : 'x', headerStored ? { 'content-disposition': desktopContentDisposition(manifest.files[0]!.name) } : {})
       })
       const original = desktopCos.createDesktopCos
       vi.spyOn(desktopCos, 'createDesktopCos').mockImplementation((credentials) => {

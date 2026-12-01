@@ -1,6 +1,35 @@
 /** Environment variable that selects the Desktop update deployment. */
 export const DESKTOP_AUTO_UPDATE_ENV: 'DSH_DESKTOP_AUTO_UPDATE_ENV'
 
+/** Display name every person-facing surface and the download file name carry. */
+export const DESKTOP_PRODUCT_NAME: '山桥AI平台'
+
+/**
+ * File-name base of one packaged artifact, extension excluded.
+ * @param build - Build identity and mode suffix.
+ * @returns Artifact base shared by every producer and consumer.
+ */
+export function desktopArtifactBasename(build: {
+  readonly version: string
+  readonly os: string
+  readonly arch: string
+  readonly suffix?: string
+}): string
+
+/**
+ * Upload and retention prefix of one release channel.
+ * @returns Prefix every complete artifact name starts with.
+ */
+export function desktopArtifactPrefix(): string
+
+/**
+ * Build the `Content-Disposition` value for one download: an ASCII fallback
+ * plus the RFC 5987 `filename*` carrying the real UTF-8 name.
+ * @param name - real download file name.
+ * @returns the header value producers and verifiers share.
+ */
+export function desktopContentDisposition(name: string): string
+
 /** Supported Desktop update deployment. */
 export type DesktopAutoUpdateEnvironment = 'test' | 'production'
 

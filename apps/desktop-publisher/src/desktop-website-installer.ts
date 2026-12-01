@@ -4,7 +4,9 @@ import { open, lstat, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { DesktopRetainedManifest } from './desktop-release-store.ts'
 import type { DesktopPublishRoute } from './desktop-publish-route.ts'
-import { desktopLatestInstallerFilename, desktopWebsiteInstallerUrl } from './desktop-auto-update-environment.mjs'
+import {
+  desktopArtifactBasename, desktopContentDisposition, desktopLatestInstallerFilename, desktopWebsiteInstallerUrl,
+} from './desktop-auto-update-environment.mjs'
 import { createDesktopCos, DESKTOP_COS_REGION, type DesktopCosCredentials } from './desktop-cos.ts'
 import { cosOperation } from './cos-operation.ts'
 import type { DesktopObjectDigest, DesktopPublishTransport } from './desktop-publish.ts'
@@ -41,7 +43,11 @@ export async function prepareWebsiteInstaller(directory: string, manifest: Deskt
     throw new Error('website installer: build identity or production qualification mismatch')
   }
   const windows = route.target === 'win-x64'
-  const filename = `deepseek-harness-${source.version}-${route.target}.${windows ? 'exe' : 'dmg'}`
+  const filename = `${desktopArtifactBasename({
+    version: source.version,
+    os: windows ? 'win' : 'mac',
+    arch: route.target === 'mac-arm64' ? 'arm64' : 'x64',
+  })}.${windows ? 'exe' : 'dmg'}`
   const file = manifest.files.find(item => item.name === filename)
   if (!file) throw new Error('website installer: selected installer is absent from build manifest')
   const path = join(directory, file.name)
@@ -60,7 +66,8 @@ export async function prepareWebsiteInstaller(directory: string, manifest: Deskt
     const digest = { size, sha512: sha512.digest('base64') }
     if (size !== file.size || digest.sha512 !== file.sha512) throw new Error('website installer: SHA-512 or size differs from build manifest')
     const key = `desktop/${desktopLatestInstallerFilename(route.target)}`
-    const contentDisposition = `attachment; filename="${file.name}"`
+    // The header cannot carry the CJK name raw; the helper encodes it.
+    const contentDisposition = desktopContentDisposition(file.name)
     return { handle, digest, contentDisposition, md5: md5.digest('base64'), plan: {
       environment: 'production', target: route.target, version: source.version, commit: source.commit, dirty: false,
       bucket, publicUrl: desktopWebsiteInstallerUrl(route.target),

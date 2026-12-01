@@ -29,7 +29,7 @@ import { installWindowsDirectoryInstaller } from './windows-directory-installer.
 import { preserveWindowsRuntimeSignature, signWindowsCode } from './windows-runtime-signature.mjs'
 import { prepareWindowsAsarUnpack, verifyWindowsAsarUnpack } from './windows-asar-unpack.mjs'
 import { recordPackagingEvent } from './packaging-run.mjs'
-import { PRODUCT_NAME, PRODUCT_ARTIFACT, PRODUCT_SCHEME } from './desktop-product-identity.mjs'
+import { PRODUCT_NAME, PRODUCT_PACKAGE_NAME, PRODUCT_SCHEME, desktopArtifactBasename } from './desktop-product-identity.mjs'
 import {
   resolveMacOSAppUpdateFeed,
   verifyMacOSAppUpdateConfig,
@@ -113,6 +113,11 @@ export function createElectronBuilderConfig(
     appId,
     protocols: [{ name: PRODUCT_NAME, schemes: [PRODUCT_SCHEME] }],
     extraMetadata: {
+      // Own the packaged manifest's name: Electron derives the default userData
+      // directory and electron-builder derives the updater cache from it, and the
+      // legacy DeepSeek Harness shares neither. Shanqiao's own default stays
+      // ASCII so toolchains and mirrors never have to carry the display name.
+      name: PRODUCT_PACKAGE_NAME,
       dshDesktopAppId: appId,
       dshDesktopUpdateChannel: update?.channel ?? 'nightly',
       ...(buddyAuthOrigin === undefined || buddyAuthOrigin === '' ? {} : { dshBuddyAuthOrigin: buddyAuthOrigin }),
@@ -123,8 +128,10 @@ export function createElectronBuilderConfig(
     productName: PRODUCT_NAME,
     // The default copyright uses author.name; this line names the product instead.
     copyright: `Copyright © ${new Date().getFullYear()} \${productName}`,
-    // Unsigned builds carry their own suffix so a shared file can never pass for a release artifact.
-    artifactName: `${PRODUCT_ARTIFACT}-\${version}-\${os}-\${arch}${output.suffix}.\${ext}`,
+    // Unsigned builds carry their own suffix so a shared file can never pass for
+    // a release artifact. The name the employee downloads shows the product name
+    // directly, and every producer and consumer reads it from the identity module.
+    artifactName: `${desktopArtifactBasename({ version: '\${version}', os: '\${os}', arch: '\${arch}', suffix: output.suffix })}.\${ext}`,
     directories: { output: output.directory },
     asar: true,
     electronDist: buildPaths.electron,

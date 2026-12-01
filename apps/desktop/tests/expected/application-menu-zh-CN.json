@@ -32,7 +32,7 @@
   },
   {
     "role": "hide",
-    "label": "隐藏 山桥AI平台"
+    "label": "隐藏山桥AI平台"
   },
   {
     "role": "hideOthers",
@@ -47,6 +47,6 @@
   },
   {
     "role": "quit",
-    "label": "退出 山桥AI平台"
+    "label": "退出山桥AI平台"
   }
 ]

@@ -9,6 +9,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   DOCUMENT_PATH,
   SEARCH_PATH,
+  UNAVAILABLE_MESSAGE,
+  DENIED_MESSAGE,
+  cardMessage,
   classifyResponse,
   describeOutcome,
   isPolicyQuestion,
@@ -157,12 +160,24 @@ describe('policy receipt decoding', () => {
     expect(parseDocument({ docId: 'doc-2', chunkId: 'chunk-8', content: 'x' }, 'doc-1', 'chunk-8')).toBeUndefined()
   })
 
-  it('separates a refusal from an outage', () => {
+  it('separates a refusal, a dead session and an outage', () => {
     expect(classifyResponse(403, { code: 'POLICY_FORBIDDEN', message: '当前账号无权查看规章制度知识库' }))
       .toEqual({ kind: 'denied', message: '当前账号无权查看规章制度知识库' })
+    // An expired HQ credential is an account state, not a library refusal.
+    expect(classifyResponse(403, { code: 'POLICY_CREDENTIAL_INVALID', message: '规章制度访问凭据已失效，请重新绑定' }))
+      .toEqual({ kind: 'unavailable', reason: 'credential', message: '规章制度访问凭据已失效，请重新绑定' })
+    expect(classifyResponse(403, { code: 'POLICY_IDENTITY_UNBOUND', message: 'x' }))
+      .toMatchObject({ kind: 'unavailable', reason: 'identity-unbound' })
+    // A dead Shanqiao session needs a new sign-in; it says nothing about this employee's library.
+    expect(classifyResponse(401, { code: 'POLICY_SESSION_INVALID', message: '山桥登录状态已过期，请重新登录' }))
+      .toMatchObject({ kind: 'signed-out' })
     expect(classifyResponse(503, { message: '规章制度知识库尚未配置' })).toMatchObject({ kind: 'unavailable', reason: 'not-configured' })
     expect(classifyResponse(500, {})).toMatchObject({ kind: 'unavailable', reason: 'upstream' })
     expect(classifyResponse(200, { status: 'empty', query: 'q', passages: [] })).toEqual({ kind: 'empty', query: 'q' })
+    // The card must never report a fault as a successful zero-match.
+    expect(cardMessage({ kind: 'empty', query: 'q' })).toBe('未找到相关制度条文。')
+    expect(cardMessage({ kind: 'unavailable', reason: 'upstream', message: 'x' })).toBe(UNAVAILABLE_MESSAGE)
+    expect(cardMessage({ kind: 'denied', message: DENIED_MESSAGE })).toBe(DENIED_MESSAGE)
     expect(isPolicyQuestion('差旅报销？')).toBe(true)
     expect(isPolicyQuestion(' ?')).toBe(false)
   })

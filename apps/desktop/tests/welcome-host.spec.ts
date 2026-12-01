@@ -139,7 +139,8 @@ it('carries SSO proof only over authenticated Host RPC and decodes safe results'
   await backend.cancelSso('a1', 'private-proof')
   expect(calls).toEqual([
     { method: 'buddyAccount/startSso', args: {} },
-    { method: 'buddyAccount/completeSso', args: input },
+    // The named parameter the generated descriptor requires, not a flat envelope.
+    { method: 'buddyAccount/completeSso', args: { input } },
     { method: 'buddyAccount/cancelSso', args: { attemptId: 'a1', proof: 'private-proof' } },
   ])
 })

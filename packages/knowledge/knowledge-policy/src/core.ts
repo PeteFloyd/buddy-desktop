@@ -41,13 +41,42 @@ export type PolicyOutcome =
   | { readonly kind: 'match'; readonly query: string; readonly passages: readonly PolicyPassage[] }
   | { readonly kind: 'empty'; readonly query: string }
   | { readonly kind: 'denied'; readonly message: typeof DENIED_MESSAGE }
-  | { readonly kind: 'unavailable'; readonly reason: 'unreachable' | 'not-configured' | 'upstream'; readonly message: string }
+  | { readonly kind: 'signed-out'; readonly message: string }
+  | {
+    readonly kind: 'unavailable'
+    readonly reason: 'unreachable' | 'not-configured' | 'upstream' | 'credential' | 'identity-unbound'
+    readonly message: string
+  }
 
 /** The one sentence an employee without the library must see (ticket AC-08). */
 export const DENIED_MESSAGE = '当前账号无权查看规章制度知识库'
 
-/** Gateway failure codes this plugin distinguishes, mirrored from the server. */
-const DENIED_CODES = new Set(['POLICY_FORBIDDEN', 'POLICY_IDENTITY_UNBOUND', 'POLICY_CREDENTIAL_INVALID', 'POLICY_IDENTITY_DISABLED'])
+/** The sentence a citation card shows when the lookup itself failed. */
+export const UNAVAILABLE_MESSAGE = '规章制度知识库暂时不可用，请稍后重试。'
+
+/**
+ * Gateway codes for an account state that is not a library decision: the frozen
+ * "no permission" sentence would misdescribe each of them.
+ */
+const ACCOUNT_STATE_CODES: Record<string, 'credential' | 'identity-unbound'> = {
+  POLICY_CREDENTIAL_INVALID: 'credential',
+  POLICY_IDENTITY_DISABLED: 'credential',
+  POLICY_IDENTITY_UNBOUND: 'identity-unbound',
+}
+
+/** Gateway code meaning the desktop's own session is gone, which needs a new sign-in. */
+export const SESSION_INVALID_CODE = 'POLICY_SESSION_INVALID'
+
+/**
+ * Whether a response means the desktop's own Shanqiao session is gone rather than
+ * that this employee lacks the library. Only that generation may be re-signed in.
+ * @param status - HTTP status.
+ * @param body - decoded response body, when the body was JSON.
+ */
+export function isDeadSession(status: number, body: unknown): boolean {
+  const code = typeof body === 'object' && body !== null ? (body as Record<string, unknown>).code : undefined
+  return code === SESSION_INVALID_CODE || (status === 401 && code !== 'POLICY_CREDENTIAL_INVALID')
+}
 
 /**
  * Map one gateway response onto an outcome. Authorization decisions are HQ's,
@@ -78,8 +107,22 @@ export function classifyResponse(status: number, body: unknown): PolicyOutcome {
       message: message === '' ? 'the policy library is not configured' : message,
     }
   }
-  if (status === 403 || status === 401 || (code !== undefined && DENIED_CODES.has(code))) {
-    // A refusal is HQ's answer about this employee, never a transient fault.
+  // Only a refusal about the library reaches the frozen sentence. A dead Shanqiao
+  // session, an expired HQ credential, an unbound account and an outage are
+  // named for what they are.
+  if (isDeadSession(status, body)) {
+    return { kind: 'signed-out', message: '山桥登录状态已过期，请重新登录。' }
+  }
+  const accountState = code === undefined ? undefined : ACCOUNT_STATE_CODES[code]
+  if (accountState !== undefined) {
+    const reason = accountState
+    return {
+      kind: 'unavailable',
+      reason,
+      message: message === '' ? (reason === 'identity-unbound' ? '当前账号尚未绑定规章制度访问凭据，请联系管理员' : '规章制度访问凭据已失效，请重新绑定') : message,
+    }
+  }
+  if (status === 403) {
     // The ticket fixes this sentence, so it is not paraphrased.
     return { kind: 'denied', message: DENIED_MESSAGE }
   }
@@ -182,15 +225,18 @@ export interface CitationMeta {
 
 /** Persisted projection of one search, from which the client renders its card. */
 export interface SearchPresentationMeta {
-  readonly state: 'match' | 'empty' | 'denied' | 'unavailable'
+  readonly state: PolicyState
   readonly message: string
   readonly citations?: CitationMeta[]
 }
 
+/** What one search tool call ended as; the card renders exactly one of these. */
+export type PolicyState = 'match' | 'empty' | 'denied' | 'signed-out' | 'unavailable'
+
 /** One call's structured result. Plain JSON so it crosses the projection snapshot unchanged. */
 export interface SearchToolValue {
   readonly text: string
-  readonly state: 'match' | 'empty' | 'denied' | 'unavailable'
+  readonly state: PolicyState
   readonly citations?: {
     citationId: string
     filename: string
@@ -210,7 +256,7 @@ export interface SearchToolValue {
  */
 export function searchPresentationMeta(outcome: PolicyOutcome): SearchPresentationMeta {
   if (outcome.kind !== 'match') {
-    return { state: outcome.kind, message: outcome.kind === 'denied' ? outcome.message : describeOutcome(outcome) }
+    return { state: outcome.kind, message: cardMessage(outcome) }
   }
   return {
     state: 'match',
@@ -229,6 +275,27 @@ export function searchPresentationMeta(outcome: PolicyOutcome): SearchPresentati
   }
 }
 
+/**
+ * The sentence a citation card shows for one non-match. A card must never say
+ * "nothing matched" when the lookup actually failed, and must never say the
+ * account lacks the library when only the session expired.
+ * @param outcome - a non-match outcome.
+ */
+export function cardMessage(outcome: Extract<PolicyOutcome, { kind: 'empty' | 'denied' | 'signed-out' | 'unavailable' }>): string {
+  switch (outcome.kind) {
+    case 'empty':
+      return '未找到相关制度条文。'
+    case 'denied':
+      return DENIED_MESSAGE
+    case 'signed-out':
+      return outcome.message
+    case 'unavailable':
+      // An outage gets the generic fault sentence; an account-state answer has
+      // its own truthful sentence and must not be replaced.
+      return outcome.reason === 'upstream' || outcome.reason === 'unreachable' ? UNAVAILABLE_MESSAGE : outcome.message
+  }
+}
+
 /** Outcome the model must report, when it cannot answer from a real match. */
 export function describeOutcome(outcome: PolicyOutcome): string {
   switch (outcome.kind) {
@@ -237,6 +304,8 @@ export function describeOutcome(outcome: PolicyOutcome): string {
     case 'empty':
       return 'no passage in the company policy library matched this question'
     case 'denied':
+      return outcome.message
+    case 'signed-out':
       return outcome.message
     case 'unavailable':
       return `the policy library is unavailable (${outcome.reason}): ${outcome.message}`

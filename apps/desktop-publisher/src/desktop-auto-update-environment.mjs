@@ -6,6 +6,49 @@ import { valid } from 'semver'
 export const DESKTOP_AUTO_UPDATE_ENV = 'DSH_DESKTOP_AUTO_UPDATE_ENV'
 
 /**
+ * Display name the product carries everywhere a person sees it: installer,
+ * shortcuts, Start menu, "Installed apps", window titles and — per §4 — the
+ * downloaded file name itself. One value, read by every producer and consumer.
+ */
+export const DESKTOP_PRODUCT_NAME = '山桥AI平台'
+
+/**
+ * File-name base of one packaged artifact, extension excluded. Build, upload,
+ * retention, rollout and the website installer all derive a name here, so no
+ * entry can drift onto a stem of its own.
+ * @param {{ version: string, os: string, arch: string, suffix?: string }} build Build identity and mode suffix.
+ * @returns {string} Artifact base shared by every entry.
+ */
+export function desktopArtifactBasename({ version, os, arch, suffix = '' }) {
+  return `${DESKTOP_PRODUCT_NAME}-${version}-${os}-${arch}${suffix}`
+}
+
+/**
+ * Upload and retention prefix of one release channel: every complete artifact
+ * name starts with it.
+ * @returns {string} Prefix the producer and the consumer both match.
+ */
+export function desktopArtifactPrefix() {
+  return `${DESKTOP_PRODUCT_NAME}-`
+}
+
+/**
+ * Build the `Content-Disposition` value for one download.
+ *
+ * An HTTP header value is Latin-1 only, so the product's own name cannot be
+ * sent raw: the plain `filename` carries an ASCII fallback and the RFC 5987
+ * `filename*` carries the real name percent-encoded as UTF-8. A browser that
+ * understands `filename*` saves the name with 山桥AI平台 in it; one that does
+ * not still gets a usable file.
+ * @param {string} name - real download file name.
+ * @returns {string} the header value both producers and their verifiers use.
+ */
+export function desktopContentDisposition(name) {
+  const ascii = name.replace(/[^\x20-\x7e]/gu, '_').replace(/["\\]/gu, '_')
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`
+}
+
+/**
  * Resolve the channel embedded in the installer; omitted local settings retain nightly.
  * @param {NodeJS.ProcessEnv} env Packaging or upload settings.
  * @returns {'nightly' | 'stable'} Validated channel.
