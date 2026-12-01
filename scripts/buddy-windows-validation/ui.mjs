@@ -67,7 +67,7 @@ async function command(file, args, timeout = 60_000, env = process.env) {
   })
 }
 async function native(action, args = []) {
-  return await command('pwsh', ['-NoProfile', '-STA', '-File', join(script, 'native.ps1'), '-Action', action, ...args])
+  return await command('pwsh', ['-NoProfile', '-STA', '-File', join(script, 'native.ps1'), '-Action', action, ...args], action === 'interrupt-install' ? 115_000 : 60_000)
 }
 async function save(name) {
   if (page && !page.isClosed()) {
