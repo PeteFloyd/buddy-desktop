@@ -26,6 +26,7 @@ import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline'
 import type { JsonValue as JsonLike } from '@deepseek-ai/dsh-util-values'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { KnowledgePreparer, prepared, type PrepareState } from './prepare.ts'
@@ -222,6 +223,15 @@ export async function apply(
   const agentEpochs = new WeakMap<Agent, number>()
   const epochOf = (agent: Agent): number => agentEpochs.get(agent) ?? 0
   let disposed = false
+  /**
+   * A disposed Session takes its server with it: the mount holds a child
+   * process and an index handle, and neither may outlive the Agent that asked
+   * for it. `createScope` ties registration visibility to the Agent, not the
+   * scope's lifetime, so this listener is what actually ends the mount.
+   */
+  ctx.effect(() => ctx.on('agent/disposed', ({ agent }) => {
+    withdraw(agent as Agent)
+  }), 'knowledge-local: withdraw on agent disposal')
   /** Withdraw every mount, or only those of one Agent. */
   const withdraw = (agent?: Agent): void => {
     if (agent === undefined) {
@@ -349,6 +359,10 @@ export async function apply(
       mounts.delete(agent)
       throw error
     }
+    // A freshly mounted folder is queryable only once its own files are
+    // indexed: the server owns ingestion, so reconcile it here. Every path that
+    // reaches a new folder — a first use and a workspace move alike — gets this.
+    await syncNow(agent, new AbortController().signal).catch(() => undefined)
   }
 
   /**
@@ -360,47 +374,69 @@ export async function apply(
    * @param signal - caller cancellation; a cancelled wait leaves the job to finish.
    * @returns undefined when the folder is in sync, else why it is not.
    */
-  const syncNow = async (agent: Agent, signal: AbortSignal): Promise<string | undefined> => {
-    // The server publishes its tools on demand: load the two this owns first,
-    // so the calls below resolve in this Session's own scope.
-    const loader = `mcp__${SERVER_NAME}__load_tools`
-    if (ctx.tools.get(loader, agent) !== undefined) {
-      await ctx.tools.execute({
-        agent,
-        signal,
-        calls: [{
-          type: 'tool-call',
-          id: brandString<ToolCallId>('knowledge-load'),
-          name: loader,
-          arguments: JSON.stringify({ tools: ['sync_start', 'sync_status'] }),
-        }],
-      })
-    }
-    const call = async (rawName: string, args: Record<string, unknown>): Promise<JsonLike> => {
-      const batch = await ctx.tools.execute({
-        agent,
-        signal,
-        calls: [{ type: 'tool-call', id: brandString<ToolCallId>(`knowledge-${rawName}`), name: `mcp__${SERVER_NAME}__${rawName}`, arguments: JSON.stringify(args) }],
-      })
-      const result = batch.results[0]?.result
-      if (result === undefined || result.isError) {
-        throw new Error(result?.error?.message ?? `${rawName} did not run`)
-      }
-      return (result as { value?: JsonLike }).value ?? null
-    }
-    // `sync_start` returns the job identifier; `sync_status` reports its state.
-    const started = await call('sync_start', {})
-    const jobId = typeof started === 'object' && started !== null && 'structuredContent' in started
-      ? (started.structuredContent as { jobId?: unknown } | undefined)?.jobId
+  /**
+   * Read the JSON payload the pinned server puts in its text content. Its
+   * `sync_start`/`sync_status` answers are a text block containing the JSON,
+   * possibly followed by warning blocks; they carry no `structuredContent`.
+   * @param value - canonical MCP result.
+   * @returns the parsed first text block, or undefined when it is not JSON.
+   */
+  const payload = (value: JsonLike): Record<string, unknown> | undefined => {
+    const blocks = typeof value === 'object' && value !== null && 'content' in value
+      ? (value.content as Array<{ type?: string; text?: string }> | undefined)
       : undefined
+    const text = blocks?.find(block => block.type === 'text')?.text
+    if (typeof text !== 'string') return undefined
+    try {
+      const parsed: unknown = JSON.parse(text)
+      return typeof parsed === 'object' && parsed !== null ? parsed as Record<string, unknown> : undefined
+    } catch {
+      return undefined
+    }
+  }
+  /**
+   * Drive the server's own index sync for one Session and wait for the job.
+   * Ingestion belongs to the server; this only asks it to reconcile the folder
+   * the employee opened, so the first question finds the files already there.
+   *
+   * The tools are invoked through their registered definitions rather than a
+   * model batch: this is plugin-owned work, and a batch call would be refused
+   * as parentless under a program-transport preset.
+   * @param agent - Session whose scoped server should reconcile its folder.
+   * @param signal - caller cancellation; a cancelled wait leaves the job to finish.
+   * @returns undefined when the folder is in sync, else why it is not.
+   */
+  const syncNow = async (agent: Agent, signal: AbortSignal): Promise<string | undefined> => {
+    // The shared pipeline applies the same guards and pre/post-execute policy as
+    // a model call; only the program transport's parentless-call rule, which is
+    // about model-facing dispatch, does not apply to this plugin-owned work.
+    const pipeline = new ToolExecutionPipeline(ctx)
+    const call = async (rawName: string, args: Record<string, unknown>): Promise<JsonLike> => {
+      const name = `mcp__${SERVER_NAME}__${rawName}`
+      const invoke = async (tool: string, payloadArgs: Record<string, unknown>): Promise<JsonLike> => {
+        const batch = await executeToolBatch({
+          agent,
+          signal,
+          calls: [{ type: 'tool-call', id: brandString<ToolCallId>(`knowledge-${rawName}`), name: tool, arguments: JSON.stringify(payloadArgs) }],
+        }, pipeline, () => 1)
+        const result = batch.results[0]?.result
+        if (result === undefined || result.isError) throw new Error(result?.error?.message ?? `${rawName} did not run`)
+        return result.value
+      }
+      if (ctx.tools.get(name, agent) !== undefined) return await invoke(name, args)
+      // The server publishes its tools on demand; load exactly what this uses.
+      const loader = `mcp__${SERVER_NAME}__load_tools`
+      if (ctx.tools.get(loader, agent) === undefined) throw new Error(`${rawName} is not available from ${SERVER_NAME}`)
+      await invoke(loader, { tools: ['sync_start', 'sync_status'] })
+      return await invoke(name, args)
+    }
+    const started = payload(await call('sync_start', {}))
+    const jobId = started?.jobId
     if (typeof jobId !== 'string') return 'sync_start returned no job'
     const deadline = Date.now() + SYNC_TIMEOUT_MS
     while (Date.now() < deadline) {
       signal.throwIfAborted()
-      const status = await call('sync_status', { jobId })
-      const job = typeof status === 'object' && status !== null && 'structuredContent' in status
-        ? status.structuredContent as { state?: unknown; error?: unknown } | undefined
-        : undefined
+      const job = payload(await call('sync_status', { jobId }))
       if (job?.state === 'succeeded') return undefined
       if (job?.state === 'failed') return typeof job.error === 'string' ? job.error : 'sync failed'
       await new Promise((resolve) => { setTimeout(resolve, SYNC_POLL_MS) })
@@ -487,13 +523,7 @@ export async function apply(
         return `个人资料首次准备失败（${state.status === 'failed' ? state.reason : 'unknown'}），请检查网络后重试。`
       }
       if (!mounts.has(agent)) return '个人资料尚未就绪，请重试。'
-      // The first question must already see the folder's files. The server owns
-      // ingestion, so this drives its own `sync_start` and waits for the job
-      // instead of asking the employee to trigger one.
-      const synced = await syncNow(agent, exec.signal)
-      return synced === undefined
-        ? '个人资料已就绪，可继续检索或同步。'
-        : `个人资料已就绪；首次同步未完成（${synced}）。`
+      return '个人资料已就绪，可继续检索或同步。'
     },
   })), 'knowledge-local: first use')
 

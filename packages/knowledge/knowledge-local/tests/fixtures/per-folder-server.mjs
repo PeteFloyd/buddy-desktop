@@ -36,28 +36,37 @@ const tools = [
   },
 ]
 
-/** One tool's result, shaped as the real server reports it. */
+/**
+ * One tool's result, shaped exactly as the pinned server reports it: a JSON
+ * document in a text block, never `structuredContent`. A caller that reads
+ * only `structuredContent` therefore fails here, as it would in production.
+ */
+function text(value) {
+  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }], isError: false }
+}
+
 function call(name, args) {
   if (name === 'query_documents') {
     const query = args.query ?? ''
+    // Reads the current disk state, like a fresh index would after a sync.
     const hits = [...indexed]
       .filter((file) => { try { return readFileSync(file, 'utf8').includes(query) } catch { return false } })
-      .map(file => ({ filePath: file, chunkIndex: 0 }))
-    const structuredContent = { baseDir, hits }
-    return { structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }] }
+      .map(file => ({ filePath: file, chunkIndex: 0, text: readFileSync(file, 'utf8') }))
+    return text(hits)
   }
   if (name === 'sync_start') {
     const jobId = `job-${++jobsStarted}`
-    jobs.set(jobId, { state: 'running', total: files().length })
+    jobs.set(jobId, { jobId, state: 'running', total: null, completed: 0, warnings: [], error: null })
     // Reconcile asynchronously and report the job settled, as the real server does.
     setTimeout(() => {
       for (const file of files()) indexed.add(file)
-      jobs.set(jobId, { state: 'succeeded', total: indexed.size })
+      jobs.set(jobId, { jobId, state: 'succeeded', total: indexed.size, completed: indexed.size, warnings: [], error: null })
     }, 20)
-    return { structuredContent: { jobId }, content: [{ type: 'text', text: JSON.stringify({ jobId }) }] }
+    return text({ jobId })
   }
-  const job = jobs.get(args.jobId ?? '') ?? { state: 'failed', total: 0 }
-  return { structuredContent: job, content: [{ type: 'text', text: JSON.stringify(job) }] }
+  const job = jobs.get(args.jobId ?? '')
+  if (job === undefined) return { content: [{ type: 'text', text: `Unknown sync job: ${args.jobId}. Only the current or latest job is kept` }], isError: true }
+  return text(job)
 }
 
 /** Answer one JSON-RPC request; a notification gets no reply. */

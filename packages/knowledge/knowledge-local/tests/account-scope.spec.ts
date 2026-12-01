@@ -194,6 +194,55 @@ describe('local knowledge account scope', () => {
     expect(await runs()).toBe(2)
   }, 180_000)
 
+  it('honours a denying guard instead of bypassing policy for its own sync', async () => {
+    // The sync runs on the shared pipeline, so a policy that denies the sync
+    // tools denies it too. The observable proof: the folder's file is never
+    // indexed, while the same file is indexed once the denial is lifted.
+    const h = await host()
+    await h.ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: process.execPath,
+    })
+    const agent = await h.harness.create(brandString<SessionId>('session-guard'), { provider: 'mock', model: 'mock' }, { cwd: h.folder })
+    h.account.signIn('alice')
+
+    const lift = h.ctx.tools.guard(exec => (exec.name.includes('__sync_') ? 'denied by policy' : undefined))
+    const firstUse = async (): Promise<string> => await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
+      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
+    }) as string
+    const hits = async (): Promise<Array<{ filePath: string }>> => {
+      await h.ctx.tools.execute({
+        agent,
+        signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+      })
+      const batch = await h.ctx.tools.execute({
+        agent,
+        signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'DOC-MARKER' }) }],
+      })
+      const value = (batch.results[0]!.result as { value?: { content?: Array<{ type?: string; text?: string }> } }).value
+      const text = value?.content?.find(block => block.type === 'text')?.text
+      return typeof text === 'string' ? JSON.parse(text) as Array<{ filePath: string }> : []
+    }
+
+    await firstUse()
+    // Denied: the mount happened but the folder's file was never indexed.
+    expect(await hits()).toEqual([])
+
+    // Lifted, the very next use syncs and the file becomes searchable.
+    lift()
+    // A second first use does not remount (the folder is unchanged), so sync
+    // the folder explicitly as the model would after an edit.
+    const loader = h.ctx.tools.get('mcp__local-knowledge__load_tools', agent)!
+    await loader.execute({ tools: ['sync_start', 'sync_status'] }, { callId: brandString('load'), name: 'load_tools', arguments: {}, agent, signal: new AbortController().signal } as never)
+    const started = await h.ctx.tools.execute({
+      agent, signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: brandString('s'), name: 'mcp__local-knowledge__sync_start', arguments: '{}' }],
+    })
+    expect(started.results[0]?.result.isError).not.toBe(true)
+    await vi.waitFor(async () => { expect((await hits()).map(hit => hit.filePath)).toEqual([join(h.folder, 'note.md')]) })
+  }, 120_000)
+
   it('refuses a first use while signed out and mounts nothing', async () => {
     const h = await host()
     await h.ctx.plugin(KnowledgeLocal as never, {

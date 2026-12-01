@@ -16,6 +16,15 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import * as KnowledgeLocal from '../src/index.ts'
 import { FIRST_USE_TOOL } from '../src/index.ts'
 
+/** The pinned server answers with a JSON document in a text block. */
+function hitsOf(result: unknown): Array<{ filePath: string }> {
+  const value = (result as { value?: { content?: Array<{ type?: string; text?: string }> } }).value
+  const text = value?.content?.find(block => block.type === 'text')?.text
+  if (typeof text !== 'string') return []
+  const parsed: unknown = JSON.parse(text)
+  return Array.isArray(parsed) ? parsed as Array<{ filePath: string }> : []
+}
+
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!()
@@ -118,14 +127,12 @@ describe('per-Session document scope', () => {
         signal: new AbortController().signal,
         calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query }) }],
       })
-      const result = batch.results[0]!.result as { value?: unknown }
-      return (result.value as { structuredContent?: { baseDir?: string; hits?: unknown[] } } | undefined)?.structuredContent
+      return hitsOf(batch.results[0]!.result)
     }
 
     await load(first)
     // A answers from A, and only A's file is in A's index.
-    expect((await ask(first, 'ALPHA-MARKER'))?.baseDir).toBe(folderA)
-    expect((await ask(first, 'ALPHA-MARKER'))?.hits).toHaveLength(1)
+    expect((await ask(first, 'ALPHA-MARKER')).map(hit => hit.filePath)).toEqual([join(folderA, 'note.md')])
 
     // B has not been prepared yet, so its tools are not registered anywhere.
     expect(ctx.tools.get('mcp__local-knowledge__query_documents', second)).toBeUndefined()
@@ -135,17 +142,17 @@ describe('per-Session document scope', () => {
     })
     await load(second)
     // B answers from B, and never sees A's marker.
-    expect((await ask(second, 'BETA-MARKER'))?.baseDir).toBe(folderB)
-    expect((await ask(second, 'BETA-MARKER'))?.hits).toHaveLength(1)
-    expect((await ask(second, 'ALPHA-MARKER'))?.hits).toEqual([])
+    expect((await ask(second, 'BETA-MARKER')).map(hit => hit.filePath)).toEqual([join(folderB, 'note.md')])
+    expect(await ask(second, 'ALPHA-MARKER')).toEqual([])
 
     // Back to A: still its own server and its own index, not B's.
-    expect((await ask(first, 'ALPHA-MARKER'))?.baseDir).toBe(folderA)
-    expect((await ask(first, 'ALPHA-MARKER'))?.hits).toHaveLength(1)
+    expect((await ask(first, 'ALPHA-MARKER')).map(hit => hit.filePath)).toEqual([join(folderA, 'note.md')])
 
-    // Disposing one Session withdraws only that Session's server.
+    // Disposing one Session withdraws that Session's server only, and the
+    // other Session keeps answering from its own index.
     await secondHandle.dispose()
-    expect(ctx.tools.get('mcp__local-knowledge__query_documents', first)).toBeDefined()
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__local-knowledge__load_tools', second)).toBeUndefined() })
+    expect((await ask(first, 'ALPHA-MARKER')).map(hit => hit.filePath)).toEqual([join(folderA, 'note.md')])
   }, 120_000)
 
   it('mounts two Sessions concurrently without cancelling either', async () => {
@@ -195,10 +202,10 @@ describe('per-Session document scope', () => {
         signal: new AbortController().signal,
         calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query }) }],
       })
-      return (batch.results[0]!.result as { value?: { structuredContent?: { baseDir?: string } } }).value?.structuredContent?.baseDir
+      return hitsOf(batch.results[0]!.result).map(hit => hit.filePath)
     }
-    expect(await ask(a, 'OVER-A-MARKER')).toBe(folderA)
-    expect(await ask(b, 'OVER-B-MARKER')).toBe(folderB)
+    expect(await ask(a, 'OVER-A-MARKER')).toEqual([join(folderA, 'note.md')])
+    expect(await ask(b, 'OVER-B-MARKER')).toEqual([join(folderB, 'note.md')])
   }, 120_000)
 
   it('re-scopes only the Session that moved, never the other', async () => {
@@ -248,8 +255,8 @@ describe('per-Session document scope', () => {
         signal: new AbortController().signal,
         calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'C-MARKER' }) }],
       })
-      const value = (batch.results[0]!.result as { value?: { structuredContent?: { baseDir?: string } } }).value
-      movedNow = value?.structuredContent?.baseDir ?? ''
+      const files = hitsOf(batch.results[0]!.result).map(hit => hit.filePath)
+      movedNow = files.includes(join(folderC, 'note.md')) ? folderC : ''
     }
     expect(movedNow).toBe(folderC)
 
