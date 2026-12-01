@@ -289,7 +289,7 @@ public static class ValidationKnownFolders {
             Seed-File $marker 'legacy-updater-cache-must-survive' -Legacy
         }
         Seed-File (Join-Path $env:APPDATA '山桥AI平台\desktop\locale-cache') 'zh-CN'
-        Seed-File (Join-Path $env:SHANQIAO_HOME 'settings.yaml') "locale:`n  preference: zh`n"
+        Seed-File (Join-Path $env:SHANQIAO_HOME 'cordis.patch.yml') "- id: locale`n  config:`n    preference: zh`n"
         Seed-File (Join-Path $env:SHANQIAO_HOME 'preservation.marker') 'shanqiao-home-must-survive'
         Seed-File (Join-Path $root 'projects\shanqiao-project\project.marker') 'shanqiao-project-must-survive'
         $script:legacySnapshot = @(Snapshot-Files $legacyFiles.ToArray())
@@ -315,6 +315,17 @@ public static class ValidationKnownFolders {
                 if (-not (Test-Path -LiteralPath $env:PRODUCT_EXE -PathType Leaf)) { throw 'Installer did not create the expected product executable.' }
                 $script:firstVersion = (Get-Item -LiteralPath $env:PRODUCT_EXE).VersionInfo.ProductVersion
                 $script:firstExeHash = (Get-FileHash -LiteralPath $env:PRODUCT_EXE -Algorithm SHA256).Hash
+                $shortcutProbe = Join-Path $private 'shortcut-probe.lnk'
+                $probeShell = New-Object -ComObject WScript.Shell
+                $probeLink = $probeShell.CreateShortcut($shortcutProbe)
+                $probeLink.TargetPath = $env:PRODUCT_EXE
+                $probeLink.IconLocation = $env:PRODUCT_EXE
+                $probeLink.Save()
+                [Runtime.InteropServices.Marshal]::FinalReleaseComObject($probeLink) | Out-Null
+                $probeLink = $probeShell.CreateShortcut($shortcutProbe)
+                Write-Evidence 'shortcut-reader-probe.json' @{ expected = $env:PRODUCT_EXE; target = $probeLink.TargetPath; icon = $probeLink.IconLocation; bytes = (Get-Item $shortcutProbe).Length }
+                [Runtime.InteropServices.Marshal]::FinalReleaseComObject($probeLink) | Out-Null
+                [Runtime.InteropServices.Marshal]::FinalReleaseComObject($probeShell) | Out-Null
                 $script:installedIntegration = Get-Integrations
                 Write-Evidence 'installed-integrations.json' $installedIntegration
                 Assert-InstalledIntegrations $installedIntegration
