@@ -162,7 +162,7 @@ function Assert-Snapshot([string] $Name, $Snapshot) {
     if (@($Snapshot).Count -eq 0) { throw ('No preservation baseline was captured: ' + $Name) }
     $rows = @(
         foreach ($entry in $Snapshot) {
-            $path = Join-Path $root $entry.path
+            $path = [IO.Path]::GetFullPath($entry.path, $root)
             $exists = Test-Path -LiteralPath $path -PathType Leaf
             $actual = if ($exists) { (Get-FileHash -LiteralPath (Assert-PrivatePath $path) -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
             [ordered]@{ path = $entry.path; expected_sha256 = $entry.sha256; actual_sha256 = $actual; preserved = $exists -and $actual -eq $entry.sha256 }
