@@ -198,7 +198,7 @@ function Get-Integrations {
             if (-not (Test-Path $base)) { continue }
             foreach ($key in Get-ChildItem $base) {
                 if ($key.GetValue('DisplayName') -eq '山桥AI平台' -or $key.GetValue('InstallLocation') -eq $install) {
-                    [ordered]@{ key = $key.Name; display_name = $key.GetValue('DisplayName'); display_version = $key.GetValue('DisplayVersion'); install_location = $key.GetValue('InstallLocation'); uninstall_string = $key.GetValue('UninstallString'); publisher = $key.GetValue('Publisher') }
+                    [ordered]@{ key = $key.Name; display_name = $key.GetValue('DisplayName'); display_version = $key.GetValue('DisplayVersion'); install_location = $key.GetValue('InstallLocation'); uninstall_string = $key.GetValue('UninstallString'); display_icon = $key.GetValue('DisplayIcon'); publisher = $key.GetValue('Publisher') }
                 }
             }
         }
@@ -220,7 +220,8 @@ function Get-Integrations {
                     if (-not $seen.Add($file.FullName)) { continue }
                     $link = $shell.CreateShortcut($file.FullName)
                     if ($link.TargetPath -eq $env:PRODUCT_EXE -or $file.BaseName -eq '山桥AI平台') {
-                        [ordered]@{ kind = $folder.kind; path = $file.FullName; target = $link.TargetPath; arguments = $link.Arguments; icon = $link.IconLocation }
+                        Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $evidence ("shortcut-" + $folder.kind + ".lnk.bin")) -Force
+                        [ordered]@{ kind = $folder.kind; path = $file.FullName; bytes = $file.Length; target = $link.TargetPath; arguments = $link.Arguments; icon = $link.IconLocation }
                     }
                     [Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) | Out-Null
                 }
