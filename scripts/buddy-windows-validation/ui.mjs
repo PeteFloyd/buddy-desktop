@@ -198,6 +198,12 @@ async function chooseDirectory(directory, first = false) {
   await poll(async () => (await page.locator('body').innerText()).includes(directory.split(/[\\/]/).at(-1)))
 }
 async function ask(id, text, steps, timeout = 90_000) {
+  const unselected = page.getByRole('button', { name: '请选择模型', exact: true })
+  if (await unselected.count()) {
+    await unselected.click()
+    await page.getByRole('menuitemradio', { name: 'buddy-validation-model', exact: true }).click()
+    await unselected.waitFor({ state: 'hidden' })
+  }
   gateway.control.plan({ id, steps })
   const input = page.locator('[data-composer-input][contenteditable="true"]').last()
   await input.fill(`[${id}] ${text}`)
@@ -247,7 +253,7 @@ async function localCitation(name, expected) {
 }
 async function indexDirectories(path = join(home, 'state', 'knowledge-local', 'index')) {
   if (!existsSync(path)) return []
-  return (await readdir(path, { withFileTypes: true })).filter(d => d.isDirectory()).map(d => d.name)
+  return (await readdir(path, { withFileTypes: true })).filter(d => d.isDirectory()).map(d => d.name).sort()
 }
 async function processSnapshot(name) {
   await native('snapshot', ['-Executable', executable, '-Output', join(evidence, `${name}.processes.json`)])
