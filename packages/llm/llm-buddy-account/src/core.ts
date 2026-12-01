@@ -61,13 +61,14 @@ function blockText(block: ContentBlock): string {
  * cannot represent is dropped rather than silently corrupting the request:
  * images become a named placeholder, and reasoning never leaves the client.
  * @param messages - provider-neutral history in conversation order.
- * @param options - model id, sampling controls, and tool declarations.
+ * @param options - model id, optional one-shot system prompt, sampling controls, and tool declarations.
  * @returns the request body, with empty turns removed.
  */
 export function buildChatRequest(
   messages: readonly RequestMessage[],
   options: {
     readonly model: string
+    readonly system?: string | undefined
     readonly temperature?: number | undefined
     readonly maxTokens?: number | undefined
     readonly stop?: readonly string[] | undefined
@@ -75,6 +76,7 @@ export function buildChatRequest(
   },
 ): ChatRequest {
   const wire: ChatWireMessage[] = []
+  if (options.system !== undefined && options.system !== '') wire.push({ role: 'system', content: options.system })
   for (const message of messages) {
     if (message.role === 'system' || message.role === 'developer') {
       const text = message.content.map(blockText).filter(part => part !== '').join('\n\n')

@@ -173,6 +173,19 @@ describe('buddy model route', () => {
     expect(f.inFlight()).toBe(0)
   })
 
+  it('sends one-shot system instructions before the original messages', async () => {
+    const script = await gateway()
+    const f = await fixture(script)
+    await f.account.signIn('demo', 'secret')
+    const user = { role: 'user' as const, content: [{ type: 'text' as const, text: 'Generate a title for this message.' }] }
+    await collect(f.adapter.stream({ ...options(), messages: [user], system: 'Return only a concise title.', purpose: 'session-title' }))
+    expect(script.chatBodies[0]?.messages).toEqual([
+      { role: 'system', content: 'Return only a concise title.' },
+      { role: 'user', content: 'Generate a title for this message.' },
+    ])
+    expect(user.content).toEqual([{ type: 'text', text: 'Generate a title for this message.' }])
+  })
+
   it('returns to the sign-in window when the gateway rejects the credential', async () => {
     const script = await gateway()
     script.chatStatus = 401

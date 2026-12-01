@@ -165,6 +165,7 @@ export class BuddyAdapter extends LlmAdapter {
   ): Promise<Response & { readonly body: ReadableStream<Uint8Array> }> {
     const body = buildChatRequest(options.messages, {
       model: options.model,
+      system: options.system,
       temperature: options.temperature,
       maxTokens: options.maxTokens,
       stop: options.stop,
