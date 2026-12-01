@@ -307,15 +307,18 @@ try {
     gateway.control.idp('success')
     await page.locator('#sso-login-button').click()
     page = await findPage('[data-signed-out="false"]')
+    // A workspace appearing is insufficient: its freshly issued session must remain valid.
+    await stop(); await start()
+    page = await findPage('#sso-login-button, [data-signed-out="false"]')
+    assert.equal(await page.locator('[data-signed-out="false"]').count(), 1, 'Completed SSO session did not survive startup validation')
     return { callback: 'http://127.0.0.1:3000/callback', browser: 'OS default via Electron coordinator; no direct test HTTP callback' }
   }, ['password-signout'])
   await scenario('native-workspace-and-ordinary-chat', async () => {
     // If SSO failed, recover through the already-tested password UI, retaining the SSO failure.
     if (!page || page.isClosed() || await page.locator('#sso-login-button').count()) {
       await stop(); await start()
-      const candidates = browser.contexts().flatMap(c => c.pages())
-      if (candidates.some(p => p.url().includes('welcome'))) await passwordLogin(gateway.users[0])
-      else page = await findPage('[data-signed-out="false"]')
+      page = await findPage('#sso-login-button, [data-signed-out="false"]')
+      if (await page.locator('#sso-login-button').count()) await passwordLogin(gateway.users[0])
     }
     await chooseDirectory(a.directory, true)
     await page.getByRole('button', { name: '新建会话', exact: true }).last().click()
