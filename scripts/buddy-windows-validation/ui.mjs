@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { startGateway } from './gateway.mjs'
 import { writeDocuments } from './fixtures.mjs'
+import { probeInstalledCli } from './cli-probe.mjs'
 
 assert.equal(process.platform, 'win32', 'This runner requires native Windows, not Wine')
 const root = process.env.VALIDATION_ROOT
@@ -297,6 +298,7 @@ try {
     assert.ok((await page.locator('body').innerText()).includes(gateway.users[0].displayName))
     return { restart: 'forced Electron process-tree termination, same SHANQIAO_HOME' }
   }, ['password-login-and-blank-workspace'])
+  await scenario('installed-cli-arguments-cwd-and-exit', () => probeInstalledCli(executable, root, evidence), ['password-restart-persistence'])
   await scenario('password-signout', signOut, ['password-restart-persistence'])
   await scenario('sso-browser-cancel-retry', async () => {
     gateway.control.idp('cancel')
@@ -485,6 +487,27 @@ try {
     assert.deepEqual(await indexDirectories(), defaultBefore)
     return { configuredParent: custom, scopeDirectories: await indexDirectories(custom), defaultIndexesPreserved: true, employeeAndFolderIsolation: true }
   }, ['personal-employee-isolation', 'personal-folder-isolation'])
+  await scenario('install-command-from-application-menu', async () => {
+    const activation = command('pwsh', ['-NoProfile', '-STA', '-File', join(script, 'cli-menu.ps1'),
+      '-ProductPid', String(child.pid), '-Output', join(evidence, 'cli-menu.json')], 60_000)
+      .then(() => ({ ok: true }), error => ({ error }))
+    await page.getByRole('menuitem', { name: '应用', exact: true }).click()
+    const outcome = await activation
+    if (outcome.error) throw outcome.error
+    const dialog = await findPage('#actions button')
+    assert.equal(await dialog.title(), '管理 dsh 命令')
+    await dialog.getByRole('button', { name: '安装', exact: true }).click()
+    await poll(async () => {
+      const keep = dialog.getByRole('button', { name: '继续', exact: true })
+      if (await keep.isVisible()) { await keep.click(); return false }
+      return (await dialog.locator('#title').innerText()) === 'Desktop 命令已安装。'
+    })
+    const detail = await dialog.locator('#detail').innerText()
+    assert.ok(detail.includes('新终端'), detail)
+    await dialog.screenshot({ path: join(evidence, 'cli-menu-installed.png') })
+    await dialog.locator('#actions').getByRole('button', { name: '关闭', exact: true }).click()
+    return { entry: 'real caption Application menu → native popup → visible command-management dialog', detail }
+  }, ['password-restart-persistence'])
 } catch (error) {
   report.cases.push({ id: 'runner', status: 'failed', error: redact(error.stack) })
 } finally {

@@ -60,6 +60,38 @@ function Installed-Identity([string]$Directory) {
     Check ($LASTEXITCODE -eq 0) 'Could not read installed application identity.'
     return $json | ConvertFrom-Json
 }
+function Command-State([string]$Directory, [string]$Operation = 'inspect', [string]$Expected = '') {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $Directory 'resources\runtime\primary-runtime\dependencies\node\bin\node.exe'
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.ArgumentList.Add((Join-Path $Directory 'resources\runtime\cli\command-manager.js'))
+    $start.ArgumentList.Add($Operation)
+    if ($Expected) { $start.ArgumentList.Add($Expected) }
+    foreach ($key in @($start.Environment.Keys)) {
+        if ($key -match '(?i)KEY|SECRET|TOKEN|PASSWORD|NODE_OPTIONS|NODE_PATH|ELECTRON_RUN_AS_NODE') { $start.Environment.Remove($key) | Out-Null }
+    }
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    try {
+        Check ($process.Start()) 'Could not start installed command manager.'
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(45000)) { $process.Kill($true); throw 'Installed command manager timed out.' }
+        $response = $stdout.GetAwaiter().GetResult() | ConvertFrom-Json
+        Check ($process.ExitCode -eq 0 -and $response.ok) 'Installed command manager failed.'
+        return $response.state
+    } finally { $process.Dispose() }
+}
+function Enable-Command([string]$Directory) {
+    $before = Command-State $Directory
+    [void](Command-State $Directory 'install' $before.fingerprint)
+    $after = Command-State $Directory
+    $expected = Join-Path $Directory 'resources\runtime\cli\bin\dsh.cmd'
+    Check ($after.managed -and $after.available -and $after.activeCommand -eq $expected) 'The selected command does not belong to the requested installation.'
+    return @{ before = $before; after = $after; invocation = 'unmodified installed Node and command-manager.js worker; no UI installation claimed here' }
+}
 $oldDshHome = $env:DSH_HOME
 $oldShanqiaoHome = $env:SHANQIAO_HOME
 $legacyDirectory = Join-Path $root 'legacy-installed'
@@ -78,6 +110,8 @@ try {
     $legacyExe = Join-Path $legacyDirectory 'DeepSeek Harness.exe'
     Check (Test-Path -LiteralPath $legacyExe) 'The legacy installer did not create DeepSeek Harness.exe.'
     Boot $legacyExe 19301 'legacy-before-shanqiao'
+    $legacyCommand = Enable-Command $legacyDirectory
+    Record 'legacy-cli-before.json' $legacyCommand
     $legacyBaseline = Snapshot @($legacyMarker, $projectMarker, $legacyExe)
     $legacyReady = $true
     foreach ($mode in @('default', 'relative', 'absolute')) {
@@ -114,6 +148,7 @@ try {
             $finalIdentity = Installed-Identity $directory
             $newVersion = $finalIdentity.version
             $row.finalIdentity = $finalIdentity
+            $row.commandEnabled = Enable-Command $directory
             Check ($newVersion -ne $oldVersion) 'Cross-version upgrade must change installed application version.'
             Check ($finalIdentity.archiveSha256 -ne $previousIdentity.archiveSha256) 'Upgrade did not replace the installed application payload.'
             Check ([IO.Path]::GetFileName($final).Contains('-' + $newVersion + '-win-x64-unsigned.exe')) 'Installed application version differs from the final installer.'
@@ -129,6 +164,8 @@ try {
             Run-Installer $copy ("/S _?=" + $directory)
             Check (-not (Test-Path -LiteralPath $exe)) 'Uninstall left the product executable.'
             Check (@(Registration $directory).Count -eq 0) 'Uninstall left the product registration.'
+            $row.commandAfterUninstall = Command-State $legacyDirectory
+            Check ($row.commandAfterUninstall.activeCommand -eq (Join-Path $legacyDirectory 'resources\runtime\cli\bin\dsh.cmd')) 'Uninstall did not restore selection of the retained legacy command.'
             Preserved $baseline
             Preserved $legacyBaseline
             $row.status = 'passed'
