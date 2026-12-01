@@ -24,7 +24,8 @@ async function retainedFixture(target: 'win-x64' | 'mac-x64' | 'mac-arm64', qual
   await mkdir(join(config, 'presets'), { recursive: true })
   await writeFile(join(appRoot, 'package.json'), '{"version":"1.0.0"}')
   await writeFile(join(config, 'presets/test.env'), `DSH_DESKTOP_AUTO_UPDATE_ENV=test\nDOWNLOAD_TEST_RELEASE_ID=${'a'.repeat(32)}\n`)
-  const [os, arch] = target.split('-')
+  const os = target === 'win-x64' ? 'win' : 'mac'
+  const arch = target === 'mac-arm64' ? 'arm64' : 'x64'
   const base = desktopArtifactBasename({ version: '1.0.0', os, arch, suffix: debug ? '-' + qualification : '' })
   const names = debug ? (target === 'win-x64' ? [`${base}.exe`]
     : [`${base}.dmg`, `${base}.zip`]) : target === 'win-x64'

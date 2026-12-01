@@ -162,7 +162,7 @@ test('original gateway and controlled external protocols (not Electron acceptanc
     sensitive.push(complete.body.token);
     assert.equal((await request('/api/auth/me', { token: complete.body.token })).body.user.id, users[1].id);
     const replay = await request('/api/auth/sso/complete', { body });
-    assert.equal(replay.status, 400);
+    assert.equal(replay.status, 409);
     assert.equal(replay.body.code, 'SSO_ATTEMPT_INVALID');
     assert.equal(control.snapshot().events.token, 1);
     assert.equal(control.snapshot().events.userInfo, 1);
