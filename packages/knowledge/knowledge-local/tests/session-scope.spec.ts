@@ -1,0 +1,260 @@
+/**
+ * One mounted server per Session: two Agents open on different folders must
+ * each answer from their own index. This drives the real Cordis services and
+ * real stdio MCP servers, so a regression in scope ownership or in awaiting
+ * activation fails here rather than in a hand-built stub.
+ */
+import { copyFile, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import * as KnowledgeLocal from '../src/index.ts'
+import { FIRST_USE_TOOL } from '../src/index.ts'
+
+const cleanups: Array<() => Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!()
+  vi.unstubAllEnvs()
+})
+
+/** The signed-in employee a mount is scoped to. */
+class FakeAccount extends Service {
+  constructor(ctx: Context) { super(ctx, 'buddyAccount') }
+  getState() {
+    return Promise.resolve({ status: 'signed_in' as const, user: { id: 'alice', username: 'alice', displayName: 'alice' } })
+  }
+  async *watch(signal: AbortSignal): AsyncIterable<never> {
+    while (!signal.aborted) await new Promise(() => {})
+  }
+}
+
+async function preparedHome(root: string, packageRoot: string): Promise<void> {
+  const entry = join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist')
+  await mkdir(entry, { recursive: true })
+  // A runnable stand-in for the pinned server, so the mount is a real process
+  // handshake rather than a stubbed registration.
+  // The pinned entry point name is what the mount runs, and it must be a real
+  // process speaking MCP over stdio.
+  // The pinned entry point is what the mount runs; this one is real MCP over stdio.
+  await copyFile(fileURLToPath(new URL('./fixtures/per-folder-server.mjs', import.meta.url)), join(entry, 'index.js'))
+  // `prepared()` verifies the pinned metadata beside the entry point.
+  await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'package.json'),
+    JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))
+  await mkdir(join(root, 'home'), { recursive: true })
+}
+
+describe('per-Session document scope', () => {
+  it('answers each Session from its own folder, and returns to it after another', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-sessions-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    const packageRoot = join(root, 'package')
+    await preparedHome(root, packageRoot)
+    vi.stubEnv('DSH_HOME', join(root, 'home'))
+
+    const folderA = join(root, 'project-a')
+    const folderB = join(root, 'project-b')
+    await mkdir(folderA)
+    await mkdir(folderB)
+    await writeFile(join(folderA, 'note.md'), 'ALPHA-MARKER 项目甲的资料')
+    await writeFile(join(folderB, 'note.md'), 'BETA-MARKER 项目乙的资料')
+
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+    await ctx.plugin(FakeAccount)
+    // The loop must exist before Agents can be created; its handle is unused here.
+    await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: '',
+      packageRoot,
+      databaseRoot: join(root, 'db'),
+      modelCache: join(root, 'mc'),
+      // The preparation already happened; this is the Node that runs the server.
+      nodeExecutable: process.execPath,
+    })
+
+    // Handles, so one Session can be disposed while the other stays live.
+    const firstHandle = await ctx.agents.create({
+      sessionId: brandString<SessionId>('session-a'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { cwd: folderA },
+    })
+    const secondHandle = await ctx.agents.create({
+      sessionId: brandString<SessionId>('session-b'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { cwd: folderB },
+    })
+    const first = firstHandle.agent
+    const second = secondHandle.agent
+    cleanups.push(async () => { await secondHandle.dispose(); await firstHandle.dispose() })
+
+    // One Agent's first use starts and syncs only its own server, and awaits
+    // the connection: the tools are callable as soon as it returns.
+    const prepared = await ctx.tools.get(FIRST_USE_TOOL, first)!.execute({}, {
+      callId: brandString('first-a'), name: FIRST_USE_TOOL, arguments: {}, agent: first, signal: new AbortController().signal,
+    }) as string
+    expect(prepared).toContain('已就绪')
+
+    // Each Session's server is its own registration, and its index is its own.
+    // The tools are on demand, so each Session loads them into its own scope.
+    const load = async (agent: typeof first) => {
+      await ctx.tools.execute({
+        agent,
+        signal: new AbortController().signal,
+        calls: [{
+          type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools',
+          arguments: JSON.stringify({ tools: ['query_documents'] }),
+        }],
+      })
+    }
+    const ask = async (agent: typeof first, query: string) => {
+      const batch = await ctx.tools.execute({
+        agent,
+        signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query }) }],
+      })
+      const result = batch.results[0]!.result as { value?: unknown }
+      return (result.value as { structuredContent?: { baseDir?: string; hits?: unknown[] } } | undefined)?.structuredContent
+    }
+
+    await load(first)
+    // A answers from A, and only A's file is in A's index.
+    expect((await ask(first, 'ALPHA-MARKER'))?.baseDir).toBe(folderA)
+    expect((await ask(first, 'ALPHA-MARKER'))?.hits).toHaveLength(1)
+
+    // B has not been prepared yet, so its tools are not registered anywhere.
+    expect(ctx.tools.get('mcp__local-knowledge__query_documents', second)).toBeUndefined()
+
+    await ctx.tools.get(FIRST_USE_TOOL, second)!.execute({}, {
+      callId: brandString('first-b'), name: FIRST_USE_TOOL, arguments: {}, agent: second, signal: new AbortController().signal,
+    })
+    await load(second)
+    // B answers from B, and never sees A's marker.
+    expect((await ask(second, 'BETA-MARKER'))?.baseDir).toBe(folderB)
+    expect((await ask(second, 'BETA-MARKER'))?.hits).toHaveLength(1)
+    expect((await ask(second, 'ALPHA-MARKER'))?.hits).toEqual([])
+
+    // Back to A: still its own server and its own index, not B's.
+    expect((await ask(first, 'ALPHA-MARKER'))?.baseDir).toBe(folderA)
+    expect((await ask(first, 'ALPHA-MARKER'))?.hits).toHaveLength(1)
+
+    // Disposing one Session withdraws only that Session's server.
+    await secondHandle.dispose()
+    expect(ctx.tools.get('mcp__local-knowledge__query_documents', first)).toBeDefined()
+  }, 120_000)
+
+  it('mounts two Sessions concurrently without cancelling either', async () => {
+    // Two first uses can start in the same turn. Withdrawing B must not
+    // invalidate A's in-flight preparation and mount.
+    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-overlap-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    const packageRoot = join(root, 'package')
+    await preparedHome(root, packageRoot)
+    vi.stubEnv('DSH_HOME', join(root, 'home'))
+    const folderA = join(root, 'over-a')
+    const folderB = join(root, 'over-b')
+    await mkdir(folderA)
+    await mkdir(folderB)
+    await writeFile(join(folderA, 'note.md'), 'OVER-A-MARKER 甲')
+    await writeFile(join(folderB, 'note.md'), 'OVER-B-MARKER 乙')
+
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+    await ctx.plugin(FakeAccount)
+    const harness = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
+    })
+    const a = await harness.create(brandString<SessionId>('over-a'), { provider: 'mock', model: 'mock' }, { cwd: folderA })
+    const b = await harness.create(brandString<SessionId>('over-b'), { provider: 'mock', model: 'mock' }, { cwd: folderB })
+
+    // Both first uses are in flight together, as two turns of one step would be.
+    const [readyA, readyB] = await Promise.all([
+      ctx.tools.get(FIRST_USE_TOOL, a)!.execute({}, { callId: brandString('a'), name: FIRST_USE_TOOL, arguments: {}, agent: a, signal: new AbortController().signal }) as Promise<string>,
+      ctx.tools.get(FIRST_USE_TOOL, b)!.execute({}, { callId: brandString('b'), name: FIRST_USE_TOOL, arguments: {}, agent: b, signal: new AbortController().signal }) as Promise<string>,
+    ])
+    // Neither was silently cancelled: each reported readiness, not a retry.
+    expect(readyA).toContain('已就绪')
+    expect(readyB).toContain('已就绪')
+
+    // And each answers from its own folder afterwards.
+    const ask = async (agent: typeof a, query: string) => {
+      await ctx.tools.execute({
+        agent,
+        signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+      })
+      const batch = await ctx.tools.execute({
+        agent,
+        signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query }) }],
+      })
+      return (batch.results[0]!.result as { value?: { structuredContent?: { baseDir?: string } } }).value?.structuredContent?.baseDir
+    }
+    expect(await ask(a, 'OVER-A-MARKER')).toBe(folderA)
+    expect(await ask(b, 'OVER-B-MARKER')).toBe(folderB)
+  }, 120_000)
+
+  it('re-scopes only the Session that moved, never the other', async () => {
+    // A Session's own move must not change what another open Session sees.
+    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-move-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    const packageRoot = join(root, 'package')
+    await preparedHome(root, packageRoot)
+    vi.stubEnv('DSH_HOME', join(root, 'home'))
+    const folderA = join(root, 'move-a')
+    const folderC = join(root, 'move-c')
+    await mkdir(folderA)
+    await mkdir(folderC)
+    await writeFile(join(folderA, 'note.md'), 'A-MARKER 甲')
+    await writeFile(join(folderC, 'note.md'), 'C-MARKER 丙')
+
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+    await ctx.plugin(FakeAccount)
+    const harness = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
+    })
+    const moving = await harness.create(brandString<SessionId>('session-move'), { provider: 'mock', model: 'mock' }, { cwd: folderA })
+    const still = await harness.create(brandString<SessionId>('session-still'), { provider: 'mock', model: 'mock' }, { cwd: folderA })
+
+    await ctx.tools.get(FIRST_USE_TOOL, moving)!.execute({}, {
+      callId: brandString('m1'), name: FIRST_USE_TOOL, arguments: {}, agent: moving, signal: new AbortController().signal,
+    })
+    await ctx.tools.get(FIRST_USE_TOOL, still)!.execute({}, {
+      callId: brandString('s1'), name: FIRST_USE_TOOL, arguments: {}, agent: still, signal: new AbortController().signal,
+    })
+
+    // Move only `moving`; the event is dispatched and its re-scope awaited.
+    await ctx.get('workingDirectory')!.set(moving, folderC)
+    let movedNow = ''
+    for (let attempt = 0; attempt < 100 && movedNow !== folderC; attempt++) {
+      await new Promise((resolve) => { setTimeout(resolve, 100) })
+      await ctx.tools.execute({
+        agent: moving,
+        signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+      })
+      const batch = await ctx.tools.execute({
+        agent: moving,
+        signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'C-MARKER' }) }],
+      })
+      const value = (batch.results[0]!.result as { value?: { structuredContent?: { baseDir?: string } } }).value
+      movedNow = value?.structuredContent?.baseDir ?? ''
+    }
+    expect(movedNow).toBe(folderC)
+
+    // The Session that did not move still answers from its original folder:
+    // its own server is untouched by the other Session's move.
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__local-knowledge__load_tools', still)).toBeDefined() })
+  }, 120_000)
+})

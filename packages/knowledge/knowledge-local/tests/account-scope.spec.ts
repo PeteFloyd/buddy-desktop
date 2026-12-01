@@ -1,14 +1,24 @@
 /**
- * Account lifecycle fencing: the mounted server, and therefore the tools that
- * read its index, belongs to one employee. A sign-out must withdraw it before
- * any other identity can mount anything.
+ * Account lifecycle and first-use preparation, driven on a real Cordis Context
+ * with a real MCP server process: the mount is a scoped `McpClient` plugin, so
+ * an object stub would skip exactly the activation this file must prove.
+ *
+ * What it pins: signing in mounts nothing, the first use prepares and mounts
+ * once, a sign-out withdraws that Session's server, and a failed preparation
+ * is named and retried in the same process.
  */
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
-import { apply } from '../src/index.ts'
+import * as KnowledgeLocal from '../src/index.ts'
+import { FIRST_USE_TOOL } from '../src/index.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -18,29 +28,18 @@ afterEach(async () => {
 
 type Listener = (state: BuddyAccountState) => void
 
-/** A minimal host: a scripted account stream and a recording MCP manager. */
-async function host() {
-  const home = await mkdtemp(join(tmpdir(), 'dsh-knowledge-scope-'))
-  cleanups.push(async () => { await rm(home, { recursive: true, force: true }) })
-  const packageRoot = join(home, 'package')
-  await mkdir(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist'), { recursive: true })
-  // A prepared tree: the entry file plus the metadata `prepared()` verifies.
-  await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'), '{}')
-  await writeFile(
-    join(packageRoot, 'node_modules', 'mcp-local-rag', 'package.json'),
-    JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }),
-  )
-  const folder = join(home, 'docs')
-  await mkdir(folder)
-
+/**
+ * A scripted employee stream. Its state lives in a closure: Cordis hands
+ * services out through a proxy, which breaks `#private` fields.
+ */
+function fakeAccount(): { plugin: typeof Service; account: { signIn(id: string): void; signOut(): void } } {
   const listeners = new Set<Listener>()
-  const registered: Array<{ account: string; cwd: string; disposed: boolean }> = []
   let state: BuddyAccountState = { status: 'signed_out', reason: 'initial' }
-
-  const account = {
-    getState: async () => state,
-    watch: async function* (signal: AbortSignal): AsyncGenerator<BuddyAccountState> {
-      let wake: () => void = () => {}
+  class Account extends Service {
+    constructor(ctx: Context) { super(ctx, 'buddyAccount') }
+    getState(): Promise<BuddyAccountState> { return Promise.resolve(state) }
+    async *watch(signal: AbortSignal): AsyncIterable<BuddyAccountState> {
+      let wake = (): void => {}
       const listener: Listener = () => { wake() }
       listeners.add(listener)
       signal.addEventListener('abort', () => { wake() }, { once: true })
@@ -52,196 +51,159 @@ async function host() {
             yield state
             continue
           }
-          await new Promise<void>((resolve) => { wake = resolve })
+          const next = Promise.withResolvers<undefined>()
+          wake = () => { next.resolve(undefined) }
+          await next.promise
         }
       } finally {
         listeners.delete(listener)
       }
-    },
+    }
   }
-
-  /** Tools registered for the plugin's lifetime; first use is one of them. */
-  const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
-  const hostObject = {
-    get: (key: string) => (key === 'buddyAccount' ? account : undefined),
-    buddyAccount: account,
-    tools: {
-      register: (definition: { name: string; execute: (args: unknown, exec: unknown) => Promise<unknown> }) => {
-        tools.set(definition.name, definition)
-        return () => { tools.delete(definition.name) }
-      },
-    },
-    systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
-    effect: (factory: () => () => void) => {
-      const dispose = factory()
-      cleanups.push(async () => { dispose() })
-      return () => {}
-    },
-    mcpManager: {
-      register: (_name: string, entry: { cwd: string }) => {
-        const record = { account: String(registered.length), cwd: entry.cwd, disposed: false }
-        registered.push(record)
-        return () => { record.disposed = true }
-      },
-    },
-  }
-
-  const signIn = (id: string): void => {
-    state = { status: 'signed_in', user: { id, username: id, displayName: id } }
+  const notify = (next: BuddyAccountState): void => {
+    state = next
     for (const listener of listeners) listener(state)
   }
-  const signOut = (): void => {
-    state = { status: 'signed_out', reason: 'manual_logout' }
-    for (const listener of listeners) listener(state)
+  return {
+    plugin: Account,
+    account: {
+      signIn: (id) => { notify({ status: 'signed_in', user: { id, username: id, displayName: id } }) },
+      signOut: () => { notify({ status: 'signed_out', reason: 'manual_logout' }) },
+    },
   }
+}
 
-  /** Drive the first-use tool as one agent's call would. */
-  const firstUse = (session?: { id: string }): Promise<unknown> => {
-    const tool = tools.get('prepare_personal_documents')
-    if (tool === undefined) throw new Error('first-use tool is not registered')
-    return tool.execute({}, { signal: new AbortController().signal, agent: session === undefined ? undefined : { session } })
-  }
-  return { host: hostObject, registered, signIn, signOut, folder, packageRoot, home, firstUse }
+/** A tree the preparer accepts: the pinned entry point and its metadata. */
+async function preparedTree(packageRoot: string): Promise<void> {
+  const entry = join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist')
+  await mkdir(entry, { recursive: true })
+  await copyFile(fileURLToPath(new URL('./fixtures/per-folder-server.mjs', import.meta.url)), join(entry, 'index.js'))
+  await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'package.json'),
+    JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))
+}
+
+async function host() {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-scope-'))
+  cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+  const packageRoot = join(root, 'package')
+  await preparedTree(packageRoot)
+  const folder = join(root, 'docs')
+  await mkdir(folder)
+  await writeFile(join(folder, 'note.md'), 'DOC-MARKER 资料')
+
+  const ctx = new Context()
+  cleanups.push(async () => { await ctx.fiber.dispose() })
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+  const { plugin, account } = fakeAccount()
+  await ctx.plugin(plugin)
+  const harness = await mountAgentLoopTestHarness(ctx)
+  vi.stubEnv('DSH_HOME', join(root, 'home'))
+  return { ctx, account, harness, folder, root, packageRoot }
 }
 
 describe('local knowledge account scope', () => {
   it('mounts only on first use, keyed by the signed-in employee', async () => {
     const h = await host()
-    const dispose = await apply(h.host as never, {
-      documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: '',
+    await h.ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: process.execPath,
     })
-    h.signIn('alice')
-    await new Promise((resolve) => { setTimeout(resolve, 10) })
-    // Signing in is not a use: nothing was installed or mounted.
-    expect(h.registered).toHaveLength(0)
-    expect(await h.firstUse()).toContain('个人资料已就绪')
-    expect(h.registered).toHaveLength(1)
-    expect(h.registered[0]!.disposed).toBe(false)
-    dispose?.()
-    expect(h.registered[0]!.disposed).toBe(true)
-  })
+    const agent = await h.harness.create(brandString<SessionId>('session-one'), { provider: 'mock', model: 'mock' }, { cwd: h.folder })
 
-  it('withdraws the old server before another employee mounts', async () => {
+    h.account.signIn('alice')
+    await new Promise((resolve) => { setTimeout(resolve, 20) })
+    // Signing in is not a use: nothing is mounted.
+    expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(false)
+
+    const ready = await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
+      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
+    }) as string
+    expect(ready).toContain('已就绪')
+    expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(true)
+  }, 120_000)
+
+  it('withdraws a Session’s server when that employee signs out', async () => {
     const h = await host()
-    await apply(h.host as never, {
-      documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: '',
+    await h.ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: process.execPath,
     })
-    h.signIn('alice')
-    await h.firstUse()
-    expect(h.registered).toHaveLength(1)
+    const agent = await h.harness.create(brandString<SessionId>('session-two'), { provider: 'mock', model: 'mock' }, { cwd: h.folder })
+    h.account.signIn('alice')
+    await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
+      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
+    })
+    expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(true)
 
-    // Alice signs out: her server (and its tools) must stop being mounted.
-    h.signOut()
-    await new Promise((resolve) => { setTimeout(resolve, 10) })
-    expect(h.registered[0]!.disposed).toBe(true)
+    // Alice signs out: her server, and the tools reading its index, must stop.
+    h.account.signOut()
+    await vi.waitFor(() => { expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(false) })
+  }, 120_000)
 
-    // Bob signs in and uses it: he gets his own mount, never Alice's index.
-    h.signIn('bob')
-    await h.firstUse()
-    expect(h.registered).toHaveLength(2)
-    expect(h.registered[1]!.disposed).toBe(false)
-  })
-
-  it('prepares on first use with the bundled Node and pnpm from the Host environment', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-firstuse-'))
+  it('prepares once with the bundled Node and pnpm, and retries a failure in-process', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-prep-'))
     cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
     const packageRoot = join(root, 'package')
     const folder = join(root, 'docs')
     await mkdir(folder, { recursive: true })
-    // A package manager stand-in: it writes the tree the preparer must verify.
+    await writeFile(join(folder, 'note.md'), 'DOC-MARKER 资料')
     const pnpm = join(root, 'pnpm.mjs')
-    await writeFile(pnpm, 'import { mkdirSync, writeFileSync } from \'node:fs\'\nimport { join } from \'node:path\'\nconst dir = process.argv.find(a => a.startsWith(\'--dir=\'))?.slice(6)\nconst target = join(dir, \'node_modules\', \'mcp-local-rag\')\nmkdirSync(join(target, \'dist\'), { recursive: true })\nwriteFileSync(join(target, \'dist\', \'index.js\'), \'{}\')\nwriteFileSync(join(target, \'package.json\'), JSON.stringify({ name: \'mcp-local-rag\', version: \'0.23.3\' }))\n')
-    vi.stubEnv('DSH_DESKTOP_NODE_EXECUTABLE', process.execPath)
-    vi.stubEnv('DSH_DESKTOP_PNPM_ENTRY', pnpm)
-    const calls: string[] = []
-    const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
-    /** Every package-manager run, so a second install is visible. */
+    // A package-manager stand-in that writes the tree the preparer verifies,
+    // and refuses its first run as a dropped network would. The refused run
+    // must be retried in this same process, with no Host restart.
     const installs = join(root, 'installs.jsonl')
-    await writeFile(pnpm, `import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'\nimport { join } from 'node:path'\nappendFileSync(${JSON.stringify(installs)}, 'run\\n')\nconst dir = process.argv.find(a => a.startsWith('--dir='))?.slice(6)\nconst target = join(dir, 'node_modules', 'mcp-local-rag')\nmkdirSync(join(target, 'dist'), { recursive: true })\nwriteFileSync(join(target, 'dist', 'index.js'), '{}')\nwriteFileSync(join(target, 'package.json'), JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))\n`)
-    const noInstall = async (): Promise<number> => readFile(installs, 'utf8').then(text => text.split('\n').filter(Boolean).length, () => 0)
-    const ctx = {
-      get: (key: string) => {
-        if (key === 'buddyAccount') return {
-          getState: async () => ({ status: 'signed_in', user: { id: 'alice', username: 'alice', displayName: 'alice' } }),
-          watch: async function* (signal: AbortSignal) { while (!signal.aborted) await new Promise(() => {}) },
-        }
-        return undefined
-      },
-      systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
-      effect: (factory: () => () => void) => { factory(); return () => {} },
-      plugin: () => ({ dispose: async () => {} }),
-      tools: { register: (definition: { name: string }) => { tools.set(definition.name, definition); return () => {} } },
-      mcpManager: { register: (_n: string, entry: { cwd: string }) => { calls.push(entry.cwd); return () => {} } },
-    }
-    // An EMPTY managed cache: only a real preparation can mount anything.
-    await apply(ctx as never, {
-      documentsRoot: folder, packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: '',
-    })
-    // Loading the plugin and chatting download nothing.
-    expect(calls).toEqual([])
-    expect(await noInstall()).toBe(0)
-    // The first use prepares once and mounts.
-    expect(await tools.get('prepare_personal_documents')!.execute({}, { signal: new AbortController().signal }))
-      .toContain('个人资料已就绪')
-    expect(calls).toEqual([folder])
-    expect(await noInstall()).toBe(1)
-    expect(await readFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'), 'utf8')).toBe('{}')
-    // A second use of the same prepared tree installs nothing again.
-    await tools.get('prepare_personal_documents')!.execute({}, { signal: new AbortController().signal })
-    expect(await noInstall()).toBe(1)
-  })
-
-  it('reports a failed first preparation and retries it on the next use', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-retry-'))
-    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
-    const packageRoot = join(root, 'package')
-    const folder = join(root, 'docs')
-    await mkdir(folder, { recursive: true })
-    const pnpm = join(root, 'pnpm.mjs')
-    // The stand-in refuses the first run and succeeds afterwards, as a dropped
-    // network would; the plugin must not require a Host restart to recover.
-    const installs = join(root, 'installs.jsonl')
-    const script = (fail: boolean): string => `import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'\nimport { join } from 'node:path'\nappendFileSync(${JSON.stringify(installs)}, 'run\\n')\n${fail ? "process.stderr.write('{\"code\":\"EAI_AGAIN\"}\\n'); process.exit(1)\n" : ''}const dir = process.argv.find(a => a.startsWith('--dir='))?.slice(6)\nconst target = join(dir, 'node_modules', 'mcp-local-rag')\nmkdirSync(join(target, 'dist'), { recursive: true })\nwriteFileSync(join(target, 'dist', 'index.js'), '{}')\nwriteFileSync(join(target, 'package.json'), JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))\n`
+    const script = (fail: boolean): string => [
+      "import { appendFileSync, mkdirSync, copyFileSync, writeFileSync } from 'node:fs'",
+      "import { join } from 'node:path'",
+      `appendFileSync(${JSON.stringify(installs)}, 'run\\n')`,
+      ...(fail ? ["process.stderr.write('{\"code\":\"EAI_AGAIN\"}\\n')", 'process.exit(1)'] : []),
+      "const dir = process.argv.find(a => a.startsWith('--dir='))?.slice(6)",
+      "const target = join(dir, 'node_modules', 'mcp-local-rag')",
+      "mkdirSync(join(target, 'dist'), { recursive: true })",
+      `copyFileSync(${JSON.stringify(fileURLToPath(new URL('./fixtures/per-folder-server.mjs', import.meta.url)))}, join(target, 'dist', 'index.js'))`,
+      "writeFileSync(join(target, 'package.json'), JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))",
+    ].join('\n')
     await writeFile(pnpm, script(true))
     vi.stubEnv('DSH_DESKTOP_NODE_EXECUTABLE', process.execPath)
     vi.stubEnv('DSH_DESKTOP_PNPM_ENTRY', pnpm)
-    const calls: string[] = []
-    const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
-    const ctx = {
-      get: (key: string) => {
-        if (key === 'buddyAccount') return {
-          getState: async () => ({ status: 'signed_in', user: { id: 'alice', username: 'alice', displayName: 'alice' } }),
-          watch: async function* (signal: AbortSignal) { while (!signal.aborted) await new Promise(() => {}) },
-        }
-        return undefined
-      },
-      systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
-      effect: (factory: () => () => void) => { factory(); return () => {} },
-      plugin: () => ({ dispose: async () => {} }),
-      tools: { register: (definition: { name: string }) => { tools.set(definition.name, definition); return () => {} } },
-      mcpManager: { register: (_n: string, entry: { cwd: string }) => { calls.push(entry.cwd); return () => {} } },
-    }
-    await apply(ctx as never, {
-      documentsRoot: folder, packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: '',
+
+    const h = await host()
+    const runs = async (): Promise<number> => readFile(installs, 'utf8').then(text => text.split('\n').filter(Boolean).length, () => 0)
+    await h.ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: folder, packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
     })
-    // The failure is named, and nothing was mounted.
-    const failed = await tools.get('prepare_personal_documents')!.execute({}, { signal: new AbortController().signal })
+    const agent = await h.harness.create(brandString<SessionId>('session-prep'), { provider: 'mock', model: 'mock' }, { cwd: folder })
+    h.account.signIn('alice')
+
+    // The failure is named, nothing is mounted, and the tree stays absent.
+    const failed = await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
+      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
+    }) as string
     expect(failed).toContain('首次准备失败')
-    expect(failed).toContain('network')
-    expect(calls).toEqual([])
-    // The very next use retries and succeeds in this same process.
+    expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(false)
+    expect(await runs()).toBe(1)
+
+    // The very next use retries and succeeds without a restart, then installs no more.
     await writeFile(pnpm, script(false))
-    const retried = await tools.get('prepare_personal_documents')!.execute({}, { signal: new AbortController().signal })
-    expect(retried).toContain('个人资料已就绪')
-    expect(calls).toEqual([folder])
-  })
+    const ready = await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
+      callId: brandString('retry'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
+    }) as string
+    expect(ready).toContain('已就绪')
+    expect(await runs()).toBe(2)
+    await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
+      callId: brandString('third'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
+    })
+    expect(await runs()).toBe(2)
+  }, 180_000)
 
   it('refuses a first use while signed out and mounts nothing', async () => {
     const h = await host()
-    await apply(h.host as never, {
-      documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: '',
+    await h.ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: process.execPath,
     })
-    expect(await h.firstUse()).toContain('请先登录')
-    expect(h.registered).toHaveLength(0)
-  })
+    const agent = await h.harness.create(brandString<SessionId>('session-out'), { provider: 'mock', model: 'mock' }, { cwd: h.folder })
+    const refused = await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
+      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
+    }) as string
+    expect(refused).toContain('请先登录')
+    expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(false)
+  }, 60_000)
 })

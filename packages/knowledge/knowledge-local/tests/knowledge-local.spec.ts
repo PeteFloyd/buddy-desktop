@@ -2,7 +2,7 @@
  * The local-knowledge mount must stay inside Shanqiao's home and per folder.
  * Its first use is a Cordis plugin, so the tests mount it on a real Context.
  */
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -153,18 +153,15 @@ describe('the managed server entry', () => {
 })
 
 describe('folder selection', () => {
-  it('uses the configured folder when one is set, otherwise the Session working directory', async () => {
-    // Never write into an employee's real Shanqiao home: every path is scoped here.
+  it('mounts nothing at load time and publishes only the first-use tool', async () => {
+    // With no configured folder, a Session's own header decides where it
+    // searches. Loading the plugin must not mount or download anything; the
+    // per-Session folder is proven end to end in `session-scope.spec.ts`.
     const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-folder-'))
     cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
     vi.stubEnv('DSH_HOME', join(root, 'home'))
-    const packageRoot = join(root, 'pkg')
-    await mkdir(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist'), { recursive: true })
-    await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'), '{}')
-    await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'package.json'),
-      JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))
-    const calls: string[] = []
     const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
+    let scopes = 0
     const ctx = {
       get: (key: string) => {
         if (key === 'buddyAccount') return {
@@ -178,71 +175,16 @@ describe('folder selection', () => {
       systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
       effect: (factory: () => () => void) => { factory(); return () => {} },
       tools: { register: (definition: { name: string }) => { tools.set(definition.name, definition); return () => {} } },
-      plugin: () => ({ dispose: async () => {} }),
-      mcpManager: { register: (_n: string, entry: { cwd: string }) => { calls.push(entry.cwd); return () => {} } },
+      plugin: () => { scopes += 1; return { dispose: async () => {} } },
+      on: () => () => {},
     }
-    // No configured folder: the requesting session's directory is what the employee opened.
-    await apply(ctx as never, {
-      documentsRoot: '',
-      packageRoot,
-      databaseRoot: join(root, 'db'),
-      modelCache: join(root, 'mc'),
-      nodeExecutable: '',
-    }).catch(() => undefined)
-    // A plain load mounts nothing; the first use is what selects the folder.
-    expect(calls).toEqual([])
-    await tools.get('prepare_personal_documents')!.execute({}, { signal: new AbortController().signal })
-    expect(calls).toEqual([join(root, 'docs', 'chosen')])
-  })
-
-  it('follows the employee to another project after startup', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-move-'))
-    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
-    vi.stubEnv('DSH_HOME', join(root, 'home'))
-    const packageRoot = join(root, 'pkg')
-    await mkdir(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist'), { recursive: true })
-    await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'dist', 'index.js'), '{}')
-    await writeFile(join(packageRoot, 'node_modules', 'mcp-local-rag', 'package.json'),
-      JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))
-    const calls: string[] = []
-    const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
-    const listeners = new Set<(session: unknown, event: unknown) => void>()
-    let cwd = join(root, 'project-a')
-    const ctx = {
-      get: (key: string) => {
-        if (key === 'buddyAccount') return {
-          getState: async () => ({ status: 'signed_in', user: { id: 'alice', username: 'alice', displayName: 'alice' } }),
-          watch: async function* (signal: AbortSignal) { while (!signal.aborted) await new Promise(() => {}) },
-        }
-        if (key === 'workingDirectory') return { get: () => cwd, defaultDirectory: join(root, 'project-default') }
-        if (key === 'sessions') return { list: () => [{ id: 's1' }] }
-        return undefined
-      },
-      systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
-      effect: (factory: () => () => void) => { factory(); return () => {} },
-      on: (_name: string, listener: (session: unknown, event: unknown) => void) => {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
-      plugin: () => ({ dispose: async () => {} }),
-      tools: { register: (definition: { name: string }) => { tools.set(definition.name, definition); return () => {} } },
-      mcpManager: { register: (_n: string, entry: { cwd: string }) => { calls.push(entry.cwd); return () => {} } },
-    }
-    await apply(ctx as never, {
-      documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: '',
+    const dispose = await apply(ctx as never, {
+      documentsRoot: '', packageRoot: join(root, 'pkg'), databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: '',
     })
-    // A plain load mounts nothing; a first use in project A does.
-    expect(calls).toEqual([])
-    await tools.get('prepare_personal_documents')!.execute({}, { signal: new AbortController().signal })
-    expect(calls).toEqual([join(root, 'project-a')])
-    expect(listeners.size).toBeGreaterThan(0)
-    cwd = join(root, 'project-b')
-    // `scope` is async, so the event is dispatched and then awaited.
-    for (const listener of listeners) listener({}, { type: 'workspace-root/change' })
-    await new Promise((resolve) => { setTimeout(resolve, 50) })
-    expect(calls).toContain(join(root, 'project-b'))
-    // B's mount comes after A's, and A is torn down first.
-    expect(calls.at(-1)).toBe(join(root, 'project-b'))
+    // A plain load opens no server scope and starts no install.
+    expect(scopes).toBe(0)
+    expect([...tools.keys()]).toEqual(['prepare_personal_documents'])
+    dispose?.()
   })
 
   it('tells the model to re-sync before answering from a changed file', () => {

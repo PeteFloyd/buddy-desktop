@@ -1,0 +1,96 @@
+/**
+ * A stand-in for the pinned local-rag server, honest about the one thing the
+ * per-Session mount must get right: which folder it answers from. Every
+ * response names the base directory it was started with, so a test can prove a
+ * Session only ever sees its own folder. `sync_start`/`sync_status` follow the
+ * pinned server's contract: a job identifier, then a state to poll.
+ *
+ * Plain Node and newline-delimited JSON-RPC, so the fixture adds no dependency
+ * to the package it proves. Environment: `BASE_DIR`.
+ */
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const baseDir = process.env.BASE_DIR ?? ''
+const indexed = new Set()
+const jobs = new Map()
+let jobsStarted = 0
+
+/** The folder's Markdown files, as the server scans them. */
+function files() {
+  if (baseDir === '' || !existsSync(baseDir)) return []
+  return readdirSync(baseDir).filter(name => name.endsWith('.md')).map(name => join(baseDir, name))
+}
+
+const tools = [
+  {
+    name: 'query_documents',
+    description: 'Search the folder this server was started for.',
+    inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+  },
+  { name: 'sync_start', description: 'Reconcile the index with the folder on disk.', inputSchema: { type: 'object', properties: {} } },
+  {
+    name: 'sync_status',
+    description: 'Report a sync job.',
+    inputSchema: { type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId'] },
+  },
+]
+
+/** One tool's result, shaped as the real server reports it. */
+function call(name, args) {
+  if (name === 'query_documents') {
+    const query = args.query ?? ''
+    const hits = [...indexed]
+      .filter((file) => { try { return readFileSync(file, 'utf8').includes(query) } catch { return false } })
+      .map(file => ({ filePath: file, chunkIndex: 0 }))
+    const structuredContent = { baseDir, hits }
+    return { structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }] }
+  }
+  if (name === 'sync_start') {
+    const jobId = `job-${++jobsStarted}`
+    jobs.set(jobId, { state: 'running', total: files().length })
+    // Reconcile asynchronously and report the job settled, as the real server does.
+    setTimeout(() => {
+      for (const file of files()) indexed.add(file)
+      jobs.set(jobId, { state: 'succeeded', total: indexed.size })
+    }, 20)
+    return { structuredContent: { jobId }, content: [{ type: 'text', text: JSON.stringify({ jobId }) }] }
+  }
+  const job = jobs.get(args.jobId ?? '') ?? { state: 'failed', total: 0 }
+  return { structuredContent: job, content: [{ type: 'text', text: JSON.stringify(job) }] }
+}
+
+/** Answer one JSON-RPC request; a notification gets no reply. */
+function answer(message) {
+  if (message.id === undefined) return
+  const reply = (result) => { process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result })}\n`) }
+  switch (message.method) {
+    case 'initialize':
+      reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'local-knowledge-fixture', version: '1.0.0' } })
+      return
+    case 'tools/list':
+      reply({ tools })
+      return
+    case 'tools/call': {
+      const params = message.params
+      const result = call(params?.name ?? '', params?.arguments ?? {})
+      reply({ ...result, isError: false })
+      return
+    }
+    default:
+      process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'method not found' } })}\n`)
+  }
+}
+
+let buffered = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buffered += chunk
+  let newline = buffered.indexOf('\n')
+  while (newline >= 0) {
+    const line = buffered.slice(0, newline).trim()
+    buffered = buffered.slice(newline + 1)
+    if (line !== '') answer(JSON.parse(line))
+    newline = buffered.indexOf('\n')
+  }
+})

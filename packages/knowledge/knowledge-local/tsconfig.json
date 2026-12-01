@@ -9,16 +9,25 @@
   ],
   "references": [
     {
+      "path": "../../core/scope"
+    },
+    {
+      "path": "../../llm/llm"
+    },
+    {
+      "path": "../../mcp/mcp-client"
+    },
+    {
+      "path": "../../util/brand"
+    },
+    {
+      "path": "../../util/values"
+    },
+    {
       "path": "../../../vendor/cordis"
     },
     {
-      "path": "../../util/home-paths"
-    },
-    {
       "path": "../../account/buddy-account"
-    },
-    {
-      "path": "../../mcp/mcp-manager"
     },
     {
       "path": "../../core/system-prompt"
@@ -27,7 +36,13 @@
       "path": "../../core/tools"
     },
     {
+      "path": "../../mcp/mcp-manager"
+    },
+    {
       "path": "../../session/working-directory"
+    },
+    {
+      "path": "../../util/home-paths"
     }
   ]
 }

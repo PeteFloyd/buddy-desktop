@@ -14,12 +14,19 @@
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import type {} from '@deepseek-ai/dsh-buddy-account'
+import type {} from '@deepseek-ai/dsh-mcp-client'
 import type {} from '@deepseek-ai/dsh-mcp-manager'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-system-prompt'
+import * as McpClient from '@deepseek-ai/dsh-mcp-client'
+import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { JsonValue as JsonLike } from '@deepseek-ai/dsh-util-values'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { KnowledgePreparer, prepared, type PrepareState } from './prepare.ts'
 
@@ -36,7 +43,13 @@ export const FIRST_USE_TOOL = 'prepare_personal_documents'
  * Services this plugin reads. Cordis refuses an undeclared access, so every
  * service the mount touches is declared here and waited for before `apply`.
  */
-export const inject = ['buddyAccount', 'mcpManager', 'sessions', 'systemPrompt', 'tools', 'workingDirectory']
+export const inject = ['buddyAccount', 'sessions', 'systemPrompt', 'tools', 'workingDirectory']
+
+/** How long a first-use sync may run before it is reported as unfinished. */
+export const SYNC_TIMEOUT_MS = 10 * 60 * 1000
+
+/** How often an unfinished sync job is polled. */
+export const SYNC_POLL_MS = 500
 
 /** Pinned plugin version. Upgrading is a reviewed change, not a floating range. */
 export const PLUGIN_VERSION = '0.23.3'
@@ -184,27 +197,46 @@ export async function apply(
   }
   /** The subset of a Session the directory service reads. */
   type SessionLike = { readonly id: string }
-  let documentsRoot = folderOf()
+  const documentsRoot = folderOf()
   if (documentsRoot === '') return undefined
 
   /**
-   * The mounted server, together with the identity AND folder it was prepared
-   * for: a different folder needs its own index even for the same employee.
+   * One mounted server per requesting Agent, together with the identity and
+   * folder it was prepared for. Each Session therefore reads only its own
+   * folder's index: A and B open at once never answer from each other, and
+   * returning to A resumes A's own mount instead of B's.
    */
-  let mounted: { accountId: string; folder: string; dispose: () => void } | undefined
+  const mounts = new Map<Agent, { accountId: string; folder: string; scope: Scope; ready: Promise<void> }>()
   /**
-   * Bumped by every scope change and by disposal. A mount that suspends (the
-   * first-use download can take minutes) must observe the current epoch before
-   * publishing, so a sign-out during preparation cannot still mount the old
-   * employee's server afterwards.
+   * The lifecycle generation: bumped when the identity changes or the plugin
+   * is disposed, never by one Session's own withdrawal. A mount that suspends
+   * (the first-use download can take minutes) checks it before publishing, so
+   * a sign-out during preparation cannot mount the old employee's server.
    */
   let epoch = 0
+  /**
+   * Per-Session generations. Withdrawing one Session bumps only its own, so a
+   * concurrent first use in another Session cannot cancel this one's pending
+   * mount — and returning to a folder still starts a fresh mount.
+   */
+  const agentEpochs = new WeakMap<Agent, number>()
+  const epochOf = (agent: Agent): number => agentEpochs.get(agent) ?? 0
   let disposed = false
-  const withdraw = (): void => {
-    epoch++
-    const current = mounted
-    mounted = undefined
-    current?.dispose()
+  /** Withdraw every mount, or only those of one Agent. */
+  const withdraw = (agent?: Agent): void => {
+    if (agent === undefined) {
+      epoch++
+      for (const [owner, current] of mounts) {
+        mounts.delete(owner)
+        void current.scope.dispose()
+      }
+      return
+    }
+    agentEpochs.set(agent, epochOf(agent) + 1)
+    const current = mounts.get(agent)
+    if (current === undefined) return
+    mounts.delete(agent)
+    void current.scope.dispose()
   }
 
   /**
@@ -267,12 +299,17 @@ export async function apply(
    * Mount the server for one (employee, folder) scope. Preparation happens here,
    * on first use, and never at sign-in: a normal conversation downloads nothing.
    */
-  const scope = async (accountId: string): Promise<void> => {
-    if (mounted?.accountId === accountId && mounted.folder === documentsRoot) return
-    withdraw()
+  const scope = async (agent: Agent, accountId: string, folder: string): Promise<void> => {
+    const existing = mounts.get(agent)
+    if (existing?.accountId === accountId && existing.folder === folder) {
+      await existing.ready
+      return
+    }
+    withdraw(agent)
     if (accountId === '' || disposed) return
     const mine = epoch
-    const paths = resolveKnowledgePaths(resolved, documentsRoot, accountId)
+    const myAgentEpoch = epochOf(agent)
+    const paths = resolveKnowledgePaths(resolved, folder, accountId)
     await mkdir(paths.database, { recursive: true })
     await mkdir(paths.modelCache, { recursive: true })
     if (!await prepared(paths.entry)) {
@@ -285,9 +322,90 @@ export async function apply(
     }
     // The identity may have changed, or the plugin been disposed, while the
     // preparation ran: then this one may never be published.
-    if (disposed || epoch !== mine) return
-    const dispose = ctx.mcpManager.register(SERVER_NAME, knowledgeServerEntry(resolved, paths, documentsRoot))
-    mounted = { accountId, folder: documentsRoot, dispose }
+    if (disposed || epoch !== mine || epochOf(agent) !== myAgentEpoch) return
+    // The server mounts under the requesting Agent's own scope, so its tools
+    // and its index belong to that Session and end with it. Activation awaits
+    // the initial connection and tool sync, so the caller's first search never
+    // runs against a server that is still connecting.
+    const scoped = createScope(ctx, agent)
+    const ready = (async () => {
+      try {
+        const entry = knowledgeServerEntry(resolved, paths, folder)
+        await scoped.ctx.plugin(McpClient, McpClient.Config({
+          ...entry,
+          serverName: SERVER_NAME,
+          // A Session's first search must not run against a half-open server.
+          failOnStartupError: true,
+        }))
+      } catch (error) {
+        await scoped.dispose()
+        throw error
+      }
+    })()
+    mounts.set(agent, { accountId, folder, scope: scoped, ready })
+    try {
+      await ready
+    } catch (error) {
+      mounts.delete(agent)
+      throw error
+    }
+  }
+
+  /**
+   * Drive the pinned server's own index sync for one Session and wait for the
+   * job. Ingestion belongs to the server; this only asks it to reconcile the
+   * folder the employee opened, so the first question finds the files already
+   * there instead of an empty index.
+   * @param agent - Session whose scoped server should reconcile its folder.
+   * @param signal - caller cancellation; a cancelled wait leaves the job to finish.
+   * @returns undefined when the folder is in sync, else why it is not.
+   */
+  const syncNow = async (agent: Agent, signal: AbortSignal): Promise<string | undefined> => {
+    // The server publishes its tools on demand: load the two this owns first,
+    // so the calls below resolve in this Session's own scope.
+    const loader = `mcp__${SERVER_NAME}__load_tools`
+    if (ctx.tools.get(loader, agent) !== undefined) {
+      await ctx.tools.execute({
+        agent,
+        signal,
+        calls: [{
+          type: 'tool-call',
+          id: brandString<ToolCallId>('knowledge-load'),
+          name: loader,
+          arguments: JSON.stringify({ tools: ['sync_start', 'sync_status'] }),
+        }],
+      })
+    }
+    const call = async (rawName: string, args: Record<string, unknown>): Promise<JsonLike> => {
+      const batch = await ctx.tools.execute({
+        agent,
+        signal,
+        calls: [{ type: 'tool-call', id: brandString<ToolCallId>(`knowledge-${rawName}`), name: `mcp__${SERVER_NAME}__${rawName}`, arguments: JSON.stringify(args) }],
+      })
+      const result = batch.results[0]?.result
+      if (result === undefined || result.isError) {
+        throw new Error(result?.error?.message ?? `${rawName} did not run`)
+      }
+      return (result as { value?: JsonLike }).value ?? null
+    }
+    // `sync_start` returns the job identifier; `sync_status` reports its state.
+    const started = await call('sync_start', {})
+    const jobId = typeof started === 'object' && started !== null && 'structuredContent' in started
+      ? (started.structuredContent as { jobId?: unknown } | undefined)?.jobId
+      : undefined
+    if (typeof jobId !== 'string') return 'sync_start returned no job'
+    const deadline = Date.now() + SYNC_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      signal.throwIfAborted()
+      const status = await call('sync_status', { jobId })
+      const job = typeof status === 'object' && status !== null && 'structuredContent' in status
+        ? status.structuredContent as { state?: unknown; error?: unknown } | undefined
+        : undefined
+      if (job?.state === 'succeeded') return undefined
+      if (job?.state === 'failed') return typeof job.error === 'string' ? job.error : 'sync failed'
+      await new Promise((resolve) => { setTimeout(resolve, SYNC_POLL_MS) })
+    }
+    return '同步超时'
   }
 
   const identityOf = async (): Promise<string> => {
@@ -352,11 +470,12 @@ export async function apply(
       const account = await identityOf()
       if (account === '') return '请先登录山桥账号后再使用个人资料。'
       activeAccount = account
-      const next = folderOf(exec.agent?.session as SessionLike | undefined)
+      const agent = exec.agent
+      if (agent === undefined) return '尚未打开任何文件夹，无法检索个人资料。'
+      const next = folderOf(agent.session as SessionLike)
       if (next === '') return '尚未打开任何文件夹，无法检索个人资料。'
-      if (next !== documentsRoot) documentsRoot = next
       try {
-        await scope(account)
+        await scope(agent, account, next)
       } catch (error) {
         // Only an identity change can cancel a preparation; a failure on the
         // same account is reported and retried on the next call.
@@ -367,23 +486,29 @@ export async function apply(
         }
         return `个人资料首次准备失败（${state.status === 'failed' ? state.reason : 'unknown'}），请检查网络后重试。`
       }
-      if (mounted === undefined) return '个人资料尚未就绪，请重试。'
-      return '个人资料已就绪，可继续检索或同步。'
+      if (!mounts.has(agent)) return '个人资料尚未就绪，请重试。'
+      // The first question must already see the folder's files. The server owns
+      // ingestion, so this drives its own `sync_start` and waits for the job
+      // instead of asking the employee to trigger one.
+      const synced = await syncNow(agent, exec.signal)
+      return synced === undefined
+        ? '个人资料已就绪，可继续检索或同步。'
+        : `个人资料已就绪；首次同步未完成（${synced}）。`
     },
   })), 'knowledge-local: first use')
 
-  // Moving the session to another project re-scopes an existing mount; it never
-  // begins one, so a project switch alone still downloads nothing.
+  // Moving a Session to another project re-scopes only that Session's mount; it
+  // never begins one, so a project switch alone still downloads nothing.
   if (resolved.documentsRoot.trim() === '') {
     ctx.effect(() => {
       // A Session event, not a Cordis event: the header records the move.
       const off = ctx.on('session/event', (session: SessionLike, event: { type?: string }) => {
         if (disposed || event.type !== 'workspace-root/change') return
-        if (mounted === undefined) return
+        const agent = ctx.get('agents')?.get(session.id as never)
+        if (agent === undefined || !mounts.has(agent)) return
         const next = folderOf(session)
-        if (next === '' || next === documentsRoot) return
-        documentsRoot = next
-        if (activeAccount !== '') void scope(activeAccount).catch(() => undefined)
+        if (next === '' || next === mounts.get(agent)?.folder) return
+        if (activeAccount !== '') void scope(agent, activeAccount, next).catch(() => undefined)
       })
       return () => { off() }
     }, 'knowledge-local: follow workspace moves')
