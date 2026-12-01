@@ -309,6 +309,30 @@ public static class ValidationKnownFolders {
             Write-Evidence 'installer.json' @{ source_run_id = $input.run_id; name = $executables[0].Name; bytes = $executables[0].Length; sha256 = $hash; authenticode_status = [string](Get-AuthenticodeSignature -LiteralPath $installer).Status; windows_execution = 'running'; build_performed = $false }
         }
         if ($null -ne $installer) {
+            foreach ($theme in @('light', 'dark')) {
+                Invoke-Stage ("installer-theme-" + $theme) {
+                    Add-Type -AssemblyName System.Drawing
+                    Add-Type -AssemblyName System.Windows.Forms
+                    $preview = Start-Process -FilePath $installer -ArgumentList ("/THEME=" + $theme + " /D=" + (Join-Path $root ("preview-" + $theme))) -PassThru
+                    try {
+                        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+                        do {
+                            Start-Sleep -Milliseconds 200
+                            $preview.Refresh()
+                        } while (-not $preview.HasExited -and $preview.MainWindowHandle -eq 0 -and [DateTime]::UtcNow -lt $deadline)
+                        if ($preview.HasExited -or $preview.MainWindowHandle -eq 0) { throw 'Installer wizard window did not appear.' }
+                        if ($preview.MainWindowTitle -notmatch '山桥AI平台') { throw 'Installer wizard title is missing the product name.' }
+                        $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+                        $bitmap = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+                        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+                        try {
+                            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+                            $bitmap.Save((Join-Path $evidence ("installer-" + $theme + ".png")), [System.Drawing.Imaging.ImageFormat]::Png)
+                        } finally { $graphics.Dispose(); $bitmap.Dispose() }
+                        Write-Evidence ("installer-" + $theme + ".json") @{ title = $preview.MainWindowTitle; theme = $theme; pid = $preview.Id }
+                    } finally { Stop-Tree $preview; $preview.Dispose() }
+                }
+            }
             Invoke-Stage 'install' {
                 $script:installAttempted = $true
                 # NSIS requires /D last, without quotes, including when the directory has spaces.
