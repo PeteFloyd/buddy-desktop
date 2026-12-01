@@ -45,6 +45,9 @@ export const FIRST_USE_TOOL = 'prepare_personal_documents'
  * Services this plugin reads. Cordis refuses an undeclared access, so every
  * service the mount touches is declared here and waited for before `apply`.
  */
+/** Cordis plugin name, as the profile row and diagnostics report it. */
+export const name = 'knowledge-local'
+
 export const inject = ['buddyAccount', 'sessions', 'systemPrompt', 'tools', 'workingDirectory']
 
 /** How long a first-use sync may run before it is reported as unfinished. */
