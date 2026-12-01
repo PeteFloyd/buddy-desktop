@@ -55,6 +55,11 @@ function Preserved($Files) {
 function Registration([string]$Directory) {
     return @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Where-Object { $_.GetValue('InstallLocation') -and ([string]$_.GetValue('InstallLocation')).TrimEnd('\') -eq $Directory })
 }
+function Installed-Identity([string]$Directory) {
+    $json = & node (Join-Path $PSScriptRoot 'identity.mjs') (Join-Path $Directory 'resources\app.asar')
+    Check ($LASTEXITCODE -eq 0) 'Could not read installed application identity.'
+    return $json | ConvertFrom-Json
+}
 $oldDshHome = $env:DSH_HOME
 $oldShanqiaoHome = $env:SHANQIAO_HOME
 $legacyDirectory = Join-Path $root 'legacy-installed'
@@ -92,7 +97,9 @@ try {
             Write-Marker $localePatch "- id: locale`n  config:`n    preference: en`n"
             Run-Installer $previous ("/S /D=" + $directory)
             $exe = Join-Path $directory '山桥AI平台.exe'
-            $oldVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+            $previousIdentity = Installed-Identity $directory
+            $oldVersion = $previousIdentity.version
+            $row.previousIdentity = $previousIdentity
             Boot $exe 19302 ("previous-" + $mode) 'en'
             # Distinct post-upgrade language proves the final executable reads this home,
             # rather than seeing a directory left by the previous version or its locale cache.
@@ -104,8 +111,12 @@ try {
             $files += $profilePatch
             $baseline = Snapshot $files
             Run-Installer $final ("/S /D=" + $directory)
-            $newVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
-            Check ($newVersion -ne $oldVersion) 'Cross-version upgrade must change installed ProductVersion.'
+            $finalIdentity = Installed-Identity $directory
+            $newVersion = $finalIdentity.version
+            $row.finalIdentity = $finalIdentity
+            Check ($newVersion -ne $oldVersion) 'Cross-version upgrade must change installed application version.'
+            Check ($finalIdentity.archiveSha256 -ne $previousIdentity.archiveSha256) 'Upgrade did not replace the installed application payload.'
+            Check ([IO.Path]::GetFileName($final).Contains('-' + $newVersion + '-win-x64-unsigned.exe')) 'Installed application version differs from the final installer.'
             Check (@(Registration $directory).Count -eq 1) 'Upgrade did not preserve a unique installation record.'
             Preserved $baseline
             Preserved $legacyBaseline
