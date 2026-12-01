@@ -24,12 +24,13 @@ const report = {
   status: 'running',
   entry: 'Installed Chinese EXE; unmodified Electron main and desktop profile; Playwright CDP renderer',
   substitutes: ['Company IdP HTTP server', 'HQ HTTP server', 'OpenAI-compatible model HTTP server'],
-  gaps: ['真实公司SSO/HQ/模型由负责人另验', '同一EXE覆盖安装不等于跨版本升级，另见生命周期工作流', '本工作流只验证旧配置/项目标记，真实旧DSH共存另见生命周期工作流', '未覆盖自定义索引父目录', 'Midscene/Stagehand未配置，本轮使用Playwright和Windows UIAutomation'],
+  gaps: ['真实公司SSO/HQ/模型由负责人另验', '同一EXE覆盖安装不等于跨版本升级，另见生命周期工作流', '本工作流只验证旧配置/项目标记，真实旧DSH共存另见生命周期工作流', 'Midscene/Stagehand未配置，本轮使用Playwright和Windows UIAutomation'],
   cases: [],
 }
 let gateway, child, browser, page, launchNumber = 0
 let offline = false
 let sessionA
+let sessionB
 let processWatch
 const processHistory = join(evidence, 'installed-process-history.jsonl')
 const ruleName = `BuddyValidation-${process.pid}`
@@ -244,8 +245,7 @@ async function localCitation(name, expected) {
   await poll(async () => (await page.locator('[data-textpreview-content]').last().innerText()).includes(expected), 120_000)
   return { filename: name, previewPath: await preview.innerText(), nativeOpen: false, internalPreview: true }
 }
-async function indexDirectories() {
-  const path = join(home, 'state', 'knowledge-local', 'index')
+async function indexDirectories(path = join(home, 'state', 'knowledge-local', 'index')) {
   if (!existsSync(path)) return []
   return (await readdir(path, { withFileTypes: true })).filter(d => d.isDirectory()).map(d => d.name)
 }
@@ -400,6 +400,8 @@ try {
     assert.ok(content.includes('B-DOCX-701') && content.includes('B-PDF-802'), content)
     assert.ok(!content.includes('A-DOCX-') && !content.includes('A-PDF-'), content)
     assert.equal((await indexDirectories()).length, 2)
+    sessionB = await page.locator('[data-row-key^="session:"][aria-selected="true"]').getAttribute('data-row-key')
+    assert.ok(sessionB, 'No selected real session in folder B')
   }, ['personal-sync-edited-docx'])
   await scenario('personal-return-folder-a', async () => {
     await page.locator(`[data-row-key="${sessionA}"]`).click()
@@ -433,6 +435,29 @@ try {
     assert.equal(after.length, before.length + 1)
     return { before, after, meaning: 'same folder remains readable, distinct employee index; OS file permissions unchanged' }
   }, ['personal-return-folder-a'])
+  await scenario('personal-custom-index-isolation', async () => {
+    const defaultBefore = await indexDirectories()
+    const custom = join(root, 'custom-personal-index')
+    await stop()
+    // Exercise the existing supported configuration; document parsing and index construction stay in the plugin.
+    await appendFile(join(home, 'cordis.patch.yml'), `\n- id: knowledge-local\n  config:\n    documentsRoot: ''\n    databaseRoot: ${JSON.stringify(custom)}\n    nodeExecutable: !!js process.env.DSH_DESKTOP_NODE_EXECUTABLE ?? ''\n`)
+    await start(); page = await findPage('[data-signed-out="false"]')
+    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    const first = await ask('personal-custom-a', '查询当前甲目录个人资料编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
+    assert.ok(queryContent(first).includes('A-DOCX-902') && !queryContent(first).includes('B-DOCX-'))
+    assert.equal((await indexDirectories(custom)).length, 1)
+    await page.locator(`[data-row-key="${sessionB}"]`).click()
+    const second = await ask('personal-custom-b', '查询当前乙目录个人资料编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
+    assert.ok(queryContent(second).includes('B-DOCX-701') && !queryContent(second).includes('A-DOCX-'))
+    assert.equal((await indexDirectories(custom)).length, 2)
+    await signOut(); await passwordLogin(gateway.users[0])
+    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    const third = await ask('personal-custom-employee-a', '查询此员工的甲目录个人资料编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
+    assert.ok(queryContent(third).includes('A-DOCX-902') && !queryContent(third).includes('B-DOCX-'))
+    assert.equal((await indexDirectories(custom)).length, 3)
+    assert.deepEqual(await indexDirectories(), defaultBefore)
+    return { configuredParent: custom, scopeDirectories: await indexDirectories(custom), defaultIndexesPreserved: true, employeeAndFolderIsolation: true }
+  }, ['personal-employee-isolation', 'personal-folder-isolation'])
 } catch (error) {
   report.cases.push({ id: 'runner', status: 'failed', error: redact(error.stack) })
 } finally {
