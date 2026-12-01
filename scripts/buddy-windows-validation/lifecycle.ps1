@@ -30,10 +30,10 @@ function Stop-Owned([string]$Directory) {
         }
     }
 }
-function Boot([string]$Executable, [int]$Port, [string]$Name) {
+function Boot([string]$Executable, [int]$Port, [string]$Name, [string]$Language = '') {
     $process = Start-Process -FilePath $Executable -ArgumentList ("--remote-debugging-port=" + $Port + " --remote-debugging-address=127.0.0.1") -PassThru
     try {
-        & node (Join-Path $PSScriptRoot 'ready.mjs') $Port (Join-Path $evidence ($Name + '.json'))
+        & node (Join-Path $PSScriptRoot 'ready.mjs') $Port (Join-Path $evidence ($Name + '.json')) $Language
         Check ($LASTEXITCODE -eq 0) ("No ready welcome or workspace for " + $Name)
         $process.Refresh()
         Check (-not $process.HasExited) ("Desktop exited during " + $Name)
@@ -88,11 +88,17 @@ try {
             Check (-not (Test-Path -LiteralPath $profileHome)) ("Expected fresh test-owned home: " + $profileHome)
             $marker = Join-Path $profileHome 'upgrade-preservation.marker'
             Write-Marker $marker ("preserve " + $mode)
+            $localePatch = Join-Path $profileHome 'cordis.patch.yml'
+            Write-Marker $localePatch "- id: locale`n  config:`n    preference: en`n"
             Run-Installer $previous ("/S /D=" + $directory)
             $exe = Join-Path $directory '山桥AI平台.exe'
             $oldVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
-            Boot $exe 19302 ("previous-" + $mode)
-            $files = @($marker, $legacyMarker, $projectMarker)
+            Boot $exe 19302 ("previous-" + $mode) 'en'
+            # Distinct post-upgrade language proves the final executable reads this home,
+            # rather than seeing a directory left by the previous version or its locale cache.
+            $finalLanguage = switch ($mode) { 'default' { 'ja' } 'relative' { 'de' } 'absolute' { 'fr' } }
+            Write-Marker $localePatch ("- id: locale`n  config:`n    preference: " + $finalLanguage + "`n")
+            $files = @($marker, $legacyMarker, $projectMarker, $localePatch)
             $profilePatch = Join-Path $profileHome 'profiles\desktop\cordis.patch.yml'
             Check (Test-Path -LiteralPath $profilePatch) 'Previous desktop did not load the expected home.'
             $files += $profilePatch
@@ -103,7 +109,7 @@ try {
             Check (@(Registration $directory).Count -eq 1) 'Upgrade did not preserve a unique installation record.'
             Preserved $baseline
             Preserved $legacyBaseline
-            Boot $exe 19303 ("final-" + $mode)
+            Boot $exe 19303 ("final-" + $mode) $finalLanguage
             Check (Test-Path -LiteralPath (Join-Path $profileHome 'profiles\desktop')) 'Final desktop did not use the expected data root.'
             $uninstaller = @(Get-ChildItem -LiteralPath $directory -Filter 'Uninstall *.exe' -File)
             Check ($uninstaller.Count -eq 1) 'Missing unique uninstaller.'

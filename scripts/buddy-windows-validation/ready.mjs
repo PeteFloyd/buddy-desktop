@@ -2,7 +2,7 @@
 import { writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
-const [port, output] = process.argv.slice(2)
+const [port, output, expectedLanguage] = process.argv.slice(2)
 if (!/^\d{4,5}$/.test(port ?? '') || !output) throw new Error('Expected CDP port and evidence path')
 const deadline = Date.now() + 90_000
 let observed = []
@@ -20,6 +20,7 @@ async function inspect(target) {
           expression: `JSON.stringify({
             url: location.origin + location.pathname,
             title: document.title,
+            language: document.documentElement.lang,
             surface: ['#sso-login-button', '#login-button', '[data-signed-out="false"]'].find(selector => {
               const element = document.querySelector(selector);
               return element && element.checkVisibility({ opacityProperty: true, visibilityProperty: true });
@@ -49,8 +50,8 @@ while (Date.now() < deadline) {
       if (target.type !== 'page' || !target.webSocketDebuggerUrl || /^(about:|chrome-error:)/.test(target.url)) continue
       const view = await inspect(target)
       observed.push(view)
-      if (view.surface) {
-        await writeFile(output, JSON.stringify({ ready: true, surface: view.surface, pages: observed }, null, 2))
+      if (view.surface && (!expectedLanguage || view.language === expectedLanguage)) {
+        await writeFile(output, JSON.stringify({ ready: true, surface: view.surface, expectedLanguage, pages: observed }, null, 2))
         process.exit(0)
       }
     }
@@ -59,5 +60,5 @@ while (Date.now() < deadline) {
   }
   await delay(250)
 }
-await writeFile(output, JSON.stringify({ ready: false, pages: observed }, null, 2))
+await writeFile(output, JSON.stringify({ ready: false, expectedLanguage, pages: observed }, null, 2))
 throw new Error('Installed desktop never exposed a visible login or signed-in workspace')
