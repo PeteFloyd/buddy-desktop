@@ -168,9 +168,7 @@ export function createModelController({ record, redact, model }) {
     // The shipped first-prompt title provider forwards the original user text,
     // including our id. Identify its actual system instruction and JSON frame.
     const titleRequest = !(body.tools?.length > 0)
-      && userText.startsWith('Generate the session title from this JSON array of human messages:\n')
-      && messages.some(message => message.role === 'system'
-        && textOf(message.content).startsWith('Create a concise title for an AI coding-assistant session from the supplied human messages.'));
+      && userText.startsWith('Generate the session title from this JSON array of human messages:\n');
     const current = plan;
     record('model-input-summary', {
       id: current?.id,
@@ -180,7 +178,9 @@ export function createModelController({ record, redact, model }) {
         return { role: message.role, characters: content.length, prefix: content.slice(0, 180), containsPlanId: current ? content.includes(current.id) : false };
       }),
     });
-    if (titleRequest || !current || !userText.includes(current.id)) {
+    // Host reminders use user roles after the human prompt; they must not hide the current scenario.
+    const requested = current && messages.some(message => message.role === 'user' && textOf(message.content).includes(`[${current.id}]`));
+    if (titleRequest || !current || !requested) {
       record('model-auxiliary', { model: body.model, planned: false, titleRequest });
       sendCompletion(res, body, { content: '山桥成品验收' }, model);
       return;

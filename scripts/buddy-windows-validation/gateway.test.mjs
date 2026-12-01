@@ -211,8 +211,15 @@ test('original gateway and controlled external protocols (not Electron acceptanc
       assert.equal(title.calls.length, 0);
       assert.equal(control.snapshot().plan.status, 'pending');
       assert.deepEqual(control.snapshot().plan.results, []);
+      const legacyTitle = await chat(titleMessages(id).filter(message => message.role !== 'system'));
+      assert.equal(legacyTitle.calls.length, 0);
+      assert.equal(control.snapshot().plan.status, 'pending');
       if (!steps.length) {
-        const answer = await chat([{ role: 'user', content: `[${id}] 你好` }], [], false);
+        const answer = await chat([
+          { role: 'user', content: `[${id}] 你好` },
+          { role: 'user', content: '<system-reminder>Current working directory and tools.</system-reminder>' },
+          { role: 'user', content: 'Time sampled while preparing turn 1.' },
+        ], [], false);
         assert.equal(answer.choices[0].finish_reason, 'stop');
         assert.ok(answer.choices[0].message.content.includes(`[${id}]`));
         assert.equal(control.snapshot().plan.completed, true);
