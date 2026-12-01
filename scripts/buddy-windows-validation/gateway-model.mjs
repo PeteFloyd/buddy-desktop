@@ -172,6 +172,14 @@ export function createModelController({ record, redact, model }) {
       && messages.some(message => message.role === 'system'
         && textOf(message.content).startsWith('Create a concise title for an AI coding-assistant session from the supplied human messages.'));
     const current = plan;
+    record('model-input-summary', {
+      id: current?.id,
+      toolCount: body.tools?.length ?? 0,
+      messages: messages.map(message => {
+        const content = textOf(message.content);
+        return { role: message.role, characters: content.length, prefix: content.slice(0, 180), containsPlanId: current ? content.includes(current.id) : false };
+      }),
+    });
     if (titleRequest || !current || !userText.includes(current.id)) {
       record('model-auxiliary', { model: body.model, planned: false, titleRequest });
       sendCompletion(res, body, { content: '山桥成品验收' }, model);
