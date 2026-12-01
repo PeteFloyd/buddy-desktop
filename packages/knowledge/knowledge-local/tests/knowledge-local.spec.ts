@@ -113,7 +113,7 @@ describe('Cordis loading', () => {
     await ctx.plugin(FakeManager)
     try {
       // Import the whole module so its `inject` reaches Cordis with `apply`.
-      await ctx.plugin(KnowledgeLocal as never, { documentsRoot: '' })
+      await ctx.plugin(KnowledgeLocal, KnowledgeLocal.Config({ documentsRoot: '' }))
       // Activation succeeded: the undeclared-access failure is gone, and the
       // plugin published exactly the tool a first use needs.
       expect(ctx.get('tools')!.get(FIRST_USE_TOOL, undefined)).toBeDefined()
@@ -174,7 +174,7 @@ describe('folder selection', () => {
       },
       systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
       effect: (factory: () => () => void) => { factory(); return () => {} },
-      tools: { register: (definition: { name: string }) => { tools.set(definition.name, definition); return () => {} } },
+      tools: { register: (definition: { name: string }) => { tools.set(definition.name, definition as never); return () => {} } },
       plugin: () => { scopes += 1; return { dispose: async () => {} } },
       on: () => () => {},
     }

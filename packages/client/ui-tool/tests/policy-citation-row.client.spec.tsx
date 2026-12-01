@@ -9,7 +9,7 @@ import type { ToolResultNode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { afterEach, describe, expect, it } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
-import { PolicyCitationRow, searchMetaOf } from '../src/client/tool/toolviews/policy-citation-row.tsx'
+import { PolicyCitationRow, searchMetaOf, type PolicyCitationRowProps } from '../src/client/tool/toolviews/policy-citation-row.tsx'
 
 afterEach(cleanup)
 
@@ -51,9 +51,9 @@ function remote(answer: (doc: string, chunk: string) => { ok: boolean; content?:
   }
 }
 
-const props = (block: ToolResultNode, source?: never) => ({
-  toolName: 'search_policy', block: block as never, sessionId: SID, policySource: source,
-}) as never
+const props = (block: ToolResultNode, source?: unknown) => ({
+  toolName: 'search_policy', block, sessionId: SID, policySource: source,
+}) as PolicyCitationRowProps
 
 describe('policy citation card', () => {
   it('lists each match with its file name and pages', () => {

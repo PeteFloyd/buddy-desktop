@@ -45,7 +45,7 @@ interface Harness {
 function harness(port: number): Harness {
   const state: Harness = {
     results: [], opened: [], cancelled: [], completed: [], attempts: [],
-    startFailure: { current: undefined },
+    startFailure: {},
     address: { current: { host: '127.0.0.1', port, path: '/callback' } },
     deps: undefined as never,
   }

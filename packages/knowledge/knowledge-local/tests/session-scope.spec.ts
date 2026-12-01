@@ -12,6 +12,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as KnowledgeLocal from '../src/index.ts'
@@ -24,6 +26,24 @@ function hitsOf(result: unknown): Array<{ filePath: string }> {
   if (typeof text !== 'string') return []
   const parsed: unknown = JSON.parse(text)
   return Array.isArray(parsed) ? parsed as Array<{ filePath: string }> : []
+}
+
+/**
+ * Run the first-use tool the way the model does, through the registry, so a
+ * test exercises the same policy pipeline as production.
+ * @param ctx - owning test context; its `tools` service is the real registry.
+ * @param agent - Session asking.
+ * @returns the tool's canonical string value.
+ */
+async function firstUse(ctx: Context, agent: Agent): Promise<string> {
+  const batch = await ctx.tools.execute({
+    agent,
+    signal: new AbortController().signal,
+    calls: [{ type: 'tool-call', id: brandString<ToolCallId>('first'), name: FIRST_USE_TOOL, arguments: '{}' }],
+  })
+  const result = batch.results[0]?.result
+  if (result === undefined || result.isError) throw new Error(result?.error?.message ?? 'first use did not run')
+  return result.value as string
 }
 
 const cleanups: Array<() => Promise<void>> = []
@@ -79,7 +99,7 @@ describe('per-Session document scope', () => {
     await ctx.plugin(FakeAccount)
     // The loop must exist before Agents can be created; its handle is unused here.
     await mountAgentLoopTestHarness(ctx)
-    await ctx.plugin(KnowledgeLocal as never, {
+    await ctx.plugin(KnowledgeLocal, {
       documentsRoot: '',
       packageRoot,
       databaseRoot: join(root, 'db'),
@@ -105,9 +125,7 @@ describe('per-Session document scope', () => {
 
     // One Agent's first use starts and syncs only its own server, and awaits
     // the connection: the tools are callable as soon as it returns.
-    const prepared = await ctx.tools.get(FIRST_USE_TOOL, first)!.execute({}, {
-      callId: brandString('first-a'), name: FIRST_USE_TOOL, arguments: {}, agent: first, signal: new AbortController().signal,
-    }) as string
+    const prepared = await firstUse(ctx, first)
     expect(prepared).toContain('已就绪')
 
     // Each Session's server is its own registration, and its index is its own.
@@ -117,7 +135,7 @@ describe('per-Session document scope', () => {
         agent,
         signal: new AbortController().signal,
         calls: [{
-          type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools',
+          type: 'tool-call', id: brandString<ToolCallId>('load'), name: 'mcp__local-knowledge__load_tools',
           arguments: JSON.stringify({ tools: ['query_documents'] }),
         }],
       })
@@ -126,7 +144,7 @@ describe('per-Session document scope', () => {
       const batch = await ctx.tools.execute({
         agent,
         signal: new AbortController().signal,
-        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query }) }],
+        calls: [{ type: 'tool-call', id: brandString<ToolCallId>('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query }) }],
       })
       return hitsOf(batch.results[0]!.result)
     }
@@ -138,9 +156,7 @@ describe('per-Session document scope', () => {
     // B has not been prepared yet, so its tools are not registered anywhere.
     expect(ctx.tools.get('mcp__local-knowledge__query_documents', second)).toBeUndefined()
 
-    await ctx.tools.get(FIRST_USE_TOOL, second)!.execute({}, {
-      callId: brandString('first-b'), name: FIRST_USE_TOOL, arguments: {}, agent: second, signal: new AbortController().signal,
-    })
+    await firstUse(ctx, second)
     await load(second)
     // B answers from B, and never sees A's marker.
     expect((await ask(second, 'BETA-MARKER')).map(hit => hit.filePath)).toEqual([join(folderB, 'note.md')])
@@ -176,7 +192,7 @@ describe('per-Session document scope', () => {
     await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
     await ctx.plugin(FakeAccount)
     const harness = await mountAgentLoopTestHarness(ctx)
-    await ctx.plugin(KnowledgeLocal as never, {
+    await ctx.plugin(KnowledgeLocal, {
       documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
     })
     const a = await harness.create(brandString<SessionId>('over-a'), { provider: 'mock', model: 'mock' }, { cwd: folderA })
@@ -184,8 +200,8 @@ describe('per-Session document scope', () => {
 
     // Both first uses are in flight together, as two turns of one step would be.
     const [readyA, readyB] = await Promise.all([
-      ctx.tools.get(FIRST_USE_TOOL, a)!.execute({}, { callId: brandString('a'), name: FIRST_USE_TOOL, arguments: {}, agent: a, signal: new AbortController().signal }) as Promise<string>,
-      ctx.tools.get(FIRST_USE_TOOL, b)!.execute({}, { callId: brandString('b'), name: FIRST_USE_TOOL, arguments: {}, agent: b, signal: new AbortController().signal }) as Promise<string>,
+      firstUse(ctx, a),
+      firstUse(ctx, b),
     ])
     // Neither was silently cancelled: each reported readiness, not a retry.
     expect(readyA).toContain('已就绪')
@@ -196,12 +212,12 @@ describe('per-Session document scope', () => {
       await ctx.tools.execute({
         agent,
         signal: new AbortController().signal,
-        calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+        calls: [{ type: 'tool-call', id: brandString<ToolCallId>('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
       })
       const batch = await ctx.tools.execute({
         agent,
         signal: new AbortController().signal,
-        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query }) }],
+        calls: [{ type: 'tool-call', id: brandString<ToolCallId>('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query }) }],
       })
       return hitsOf(batch.results[0]!.result).map(hit => hit.filePath)
     }
@@ -226,17 +242,15 @@ describe('per-Session document scope', () => {
     await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
     await ctx.plugin(FakeAccount)
     const harness = await mountAgentLoopTestHarness(ctx)
-    await ctx.plugin(KnowledgeLocal as never, {
+    await ctx.plugin(KnowledgeLocal, {
       documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
     })
     const agent = await harness.create(brandString<SessionId>('wait-one'), { provider: 'mock', model: 'mock' }, { cwd: folder })
-    const firstUse = async (): Promise<string> => await ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
-      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
-    }) as string
+    const useOnce = async (): Promise<string> => firstUse(ctx, agent)
 
     // Two first uses overlap; both must report a completed sync, never an
     // early "ready" while the other is still reconciling.
-    const [one, two] = await Promise.all([firstUse(), firstUse()])
+    const [one, two] = await Promise.all([useOnce(), useOnce()])
     expect(one).toContain('已就绪')
     expect(two).toContain('已就绪')
     expect(one).not.toContain('未完成')
@@ -245,11 +259,11 @@ describe('per-Session document scope', () => {
     // Immediately afterwards the folder's file is already searchable.
     await ctx.tools.execute({
       agent, signal: new AbortController().signal,
-      calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+      calls: [{ type: 'tool-call', id: brandString<ToolCallId>('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
     })
     const batch = await ctx.tools.execute({
       agent, signal: new AbortController().signal,
-      calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'WAIT-MARKER' }) }],
+      calls: [{ type: 'tool-call', id: brandString<ToolCallId>('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'WAIT-MARKER' }) }],
     })
     expect(hitsOf(batch.results[0]!.result).map(hit => hit.filePath)).toEqual([join(folder, 'note.md')])
   }, 120_000)
@@ -278,7 +292,7 @@ describe('per-Session document scope', () => {
     await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
     await ctx.plugin(FakeAccount)
     const harness = await mountAgentLoopTestHarness(ctx)
-    await ctx.plugin(KnowledgeLocal as never, {
+    await ctx.plugin(KnowledgeLocal, {
       documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
     })
     const agent = await harness.create(brandString<SessionId>('gate-one'), { provider: 'mock', model: 'mock' }, { cwd: folder })
@@ -286,17 +300,15 @@ describe('per-Session document scope', () => {
     const call = async (name: string, args: Record<string, unknown>, signal = new AbortController().signal): Promise<unknown> => {
       const batch = await ctx.tools.execute({
         agent, signal,
-        calls: [{ type: 'tool-call', id: brandString('c'), name, arguments: JSON.stringify(args) }],
+        calls: [{ type: 'tool-call', id: brandString<ToolCallId>('c'), name, arguments: JSON.stringify(args) }],
       })
       return batch.results[0]?.result
     }
 
     // Start the first use: it mounts, then blocks inside its own sync.
-    const firstUse = ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
-      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
-    }) as Promise<string>
+    const firstUseStarted = firstUse(ctx, agent)
     let firstUseSettled = false
-    void firstUse.finally(() => { firstUseSettled = true })
+    void firstUseStarted.finally(() => { firstUseSettled = true })
 
     // The mount is live and its sync is parked at the barrier.
     await vi.waitFor(() => { expect(ctx.tools.get('mcp__local-knowledge__load_tools', agent)).toBeDefined() })
@@ -313,7 +325,7 @@ describe('per-Session document scope', () => {
     const abort = new AbortController()
     const query = ctx.tools.execute({
       agent, signal: abort.signal,
-      calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'GATE-MARKER' }) }],
+      calls: [{ type: 'tool-call', id: brandString<ToolCallId>('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'GATE-MARKER' }) }],
     })
     // The query is now provably inside the gateway, with the sync still held.
     await entered
@@ -338,7 +350,7 @@ describe('per-Session document scope', () => {
 
     // Release the held sync: the mount finishes and the first use completes.
     await writeFile(join(barrier, 'release'), '')
-    expect(await firstUse).toContain('已就绪')
+    expect(await firstUseStarted).toContain('已就绪')
   }, 120_000)
 
   it('re-scopes only the Session that moved, never the other', async () => {
@@ -360,18 +372,14 @@ describe('per-Session document scope', () => {
     await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
     await ctx.plugin(FakeAccount)
     const harness = await mountAgentLoopTestHarness(ctx)
-    await ctx.plugin(KnowledgeLocal as never, {
+    await ctx.plugin(KnowledgeLocal, {
       documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
     })
     const moving = await harness.create(brandString<SessionId>('session-move'), { provider: 'mock', model: 'mock' }, { cwd: folderA })
     const still = await harness.create(brandString<SessionId>('session-still'), { provider: 'mock', model: 'mock' }, { cwd: folderA })
 
-    await ctx.tools.get(FIRST_USE_TOOL, moving)!.execute({}, {
-      callId: brandString('m1'), name: FIRST_USE_TOOL, arguments: {}, agent: moving, signal: new AbortController().signal,
-    })
-    await ctx.tools.get(FIRST_USE_TOOL, still)!.execute({}, {
-      callId: brandString('s1'), name: FIRST_USE_TOOL, arguments: {}, agent: still, signal: new AbortController().signal,
-    })
+    await firstUse(ctx, moving)
+    await firstUse(ctx, still)
 
     // Move only `moving`; the event is dispatched and its re-scope awaited.
     await ctx.get('workingDirectory')!.set(moving, folderC)
@@ -381,12 +389,12 @@ describe('per-Session document scope', () => {
       await ctx.tools.execute({
         agent: moving,
         signal: new AbortController().signal,
-        calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+        calls: [{ type: 'tool-call', id: brandString<ToolCallId>('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
       })
       const batch = await ctx.tools.execute({
         agent: moving,
         signal: new AbortController().signal,
-        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'C-MARKER' }) }],
+        calls: [{ type: 'tool-call', id: brandString<ToolCallId>('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'C-MARKER' }) }],
       })
       const files = hitsOf(batch.results[0]!.result).map(hit => hit.filePath)
       movedNow = files.includes(join(folderC, 'note.md')) ? folderC : ''
@@ -398,12 +406,12 @@ describe('per-Session document scope', () => {
     await ctx.tools.execute({
       agent: still,
       signal: new AbortController().signal,
-      calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+      calls: [{ type: 'tool-call', id: brandString<ToolCallId>('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
     })
     const stillBatch = await ctx.tools.execute({
       agent: still,
       signal: new AbortController().signal,
-      calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'A-MARKER' }) }],
+      calls: [{ type: 'tool-call', id: brandString<ToolCallId>('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'A-MARKER' }) }],
     })
     expect(hitsOf(stillBatch.results[0]!.result).map(hit => hit.filePath)).toEqual([join(folderA, 'note.md')])
   }, 120_000)

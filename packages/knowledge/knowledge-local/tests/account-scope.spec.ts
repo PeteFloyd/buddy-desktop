@@ -14,11 +14,31 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
 import * as KnowledgeLocal from '../src/index.ts'
 import { FIRST_USE_TOOL } from '../src/index.ts'
+
+/**
+ * Run the first-use tool the way the model does, through the registry, so a
+ * test exercises the same policy pipeline as production.
+ * @param ctx - owning test context; its `tools` service is the real registry.
+ * @param agent - Session asking.
+ * @returns the tool's canonical string value.
+ */
+async function firstUse(ctx: Context, agent: Agent): Promise<string> {
+  const batch = await ctx.tools.execute({
+    agent,
+    signal: new AbortController().signal,
+    calls: [{ type: 'tool-call', id: brandString<ToolCallId>('first'), name: FIRST_USE_TOOL, arguments: '{}' }],
+  })
+  const result = batch.results[0]?.result
+  if (result === undefined || result.isError) throw new Error(result?.error?.message ?? 'first use did not run')
+  return result.value as string
+}
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -32,7 +52,7 @@ type Listener = (state: BuddyAccountState) => void
  * A scripted employee stream. Its state lives in a closure: Cordis hands
  * services out through a proxy, which breaks `#private` fields.
  */
-function fakeAccount(): { plugin: typeof Service; account: { signIn(id: string): void; signOut(): void } } {
+function fakeAccount(): { plugin: new (ctx: Context, config: unknown) => Service; account: { signIn(id: string): void; signOut(): void } } {
   const listeners = new Set<Listener>()
   let state: BuddyAccountState = { status: 'signed_out', reason: 'initial' }
   class Account extends Service {
@@ -94,8 +114,10 @@ async function host() {
   const ctx = new Context()
   cleanups.push(async () => { await ctx.fiber.dispose() })
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
-  const { plugin, account } = fakeAccount()
-  await ctx.plugin(plugin)
+  const fake = fakeAccount()
+  // The service class requires its config slot, which this fake leaves unused.
+  await ctx.plugin(fake.plugin, {})
+  const account = fake.account
   const harness = await mountAgentLoopTestHarness(ctx)
   vi.stubEnv('DSH_HOME', join(root, 'home'))
   return { ctx, account, harness, folder, root, packageRoot }
@@ -104,7 +126,7 @@ async function host() {
 describe('local knowledge account scope', () => {
   it('mounts only on first use, keyed by the signed-in employee', async () => {
     const h = await host()
-    await h.ctx.plugin(KnowledgeLocal as never, {
+    await h.ctx.plugin(KnowledgeLocal, {
       documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: process.execPath,
     })
     const agent = await h.harness.create(brandString<SessionId>('session-one'), { provider: 'mock', model: 'mock' }, { cwd: h.folder })
@@ -114,23 +136,19 @@ describe('local knowledge account scope', () => {
     // Signing in is not a use: nothing is mounted.
     expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(false)
 
-    const ready = await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
-      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
-    }) as string
+    const ready = await firstUse(h.ctx, agent)
     expect(ready).toContain('已就绪')
     expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(true)
   }, 120_000)
 
   it('withdraws a Session’s server when that employee signs out', async () => {
     const h = await host()
-    await h.ctx.plugin(KnowledgeLocal as never, {
+    await h.ctx.plugin(KnowledgeLocal, {
       documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: process.execPath,
     })
     const agent = await h.harness.create(brandString<SessionId>('session-two'), { provider: 'mock', model: 'mock' }, { cwd: h.folder })
     h.account.signIn('alice')
-    await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
-      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
-    })
+    await firstUse(h.ctx, agent)
     expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(true)
 
     // Alice signs out: her server, and the tools reading its index, must stop.
@@ -167,30 +185,24 @@ describe('local knowledge account scope', () => {
 
     const h = await host()
     const runs = async (): Promise<number> => readFile(installs, 'utf8').then(text => text.split('\n').filter(Boolean).length, () => 0)
-    await h.ctx.plugin(KnowledgeLocal as never, {
+    await h.ctx.plugin(KnowledgeLocal, {
       documentsRoot: folder, packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
     })
     const agent = await h.harness.create(brandString<SessionId>('session-prep'), { provider: 'mock', model: 'mock' }, { cwd: folder })
     h.account.signIn('alice')
 
     // The failure is named, nothing is mounted, and the tree stays absent.
-    const failed = await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
-      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
-    }) as string
+    const failed = await firstUse(h.ctx, agent)
     expect(failed).toContain('首次准备失败')
     expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(false)
     expect(await runs()).toBe(1)
 
     // The very next use retries and succeeds without a restart, then installs no more.
     await writeFile(pnpm, script(false))
-    const ready = await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
-      callId: brandString('retry'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
-    }) as string
+    const ready = await firstUse(h.ctx, agent)
     expect(ready).toContain('已就绪')
     expect(await runs()).toBe(2)
-    await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
-      callId: brandString('third'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
-    })
+    await firstUse(h.ctx, agent)
     expect(await runs()).toBe(2)
   }, 180_000)
 
@@ -199,33 +211,31 @@ describe('local knowledge account scope', () => {
     // tools denies it too. The observable proof: the folder's file is never
     // indexed, while the same file is indexed once the denial is lifted.
     const h = await host()
-    await h.ctx.plugin(KnowledgeLocal as never, {
+    await h.ctx.plugin(KnowledgeLocal, {
       documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: process.execPath,
     })
     const agent = await h.harness.create(brandString<SessionId>('session-guard'), { provider: 'mock', model: 'mock' }, { cwd: h.folder })
     h.account.signIn('alice')
 
     const lift = h.ctx.tools.guard(exec => (exec.name.includes('__sync_') ? 'denied by policy' : undefined))
-    const firstUse = async (): Promise<string> => await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
-      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
-    }) as string
+    const useOnce = async (): Promise<string> => firstUse(h.ctx, agent)
     const hits = async (): Promise<Array<{ filePath: string }>> => {
       await h.ctx.tools.execute({
         agent,
         signal: new AbortController().signal,
-        calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+        calls: [{ type: 'tool-call', id: brandString<ToolCallId>('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
       })
       const batch = await h.ctx.tools.execute({
         agent,
         signal: new AbortController().signal,
-        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'DOC-MARKER' }) }],
+        calls: [{ type: 'tool-call', id: brandString<ToolCallId>('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'DOC-MARKER' }) }],
       })
       const value = (batch.results[0]!.result as { value?: { content?: Array<{ type?: string; text?: string }> } }).value
       const text = value?.content?.find(block => block.type === 'text')?.text
       return typeof text === 'string' ? JSON.parse(text) as Array<{ filePath: string }> : []
     }
 
-    await firstUse()
+    await useOnce()
     // Denied: the mount happened but the folder's file was never indexed.
     expect(await hits()).toEqual([])
 
@@ -234,10 +244,10 @@ describe('local knowledge account scope', () => {
     // A second first use does not remount (the folder is unchanged), so sync
     // the folder explicitly as the model would after an edit.
     const loader = h.ctx.tools.get('mcp__local-knowledge__load_tools', agent)!
-    await loader.execute({ tools: ['sync_start', 'sync_status'] }, { callId: brandString('load'), name: 'load_tools', arguments: {}, agent, signal: new AbortController().signal } as never)
+    await loader.execute({ tools: ['sync_start', 'sync_status'] }, { callId: brandString<ToolCallId>('load'), name: 'load_tools', arguments: {}, agent, signal: new AbortController().signal } as never)
     const started = await h.ctx.tools.execute({
       agent, signal: new AbortController().signal,
-      calls: [{ type: 'tool-call', id: brandString('s'), name: 'mcp__local-knowledge__sync_start', arguments: '{}' }],
+      calls: [{ type: 'tool-call', id: brandString<ToolCallId>('s'), name: 'mcp__local-knowledge__sync_start', arguments: '{}' }],
     })
     expect(started.results[0]?.result.isError).not.toBe(true)
     await vi.waitFor(async () => { expect((await hits()).map(hit => hit.filePath)).toEqual([join(h.folder, 'note.md')]) })
@@ -245,13 +255,11 @@ describe('local knowledge account scope', () => {
 
   it('refuses a first use while signed out and mounts nothing', async () => {
     const h = await host()
-    await h.ctx.plugin(KnowledgeLocal as never, {
+    await h.ctx.plugin(KnowledgeLocal, {
       documentsRoot: h.folder, packageRoot: h.packageRoot, databaseRoot: '', modelCache: '', nodeExecutable: process.execPath,
     })
     const agent = await h.harness.create(brandString<SessionId>('session-out'), { provider: 'mock', model: 'mock' }, { cwd: h.folder })
-    const refused = await h.ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
-      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
-    }) as string
+    const refused = await firstUse(h.ctx, agent)
     expect(refused).toContain('请先登录')
     expect(h.ctx.tools.get('mcp__local-knowledge__load_tools', agent) !== undefined).toBe(false)
   }, 60_000)

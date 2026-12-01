@@ -76,7 +76,8 @@ export interface Config {
   nodeExecutable: string
 }
 
-const Config = Schema.object({
+/** Deployment settings; exported so a test can type `ctx.plugin(KnowledgeLocal, …)`. */
+export const Config = Schema.object({
   documentsRoot: Schema.string().default(''),
   packageRoot: Schema.string().default(''),
   databaseRoot: Schema.string().default(''),

@@ -91,7 +91,8 @@ interface PolicySourceRemote {
   }>>
 }
 
-type PolicyCitationRowProps = ToolCallViewProps & PropsLocale<'conversation'> & {
+/** Props the conversation slot hands this card; exported for its test. */
+export type PolicyCitationRowProps = ToolCallViewProps & PropsLocale<'conversation'> & {
   /** Host read-back for a clicked citation; absent when the composition has no such service. */
   readonly policySource?: PolicySourceRemote
 }

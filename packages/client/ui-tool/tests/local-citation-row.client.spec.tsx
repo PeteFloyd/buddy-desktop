@@ -10,7 +10,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
-import { localHits, LocalCitationRow } from '../src/client/tool/toolviews/local-citation-row.tsx'
+import { localHits, LocalCitationRow, type LocalCitationRowProps } from '../src/client/tool/toolviews/local-citation-row.tsx'
 
 afterEach(cleanup)
 
@@ -65,8 +65,8 @@ function settled(name = 'mcp__local-knowledge__query_documents', body: unknown =
 }
 
 const props = (block: ToolResultNode, openFile = vi.fn()) => ({
-  toolName: block.name, block: block as never, sessionId: SID, openFile, t,
-}) as never
+  toolName: block.name, block, sessionId: SID, openFile, t,
+}) as LocalCitationRowProps
 
 describe('local document citations', () => {
   it('lists every hit with its file name and the page the server reported', () => {

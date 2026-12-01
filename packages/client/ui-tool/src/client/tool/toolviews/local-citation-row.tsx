@@ -99,7 +99,8 @@ function pageLabel(pages: readonly [number] | readonly [number, number]): string
   return pages.length === 1 ? `第 ${pages[0]} 页` : `第 ${pages[0]}–${pages[1]} 页`
 }
 
-type LocalCitationRowProps = ToolCallViewProps & PropsLocale<'conversation'>
+/** Props the conversation slot hands this card; exported for its test. */
+export type LocalCitationRowProps = ToolCallViewProps & PropsLocale<'conversation'>
 
 /**
  * Render the employee's own document hits, each openable at its file and page.
