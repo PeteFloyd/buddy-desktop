@@ -47,7 +47,7 @@ jobs:
           New-Item -ItemType Directory -Path (Join-Path $root 'evidence') -ErrorAction Stop | Out-Null
           "VALIDATION_ROOT=$root" >> $env:GITHUB_ENV
           "GATEWAY_ROOT=$(Join-Path $root 'gateway')" >> $env:GITHUB_ENV
-          @{ windows_executed = $false; status = 'pending'; scope = 'Existing installer only; no build or cross-version upgrade' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:VALIDATION_ROOT 'evidence/result.json') -Encoding utf8
+          @{ windows_executed = $false; status = 'pending'; scope = 'Existing installer only; no build or cross-version upgrade' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'evidence/result.json') -Encoding utf8
       - name: Validate inputs and extract the restricted gateway source archive
         id: input
         env:
