@@ -22,9 +22,17 @@ export async function probeInstalledCli(executable, root, evidence) {
       let stdout = '', stderr = '', timedOut = false
       child.stdout.on('data', bytes => { stdout += bytes })
       child.stderr.on('data', bytes => { stderr += bytes })
-      const timer = setTimeout(() => { timedOut = true; child.kill() }, 60_000)
-      child.once('error', error => { clearTimeout(timer); reject(error) })
-      child.once('close', code => { clearTimeout(timer); resolve({ args, cwd, code, timedOut, stdout, stderr }) })
+      let cleanupTimer
+      const timer = setTimeout(() => {
+        timedOut = true
+        // cmd owns the installed Electron child; kill the whole tree so its
+        // inherited output pipes cannot keep this promise pending forever.
+        const cleanup = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        cleanup.once('error', () => { child.kill() })
+        cleanupTimer = setTimeout(() => { reject(new Error('Installed CLI process tree did not close after its deadline')) }, 5_000)
+      }, 60_000)
+      child.once('error', error => { clearTimeout(timer); clearTimeout(cleanupTimer); reject(error) })
+      child.once('close', code => { clearTimeout(timer); clearTimeout(cleanupTimer); resolve({ args, cwd, code, timedOut, stdout, stderr }) })
     })
   }
   const version = await run(['--version'])

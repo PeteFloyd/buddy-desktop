@@ -242,8 +242,9 @@ async function expandTools() {
 }
 async function localCitation(name, expected) {
   await expandTools()
-  const row = page.locator('[data-tool="mcp__local-knowledge__query_documents"]').last()
-  const link = row.getByRole('button', { name, exact: true }).first()
+  // The citation view renders ToolDetails directly, without ToolRow's data-tool
+  // wrapper. Select its real visible file control; verify the opened path/body below.
+  const link = page.getByRole('button', { name, exact: true }).first()
   await link.click()
   const preview = page.locator('[data-textpreview-path]').last()
   await preview.waitFor()
@@ -494,13 +495,22 @@ try {
     await page.getByRole('menuitem', { name: '应用', exact: true }).click()
     const outcome = await activation
     if (outcome.error) throw outcome.error
-    const dialog = await findPage('#actions button')
+    let dialog = await findPage('body.visible #actions button')
     assert.equal(await dialog.title(), '管理 dsh 命令')
     await dialog.getByRole('button', { name: '安装', exact: true }).click()
-    await poll(async () => {
-      const keep = dialog.getByRole('button', { name: '继续', exact: true })
-      if (await keep.isVisible()) { await keep.click(); return false }
-      return (await dialog.locator('#title').innerText()) === 'Desktop 命令已安装。'
+    dialog = await poll(async () => {
+      // The shell destroys its old dialog after the response. The workers may
+      // finish later and open a new WebContentsView, so observe the current one.
+      for (const context of browser.contexts()) for (const current of context.pages()) {
+        try {
+          if (current.isClosed() || !await current.locator('body.visible #actions button').first().isVisible()) continue
+          if (await current.title() !== '管理 dsh 命令') continue
+          const keep = current.getByRole('button', { name: '继续', exact: true })
+          if (await keep.isVisible()) { await keep.click(); return false }
+          if ((await current.locator('#title').innerText()) === 'Desktop 命令已安装。') return current
+        } catch (error) { if (!current.isClosed()) throw error }
+      }
+      return false
     })
     const detail = await dialog.locator('#detail').innerText()
     assert.ok(detail.includes('新终端'), detail)

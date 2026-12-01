@@ -27,13 +27,16 @@ public static class ValidationCliMenu {
         GetWindowThreadProcessId(window, out processId);
         return processId;
     }
-    public static IntPtr[] Popups(uint processId) {
+    public static string WindowClass(IntPtr window) {
+        var name = new StringBuilder(256);
+        GetClassName(window, name, name.Capacity);
+        return name.ToString();
+    }
+    public static IntPtr[] VisibleWindows(uint processId) {
         var result = new List<IntPtr>();
         EnumProc visit = (window, parameter) => {
             if (!IsWindowVisible(window) || ProcessId(window) != processId) return true;
-            var name = new StringBuilder(256);
-            GetClassName(window, name, name.Capacity);
-            if (name.ToString() == "#32768") result.Add(window);
+            result.Add(window);
             return true;
         };
         if (!EnumWindows(visit, IntPtr.Zero)) throw new InvalidOperationException("Native window enumeration failed.");
@@ -47,9 +50,9 @@ $evidence = [ordered]@{
   status = 'waiting'
   processId = $ProductPid
   expectedNames = $expectedNames
-  discovery = 'visible native #32768 windows owned by the supplied PID; UIA MenuItem descendants'
+  discovery = 'all visible top-level HWNDs owned by the supplied PID; UIA menu descendants without a window-class filter'
   startedAt = [DateTime]::UtcNow.ToString('o')
-  popups = @()
+  windows = @()
   target = $null
   activation = $null
 }
@@ -65,48 +68,76 @@ try {
   $product = Get-Process -Id $ProductPid -ErrorAction Stop
   $started = $product.StartTime.ToUniversalTime().Ticks
   $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-  $condition = [System.Windows.Automation.AndCondition]::new(
-    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $ProductPid),
-    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem))
+  $condition = [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]@(
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Menu),
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuBar),
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)))
   $selected = $null
   Save-MenuEvidence
   do {
     $currentProduct = Get-Process -Id $ProductPid -ErrorAction Stop
     if ($currentProduct.StartTime.ToUniversalTime().Ticks -ne $started) { throw 'The supplied process was replaced.' }
     $commandItems = [Collections.Generic.List[object]]::new()
+    $targetIds = [Collections.Generic.HashSet[string]]::new()
     $observed = [Collections.Generic.List[object]]::new()
-    foreach ($window in @([ValidationCliMenu]::Popups([uint32]$ProductPid))) {
+    foreach ($window in @([ValidationCliMenu]::VisibleWindows([uint32]$ProductPid))) {
+      $windowFacts = [ordered]@{
+        handle = Format-WindowHandle $window
+        class = [ValidationCliMenu]::WindowClass($window)
+        nativeProcessId = [ValidationCliMenu]::ProcessId($window)
+        uiaProcessId = $null
+        menuElementCount = 0
+        menuElements = @()
+      }
+      $observed.Add($windowFacts)
+      $evidence.windows = @($observed.ToArray())
+      Save-MenuEvidence
       try {
         $popup = [System.Windows.Automation.AutomationElement]::FromHandle($window)
-        if ($popup.Current.ProcessId -ne $ProductPid) { throw 'Popup UIA process does not match its HWND owner.' }
+        $windowFacts.uiaProcessId = $popup.Current.ProcessId
+        if ($windowFacts.uiaProcessId -ne $ProductPid) {
+          $windowFacts.providerState = 'process-mismatch; excluded from activation'
+          Save-MenuEvidence
+          continue
+        }
         $items = $popup.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
-        $labels = [Collections.Generic.List[string]]::new()
+        $menuFacts = [Collections.Generic.List[object]]::new()
         for ($index = 0; $index -lt $items.Count; $index++) {
           $item = $items.Item($index)
-          $name = $item.Current.Name
+          $itemState = $item.Current
+          $name = $itemState.Name
+          $isTarget = $expectedNames -ccontains $name
           # Only fixed command labels leave this process; unrelated menu text stays private.
-          if ($expectedNames -ccontains $name) {
-            $labels.Add($name)
-            $commandItems.Add([pscustomobject]@{ Element = $item; Window = $window; Name = $name })
-          } else { $labels.Add('[redacted-menu-label]') }
+          $menuFacts.Add(@{
+            name = $(if ($isTarget) { $name } else { '[redacted-menu-label]' })
+            type = $itemState.ControlType.ProgrammaticName
+            processId = $itemState.ProcessId
+            nativeHandle = Format-WindowHandle ([IntPtr]::new([long]$itemState.NativeWindowHandle))
+            enabled = $itemState.IsEnabled
+            offscreen = $itemState.IsOffscreen
+          })
+          if ($isTarget -and $itemState.ControlType -eq [System.Windows.Automation.ControlType]::MenuItem) {
+            if ($itemState.ProcessId -ne $ProductPid) { throw 'The exact menu target belongs to another UIA process.' }
+            if (-not $itemState.IsEnabled -or $itemState.IsOffscreen) { continue }
+            $identity = [string]::Join(',', $item.GetRuntimeId())
+            if ($targetIds.Add($identity)) {
+              $commandItems.Add([pscustomobject]@{ Element = $item; Window = $window; Name = $name })
+            }
+          }
         }
-        $observed.Add(@{
-          handle = Format-WindowHandle $window
-          nativeProcessId = [ValidationCliMenu]::ProcessId($window)
-          uiaProcessId = $popup.Current.ProcessId
-          itemCount = $items.Count
-          labels = @($labels.ToArray())
-        })
+        $windowFacts.menuElementCount = $items.Count
+        $windowFacts.menuElements = @($menuFacts.ToArray())
       } catch [System.Windows.Automation.ElementNotAvailableException] {
-        # A popup can close between enumeration and UIA discovery; retry within the deadline.
+        $windowFacts.providerState = 'element-unavailable'
+        # A window can close between enumeration and UIA discovery; retry within the deadline.
       }
+      Save-MenuEvidence
     }
-    $evidence.popups = @($observed.ToArray())
     if ($commandItems.Count -gt 1) { throw 'More than one matching command-management menu item is visible.' }
     if ($commandItems.Count -eq 1) { $selected = $commandItems[0]; break }
     Start-Sleep -Milliseconds 150
   } while ([DateTime]::UtcNow -lt $deadline)
-  if ($null -eq $selected) { throw 'No exact command-management item found in a popup owned by the supplied PID.' }
+  if ($null -eq $selected) { throw 'No exact command-management MenuItem found under a visible top-level window owned by the supplied PID.' }
 
   $target = $selected.Element
   $state = $target.Current
@@ -125,6 +156,7 @@ try {
     processId = $state.ProcessId
     nativeHandle = Format-WindowHandle $targetWindow
     popupHandle = Format-WindowHandle $selected.Window
+    popupClass = [ValidationCliMenu]::WindowClass($selected.Window)
     runtimeId = @($target.GetRuntimeId())
     enabled = $state.IsEnabled
     offscreen = $state.IsOffscreen
