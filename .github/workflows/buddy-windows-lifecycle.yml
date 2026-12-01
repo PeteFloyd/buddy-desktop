@@ -1,0 +1,69 @@
+name: 山桥AI平台 · Windows 共存与升级验收
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Successful dated Windows build'
+        type: string
+        required: true
+        default: '46659867302'
+      expected_sha256:
+        description: 'Installer SHA-256'
+        type: string
+        required: true
+        default: '279675d470956650267793f7ddeeeeffa7fe44800ac10567594ba47423137db1'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  lifecycle:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/buddy-windows-validation
+      - name: Prepare lifecycle evidence directory
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "buddy-lifecycle-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path (Join-Path $root 'evidence') -Force | Out-Null
+          "LIFECYCLE_ROOT=$root" >> $env:GITHUB_ENV
+      - uses: actions/download-artifact@v4
+        with:
+          name: shanqiao-ai-platform-windows-unsigned
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ env.LIFECYCLE_ROOT }}/final
+      - uses: actions/download-artifact@v4
+        with:
+          name: shanqiao-ai-platform-windows-unsigned
+          run-id: '46646129057'
+          github-token: ${{ github.token }}
+          path: ${{ env.LIFECYCLE_ROOT }}/previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: buddy-desktop-windows-unsigned
+          run-id: '46231963806'
+          github-token: ${{ github.token }}
+          path: ${{ env.LIFECYCLE_ROOT }}/legacy
+      - name: Validate native coexistence, version upgrade, and all supported home forms
+        env:
+          FINAL_RUN_ID: ${{ inputs.run_id }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+          DSH_TELEMETRY_DISABLED: '1'
+        run: pwsh -NoProfile -STA -File scripts/buddy-windows-validation/lifecycle.ps1
+      - name: Upload lifecycle results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buddy-windows-lifecycle-${{ github.run_id }}
+          path: ${{ env.LIFECYCLE_ROOT }}/evidence/
+          retention-days: 14
+          if-no-files-found: warn
