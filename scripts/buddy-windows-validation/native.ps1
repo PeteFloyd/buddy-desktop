@@ -97,10 +97,16 @@ public static class ValidationFolderControls {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int length);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
     [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] public static extern IntPtr SetText(IntPtr window, uint message, IntPtr wParam, string value);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", CharSet=CharSet.Unicode, SetLastError=true)] private static extern IntPtr ReadText(IntPtr window, uint message, IntPtr wParam, StringBuilder value, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll", EntryPoint="SendMessageW")] public static extern IntPtr Send(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
     public static string ClassName(IntPtr window) { var text=new StringBuilder(256); GetClassName(window,text,text.Capacity); return text.ToString(); }
     public static string Text(IntPtr window) { var text=new StringBuilder(32768); GetWindowText(window,text,text.Capacity); return text.ToString(); }
+    public static string EditText(IntPtr window) {
+        var text=new StringBuilder(32768); IntPtr copied;
+        if (ReadText(window,0x000D,new IntPtr(text.Capacity),text,2,5000,out copied)==IntPtr.Zero) throw new InvalidOperationException("Native Folder edit did not answer WM_GETTEXT.");
+        return text.ToString();
+    }
     public static IntPtr[] Children(IntPtr parent) {
         var windows=new List<IntPtr>();
         EnumProc visit=(window,parameter)=>{windows.Add(window);return true;};
@@ -116,7 +122,7 @@ public static class ValidationFolderControls {
     $buttons = @($windows | Where-Object { [ValidationFolderControls]::ClassName($_) -eq 'Button' -and [ValidationFolderControls]::GetDlgCtrlID($_) -eq 1 })
     if ($fields.Count -ne 1 -or $buttons.Count -ne 1) { throw 'Unique native Folder edit 1148 and confirmation button 1 not found; see Win32 controls.' }
     [void][ValidationFolderControls]::SetText($fields[0], 0x000C, [IntPtr]::Zero, $Directory)
-    if ([ValidationFolderControls]::Text($fields[0]) -ne $Directory) { throw 'Native Folder edit did not accept the requested path.' }
+    if ([ValidationFolderControls]::EditText($fields[0]) -ne $Directory) { throw 'Native Folder edit did not accept the requested path.' }
     if (-not [ValidationFolderControls]::IsWindowEnabled($buttons[0])) { throw 'Native folder confirmation is disabled.' }
     $buttonName = [ValidationFolderControls]::Text($buttons[0])
     [void][ValidationFolderControls]::Send($buttons[0], 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
