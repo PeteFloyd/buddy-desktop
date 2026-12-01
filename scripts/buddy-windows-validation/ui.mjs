@@ -1,0 +1,419 @@
+/** Installed Electron → real desktop profile → gateway → real tool acceptance. Windows only. */
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { mkdir, readFile, writeFile, appendFile, readdir } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { startGateway } from './gateway.mjs'
+import { writeDocuments } from './fixtures.mjs'
+
+assert.equal(process.platform, 'win32', 'This runner requires native Windows, not Wine')
+const root = process.env.VALIDATION_ROOT
+const evidence = join(root, 'evidence')
+const executable = process.env.PRODUCT_EXE
+const home = process.env.SHANQIAO_HOME
+const script = dirname(fileURLToPath(import.meta.url))
+const require = createRequire(join(process.env.PLAYWRIGHT_ROOT, 'package.json'))
+const { chromium } = require('playwright')
+await mkdir(evidence, { recursive: true })
+await writeFile(join(root, 'firewall-rule.txt'), `BuddyValidation-${process.pid}`)
+const report = {
+  status: 'running',
+  entry: 'Installed Chinese EXE; unmodified Electron main and desktop profile; Playwright CDP renderer',
+  substitutes: ['Company IdP HTTP server', 'HQ HTTP server', 'OpenAI-compatible model HTTP server'],
+  gaps: ['真实公司SSO/HQ/模型由负责人另验', '同一EXE覆盖安装不等于跨版本升级', '未安装旧DSH二进制；只验证旧配置/语言/历史/项目标记保留', '未覆盖下载中断重试、自定义索引父目录、默认/相对SHANQIAO_HOME', 'Midscene/Stagehand未配置，本轮使用Playwright和Windows UIAutomation'],
+  cases: [],
+}
+let gateway, child, browser, page, launchNumber = 0
+let offline = false
+let sessionA
+let processWatch
+const processHistory = join(evidence, 'installed-process-history.jsonl')
+const ruleName = `BuddyValidation-${process.pid}`
+const logs = []
+const redact = text => String(text)
+  .replace(/(Bearer\s+)[\w.+/=-]+/gi, '$1[redacted]')
+  .replace(/([?&](?:token|code|state|proof)=)[^\s&#"']+/gi, '$1[redacted]')
+  .replace(/("(?:token|password|proof|access_token)"\s*:\s*")[^"]*/gi, '$1[redacted]')
+function log(name, value) {
+  const write = appendFile(join(evidence, name), `${redact(value)}\n`)
+  logs.push(write)
+}
+async function poll(fn, timeout = 60_000) {
+  const end = Date.now() + timeout
+  while (true) {
+    const value = await fn()
+    if (value) return value
+    if (Date.now() >= end) throw new Error(`Condition timed out after ${timeout}ms`)
+    await delay(200)
+  }
+}
+async function command(file, args, timeout = 60_000, env = process.env) {
+  return await new Promise((resolve, reject) => {
+    const proc = spawn(file, args, { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = '', timedOut = false
+    proc.stdout.on('data', b => { stdout += b })
+    proc.stderr.on('data', b => { stderr += b })
+    const timer = setTimeout(() => { timedOut = true; proc.kill() }, timeout)
+    proc.once('error', error => { clearTimeout(timer); reject(error) })
+    proc.once('close', code => {
+      clearTimeout(timer)
+      if (timedOut || code !== 0) reject(new Error(`${file}: exit=${code} timedOut=${timedOut}\n${redact(stderr)}`))
+      else resolve(stdout)
+    })
+  })
+}
+async function native(action, args = []) {
+  return await command('pwsh', ['-NoProfile', '-STA', '-File', join(script, 'native.ps1'), '-Action', action, ...args])
+}
+async function save(name) {
+  if (page && !page.isClosed()) {
+    await page.screenshot({ path: join(evidence, `${name}.png`), fullPage: true })
+    await writeFile(join(evidence, `${name}.ui.json`), JSON.stringify({ url: page.url().split('?')[0], text: redact(await page.locator('body').innerText()) }, null, 2))
+  }
+}
+async function scenario(id, action, dependencies = []) {
+  const missing = dependencies.find(name => report.cases.find(c => c.id === name)?.status !== 'passed')
+  if (missing) { report.cases.push({ id, status: 'blocked', reason: `Depends on ${missing}` }); return false }
+  const row = { id, status: 'running', startedAt: new Date().toISOString() }
+  report.cases.push(row)
+  try { row.details = await action(); row.status = 'passed' }
+  catch (error) { row.status = 'failed'; row.error = redact(error.stack); console.error(`${id}: ${redact(error.message)}`) }
+  try { await save(id) } catch (error) { row.evidenceError = redact(error.message) }
+  row.finishedAt = new Date().toISOString()
+  await writeFile(join(evidence, 'ui-results.json'), JSON.stringify(report, null, 2))
+  return row.status === 'passed'
+}
+async function findPage(selector) {
+  return await poll(async () => {
+    for (const context of browser.contexts()) for (const candidate of context.pages()) {
+      if (!candidate.isClosed() && await candidate.locator(selector).count()) return candidate
+    }
+  }, 120_000)
+}
+async function start() {
+  launchNumber++
+  const port = 19220 + launchNumber
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/TOKEN|SECRET|PASSWORD|KEY|GATEWAY_BUNDLE|NODE_OPTIONS|NODE_PATH|ELECTRON_RUN_AS_NODE/i.test(key)))
+  const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path')
+  assert.ok(pathKey, 'Windows PATH missing')
+  const removed = []
+  env[pathKey] = env[pathKey].split(';').filter(directory => {
+    const globalRuntime = ['node.exe', 'pnpm.cmd', 'pnpm.exe'].some(name => existsSync(join(directory.replaceAll('"', ''), name)))
+    if (globalRuntime) removed.push(directory)
+    return !globalRuntime
+  }).join(';')
+  await writeFile(join(evidence, `launch-${launchNumber}-runtime-path.json`), JSON.stringify({ removedGlobalNodePnpmPaths: removed, product: executable }, null, 2))
+  child = spawn(executable, [`--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1', '--lang=zh-CN', '--enable-logging=stderr'], {
+    cwd: dirname(executable), env: { ...env, BUDDY_AUTH_ORIGIN: gateway.origin, DSH_TELEMETRY_DISABLED: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  child.on('error', error => log('electron.stderr.log', error.stack))
+  child.stdout.on('data', b => log('electron.stdout.log', b))
+  child.stderr.on('data', b => log('electron.stderr.log', b))
+  await poll(async () => {
+    if (child.exitCode !== null) throw new Error(`Electron exited ${child.exitCode}`)
+    try { return (await fetch(`http://127.0.0.1:${port}/json/version`)).ok } catch { return false }
+  }, 120_000)
+  browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`)
+  const attach = candidate => {
+    candidate.setDefaultTimeout(30_000)
+    candidate.on('console', message => log('renderer-console.jsonl', JSON.stringify({ type: message.type(), text: message.text() })))
+    candidate.on('pageerror', error => log('renderer-errors.log', error.stack))
+    candidate.on('requestfailed', request => log('renderer-network.jsonl', JSON.stringify({ url: request.url().split('?')[0], failure: request.failure() })))
+  }
+  for (const context of browser.contexts()) { context.on('page', attach); for (const candidate of context.pages()) attach(candidate) }
+}
+async function stop() {
+  if (child && child.exitCode === null) {
+    // This explicitly tests abrupt process-tree restart; it does not claim normal quit coverage.
+    await command('taskkill', ['/PID', String(child.pid), '/T', '/F'])
+    await poll(() => child.exitCode !== null, 15_000)
+  }
+  browser = undefined; page = undefined; child = undefined
+}
+async function passwordLogin(user, wrong = false) {
+  page = await findPage('#sso-login-button')
+  await page.locator('#auth-method-switch').click()
+  await page.locator('#account-input').fill(user.username)
+  if (wrong) {
+    await page.locator('#password-input').fill('deliberately-wrong-password')
+    await page.locator('#login-button').click()
+    await page.locator('#form-feedback').waitFor({ state: 'visible' })
+    assert.match(await page.locator('#form-feedback').innerText(), /账号|密码/)
+    assert.equal(await page.locator('#password-input').inputValue(), '')
+    await save('password-rejected')
+  }
+  await page.locator('#password-input').fill(user.password)
+  await page.locator('#login-button').click()
+  page = await findPage('[data-signed-out="false"]')
+}
+async function signOut() {
+  await page.locator('[data-signed-out="false"]').click()
+  await page.getByRole('menuitem', { name: '退出登录', exact: true }).click()
+  const confirmation = page.getByRole('dialog')
+  // The current implementation asks only for running/unknown tasks.
+  await poll(async () => {
+    if (page.isClosed()) return true
+    if (await confirmation.count()) {
+      await confirmation.getByRole('button', { name: /^(退出登录|中断并退出)$/ }).click()
+      return true
+    }
+    return browser.contexts().some(c => c.pages().some(p => p.url().includes('welcome')))
+  })
+  page = await findPage('#sso-login-button')
+}
+async function chooseDirectory(directory, first = false) {
+  const picker = native('pick', ['-ProductPid', String(child.pid), '-Directory', directory, '-Output', join(evidence, `folder-${Date.now()}.json`)])
+  // Attach rejection immediately while the browser action opens the OS dialog.
+  const settled = picker.then(() => ({ ok: true }), error => ({ error }))
+  if (first) await page.getByRole('button', { name: '选择工作区', exact: true }).click()
+  else await page.getByRole('button', { name: '添加工作区', exact: true }).click()
+  const outcome = await settled
+  if (outcome.error) throw outcome.error
+  await page.locator('[data-composer-input][contenteditable="true"]').last().waitFor()
+  await poll(async () => (await page.locator('body').innerText()).includes(directory.split(/[\\/]/).at(-1)))
+}
+async function ask(id, text, steps, timeout = 90_000) {
+  gateway.control.plan({ id, steps })
+  const input = page.locator('[data-composer-input][contenteditable="true"]').last()
+  await input.fill(`[${id}] ${text}`)
+  await input.press('Enter')
+  let plan
+  try {
+    plan = await poll(() => {
+      const current = gateway.control.snapshot().plan
+      if (current?.failed) throw new Error(`Model plan: ${current.error}`)
+      return current?.completed ? current : false
+    }, timeout)
+  } catch (error) {
+    gateway.control.abort(error.message)
+    throw error
+  }
+  await page.locator('[data-chat-flow-kind="assistant-step"]').filter({ hasText: `[${id}]` }).last().waitFor({ timeout: 60_000 })
+  return plan
+}
+const tool = (match, args = {}) => ({ match, args })
+const prepare = () => tool('prepare_personal_documents')
+const load = () => tool('mcp__local-knowledge__load_tools', { tools: ['query_documents', 'sync_start', 'sync_status'] })
+const query = text => tool('mcp__local-knowledge__query_documents', { query: text })
+function queryContent(plan) {
+  const calls = plan.results.filter(result => result.name === 'mcp__local-knowledge__query_documents')
+  assert.ok(calls.length, 'No real query_documents tool result')
+  return calls.map(result => typeof result.content === 'string' ? result.content : JSON.stringify(result.content)).join('\n')
+}
+async function expandTools() {
+  // Only published disclosure buttons are activated, never DOM/state injection.
+  for (let n = 0; n < 30; n++) {
+    const closed = page.locator('[data-turn-process][aria-expanded="false"]:enabled, [data-chat-group-key] button[aria-expanded="false"], [data-tool] [aria-expanded="false"]').filter({ visible: true })
+    if (!await closed.count()) return
+    await closed.first().click()
+  }
+}
+async function localCitation(name, expected) {
+  await expandTools()
+  const row = page.locator('[data-tool="mcp__local-knowledge__query_documents"]').last()
+  const link = row.getByRole('button', { name, exact: true }).first()
+  await link.click()
+  const preview = page.locator('[data-textpreview-path]').last()
+  await preview.waitFor()
+  assert.ok((await preview.innerText()).includes(name), 'Preview path does not match citation')
+  await page.locator('[data-textpreview-content]').last().locator('[data-pdf-page="1"] canvas').waitFor({ timeout: 120_000 })
+  await poll(async () => (await page.locator('[data-textpreview-content]').last().innerText()).includes(expected), 120_000)
+  return { filename: name, previewPath: await preview.innerText(), nativeOpen: false, internalPreview: true }
+}
+async function indexDirectories() {
+  const path = join(home, 'state', 'knowledge-local', 'index')
+  if (!existsSync(path)) return []
+  return (await readdir(path, { withFileTypes: true })).filter(d => d.isDirectory()).map(d => d.name)
+}
+async function processSnapshot(name) {
+  await native('snapshot', ['-Executable', executable, '-Output', join(evidence, `${name}.processes.json`)])
+}
+async function networkProbe(address, expected, label) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/TOKEN|SECRET|PASSWORD|KEY|GATEWAY_BUNDLE|NODE_OPTIONS|NODE_PATH/i.test(key)))
+  const output = await command(executable, [join(script, 'network-probe.mjs'), address, expected], 15_000, { ...env, ELECTRON_RUN_AS_NODE: '1' })
+  await writeFile(join(evidence, `${label}.json`), output)
+}
+try {
+  gateway = await startGateway({ root, evidence })
+  processWatch = command('pwsh', ['-NoProfile', '-File', join(script, 'native.ps1'), '-Action', 'watch', '-Executable', executable, '-Output', processHistory], 48 * 60_000)
+    .then(() => ({ ok: true }), error => ({ error: redact(error.message) }))
+  await poll(() => existsSync(processHistory))
+  const a = await writeDocuments(join(root, '项目资料甲'))
+  const b = await writeDocuments(join(root, '项目资料乙'), { prefix: 'B' })
+  await writeFile(join(root, 'preserve-files.json'), JSON.stringify([a.docx, a.pdf, b.docx, b.pdf, join(a.directory, '原目录保留.txt'), join(b.directory, '原目录保留.txt')]))
+  await scenario('welcome-default-sso', async () => {
+    await start()
+    page = await findPage('#sso-login-button')
+    assert.equal(await page.locator('#password-input').count(), 0)
+    assert.match(await page.locator('#welcome-heading').innerText(), /单点登录/)
+    assert.match(await page.locator('body').innerText(), /山桥AI平台/)
+    const bounds = await page.locator('#auth-method-switch').boundingBox()
+    const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+    assert.ok(bounds.x > viewport.width / 2 && bounds.y < viewport.height / 3, 'Method switch is not top-right')
+    await processSnapshot('startup')
+    assert.ok(existsSync(join(home, 'profiles', 'desktop')), 'Electron did not create the desktop profile')
+    return { language: await page.locator('html').getAttribute('lang'), switchBounds: bounds }
+  })
+  await scenario('password-login-and-blank-workspace', async () => {
+    await passwordLogin(gateway.users[0], true)
+    await page.getByRole('button', { name: '选择工作区', exact: true }).waitFor()
+    assert.equal(await page.locator('[data-row-key^="workspace:"]').count(), 0)
+    assert.equal(await page.locator('[data-row-key^="session:"]').count(), 0)
+    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package')), false)
+  }, ['welcome-default-sso'])
+  await scenario('password-restart-persistence', async () => {
+    await stop(); await start()
+    page = await findPage('[data-signed-out="false"]')
+    assert.ok((await page.locator('body').innerText()).includes(gateway.users[0].displayName))
+    return { restart: 'forced Electron process-tree termination, same SHANQIAO_HOME' }
+  }, ['password-login-and-blank-workspace'])
+  await scenario('password-signout', signOut, ['password-restart-persistence'])
+  await scenario('sso-browser-cancel-retry', async () => {
+    gateway.control.idp('cancel')
+    await page.locator('#sso-login-button').click()
+    await page.locator('#sso-feedback').waitFor({ state: 'visible' })
+    assert.equal(await page.locator('#sso-feedback').innerText(), '已取消单点登录，请重试。')
+    await save('sso-cancelled')
+    gateway.control.idp('success')
+    await page.locator('#sso-login-button').click()
+    page = await findPage('[data-signed-out="false"]')
+    return { callback: 'http://127.0.0.1:3000/callback', browser: 'OS default via Electron coordinator; no direct test HTTP callback' }
+  }, ['password-signout'])
+  await scenario('native-workspace-and-ordinary-chat', async () => {
+    // If SSO failed, recover through the already-tested password UI, retaining the SSO failure.
+    if (!page || page.isClosed() || await page.locator('#sso-login-button').count()) {
+      await stop(); await start()
+      const candidates = browser.contexts().flatMap(c => c.pages())
+      if (candidates.some(p => p.url().includes('welcome'))) await passwordLogin(gateway.users[0])
+      else page = await findPage('[data-signed-out="false"]')
+    }
+    await chooseDirectory(a.directory, true)
+    await page.getByRole('button', { name: '新建会话', exact: true }).click()
+    const plan = await ask('ordinary-chat', '你好，请确认收到这条普通问候。', [])
+    assert.equal(plan.results.length, 0)
+    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package')), false)
+    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package.staging')), false)
+    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'models')), false)
+    sessionA = await page.locator('[data-row-key^="session:"][aria-selected="true"]').getAttribute('data-row-key')
+    assert.ok(sessionA, 'No selected real session after UI submission')
+    return { nativeDialog: true, ordinaryChatTools: 0, noPersonalResourcesCreated: true }
+  }, ['password-login-and-blank-workspace'])
+  await scenario('policy-match-and-citation-readback', async () => {
+    gateway.control.hq('match')
+    const plan = await ask('policy-match', '差旅报销需要哪些材料？请查制度。', [tool('search_policy', { query: '差旅报销材料' })])
+    assert.ok(plan.results.some(r => r.name === 'search_policy'))
+    await expandTools()
+    const rows = page.locator('.policy-citations').last().locator('.policy-citation')
+    assert.equal(await rows.count(), 2)
+    for (let i = 0; i < 2; i++) await rows.nth(i).getByRole('button').click()
+    const documents = gateway.policyDocuments
+    for (let i = 0; i < 2; i++) {
+      const content = rows.nth(i).locator('.policy-citation-content')
+      await content.waitFor()
+      assert.ok((await content.innerText()).includes(documents[i].content))
+      assert.ok(!(await content.innerText()).includes(documents[1 - i].content))
+    }
+    return { sameChunkDifferentDocuments: true }
+  }, ['native-workspace-and-ordinary-chat'])
+  for (const [mode, text] of [['denied', '当前账号无权查看规章制度知识库'], ['empty', '未找到相关制度条文。'], ['fault', '规章制度知识库暂时不可用，请稍后重试。']]) {
+    await scenario(`policy-${mode}`, async () => {
+      gateway.control.hq(mode)
+      await ask(`policy-${mode}`, '查询差旅制度。', [tool('search_policy', { query: '差旅制度' })])
+      await expandTools()
+      assert.equal(await page.locator('.policy-citation-empty').last().innerText(), text)
+      assert.equal(await page.locator('[data-signed-out="false"]').count(), 1)
+    }, ['native-workspace-and-ordinary-chat'])
+  }
+  gateway.control.hq('match')
+  await scenario('personal-first-download-docx-pdf', async () => {
+    const plan = await ask('personal-first', '查我的个人资料：项目周报约定及差旅材料，分别返回编号。', [prepare(), load(), query('项目周报约定与差旅报销编号')], 32 * 60_000)
+    const content = queryContent(plan)
+    assert.ok(content.includes('A-DOCX-701'), content)
+    assert.ok(content.includes('A-PDF-802'), content)
+    const metadata = JSON.parse(await readFile(join(home, 'data', 'knowledge-local', 'package', 'node_modules', 'mcp-local-rag', 'package.json'), 'utf8'))
+    assert.equal(metadata.version, '0.23.3')
+    await processSnapshot('personal-ready')
+    const history = await readFile(processHistory, 'utf8')
+    assert.match(history, /pnpm\.(?:mjs|cjs|js)/, 'First use did not record bundled pnpm under the installed Electron executable')
+    assert.ok(history.includes('mcp-local-rag'), 'No installed Electron MCP child recorded')
+    const scopes = await indexDirectories()
+    assert.equal(scopes.length, 1)
+    return { version: metadata.version, indexDirectories: scopes, docx: a.docx, pdf: a.pdf }
+  }, ['native-workspace-and-ordinary-chat'])
+  await scenario('personal-open-docx', () => localCitation('项目约定.docx', 'A-DOCX-701'), ['personal-first-download-docx-pdf'])
+  await scenario('personal-open-pdf', () => localCitation('差旅办法.pdf', 'A-PDF-802'), ['personal-first-download-docx-pdf'])
+  await scenario('personal-sync-edited-docx', async () => {
+    await writeDocuments(a.directory, { revised: true })
+    const plan = await ask('personal-sync', '我修改了项目周报文档，请同步后重新查询提交时间和编号。', [
+      tool('mcp__local-knowledge__sync_start'),
+      { ...tool('mcp__local-knowledge__sync_status', { jobId: '$jobId' }), until: 'terminal', maxCalls: 120 },
+      query('项目周报提交时间编号'),
+    ], 180_000)
+    const content = queryContent(plan)
+    assert.ok(content.includes('A-DOCX-902'), content)
+    assert.ok(!content.includes('A-DOCX-701'), content)
+  }, ['personal-first-download-docx-pdf'])
+  await scenario('personal-folder-isolation', async () => {
+    await chooseDirectory(b.directory)
+    const plan = await ask('personal-folder-b', '查询此目录的个人资料编号。', [prepare(), load(), query('项目周报约定与差旅报销编号')], 180_000)
+    const content = queryContent(plan)
+    assert.ok(content.includes('B-DOCX-701') && content.includes('B-PDF-802'), content)
+    assert.ok(!content.includes('A-DOCX-') && !content.includes('A-PDF-'), content)
+    assert.equal((await indexDirectories()).length, 2)
+  }, ['personal-sync-edited-docx'])
+  await scenario('personal-return-folder-a', async () => {
+    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    const plan = await ask('personal-return-a', '重新查询甲目录个人资料的编号。', [prepare(), load(), query('项目周报约定与差旅报销编号')], 180_000)
+    const content = queryContent(plan)
+    assert.ok(content.includes('A-DOCX-902') && !content.includes('B-DOCX-'), content)
+    return { selection: 'existing session A → native folder B → original session A', sessionA }
+  }, ['personal-folder-isolation'])
+  await scenario('personal-offline-restart', async () => {
+    await stop()
+    await networkProbe('https://registry.npmjs.org/mcp-local-rag', 'reachable', 'online-before-firewall')
+    offline = true
+    await native('offline-on', ['-Executable', executable, '-RuleName', ruleName, '-Output', join(evidence, 'offline-firewall.json')])
+    await networkProbe('https://registry.npmjs.org/mcp-local-rag', 'blocked', 'offline-external-blocked')
+    await networkProbe(`${gateway.origin}/api/health`, 'reachable', 'offline-loopback-reachable')
+    await start(); page = await findPage('[data-signed-out="false"]')
+    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    const plan = await ask('personal-offline', '离线重新查询个人资料的项目周报编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
+    const content = queryContent(plan)
+    assert.ok(content.includes('A-DOCX-902'), content)
+    return { blocked: 'installed Electron outbound non-loopback IPv4/IPv6', allowed: 'loopback gateway and controlled model; not offline model generation' }
+  }, ['personal-return-folder-a'])
+  if (offline) { await native('offline-off', ['-RuleName', ruleName]); offline = false }
+  await scenario('personal-employee-isolation', async () => {
+    const before = await indexDirectories()
+    await signOut(); await passwordLogin(gateway.users[1])
+    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    const plan = await ask('personal-employee-b', '查询当前目录个人资料。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
+    assert.ok(queryContent(plan).includes('A-DOCX-902'))
+    const after = await indexDirectories()
+    assert.equal(after.length, before.length + 1)
+    return { before, after, meaning: 'same folder remains readable, distinct employee index; OS file permissions unchanged' }
+  }, ['personal-return-folder-a'])
+} catch (error) {
+  report.cases.push({ id: 'runner', status: 'failed', error: redact(error.stack) })
+} finally {
+  try { if (offline) await native('offline-off', ['-RuleName', ruleName]) } catch (error) { report.cases.push({ id: 'firewall-cleanup', status: 'failed', error: redact(error.message) }) }
+  try { await stop() } catch (error) { report.cases.push({ id: 'process-cleanup', status: 'failed', error: redact(error.message) }) }
+  if (processWatch) {
+    await writeFile(`${processHistory}.stop`, '')
+    const outcome = await processWatch
+    if (outcome.error) report.cases.push({ id: 'process-watch', status: 'failed', error: outcome.error })
+  }
+  if (gateway) {
+    try { await writeFile(join(evidence, 'gateway-final.json'), JSON.stringify(gateway.control.snapshot(), null, 2)); await gateway.close() }
+    catch (error) { report.cases.push({ id: 'gateway-cleanup', status: 'failed', error: redact(error.message) }) }
+  }
+  await Promise.all(logs)
+  report.status = report.cases.some(c => c.status === 'failed' || c.status === 'blocked') ? 'failed' : 'passed-with-explicit-gaps'
+  await writeFile(join(evidence, 'ui-results.json'), JSON.stringify(report, null, 2))
+  await writeFile(join(evidence, 'report.md'), `# Windows 成品验收\n\n${report.status}\n\n入口：${report.entry}\n\n外部替代：${report.substitutes.join('、')}。网关源码、Electron profile、MCP 插件不替代。\n\n| 场景 | 结果 | 详情 |\n|---|---|---|\n${report.cases.map(c => `| ${c.id} | ${c.status} | ${(c.error ?? c.reason ?? '').replaceAll('|', '\\|').replaceAll('\n', ' ')} |`).join('\n')}\n\n## 未覆盖\n\n${report.gaps.map(g => `- ${g}`).join('\n')}\n\n原始证据：同目录截图、UI JSON、renderer/Electron日志、模型真实工具回包、进程和安装生命周期JSON。\n`)
+  if (report.status === 'failed') process.exitCode = 1
+}

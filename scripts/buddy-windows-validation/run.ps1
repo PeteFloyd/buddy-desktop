@@ -1,0 +1,404 @@
+# Native Windows validation of an existing installer; never builds the product.
+[CmdletBinding()]
+param()
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows) { throw 'run.ps1 requires native Windows PowerShell 7; Windows validation has not run on this host.' }
+
+$root = [IO.Path]::GetFullPath($env:VALIDATION_ROOT)
+$runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\', '/')
+if ([IO.Path]::GetDirectoryName($root) -ne $runnerTemp -or -not (Test-Path -LiteralPath $root -PathType Container)) {
+    throw 'VALIDATION_ROOT must be an existing immediate child of RUNNER_TEMP.'
+}
+$evidence = Join-Path $root 'evidence'
+$private = Join-Path $root 'private'
+$install = Join-Path $root 'installed'
+$env:PRODUCT_EXE = Join-Path $install '山桥AI平台.exe'
+$env:PLAYWRIGHT_ROOT = Join-Path $root 'tools'
+$env:SHANQIAO_HOME = Join-Path $root 'shanqiao-home'
+$env:DSH_HOME = Join-Path $root 'legacy-dsh'
+$env:DSH_TELEMETRY_DISABLED = '1'
+$env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1'
+$oldEnvironment = @{}
+foreach ($key in @('APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP')) { $oldEnvironment[$key] = [Environment]::GetEnvironmentVariable($key) }
+$stages = [Collections.Generic.List[object]]::new()
+$processes = [Collections.Generic.List[object]]::new()
+$legacyFiles = [Collections.Generic.List[string]]::new()
+$legacySnapshot = @()
+$preserveSnapshot = @()
+$installedIntegration = $null
+$installer = $null
+$firstVersion = $null
+$firstExeHash = $null
+$knownFolders = [Collections.Generic.List[object]]::new()
+$setupReady = $false
+$installAttempted = $false
+New-Item -ItemType Directory -Path $private -ErrorAction Stop | Out-Null
+
+function Write-Evidence([string] $Name, $Value) {
+    $Value | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (Join-Path $evidence $Name) -Encoding utf8
+}
+
+function Invoke-Stage([string] $Name, [scriptblock] $Action) {
+    $row = [ordered]@{ stage = $Name; started_at = [DateTime]::UtcNow.ToString('o'); status = 'running' }
+    $stages.Add($row)
+    try {
+        & $Action | Out-Null
+        $row.status = 'passed'
+    } catch {
+        $row.status = 'failed'
+        # No process output, environment dumps, DB contents or credentials enter evidence.
+        $row.error = $_.Exception.Message
+        Write-Warning ('Validation stage failed: ' + $Name + '. See lifecycle.json; raw process logs remain private.')
+    } finally {
+        $row.finished_at = [DateTime]::UtcNow.ToString('o')
+        Write-Evidence 'lifecycle.json' @{ platform = 'native-windows'; stages = @($stages.ToArray()); processes = @($processes.ToArray()) }
+    }
+}
+
+function Stop-Tree([Diagnostics.Process] $Process) {
+    if (-not $Process.HasExited) {
+        $Process.Kill($true)
+        if (-not $Process.WaitForExit(15000)) { throw 'A validation child process did not exit within the cleanup deadline.' }
+    }
+}
+
+function Invoke-BoundedProcess([string] $Name, [string] $File, [string[]] $Arguments, [int] $Seconds, [string] $RawArguments = '') {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $File
+    $start.WorkingDirectory = $root
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    if ($RawArguments -ne '') { $start.Arguments = $RawArguments }
+    else { foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) } }
+    foreach ($key in @($start.Environment.Keys)) {
+        if ($key -match '(?i)(KEY|SECRET|TOKEN|PASSWORD|GATEWAY_BUNDLE)' -or $key -in @('NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE')) {
+            $start.Environment.Remove($key) | Out-Null
+        }
+    }
+    $out = [IO.File]::Create((Join-Path $private ($Name + '.stdout.log')))
+    $err = [IO.File]::Create((Join-Path $private ($Name + '.stderr.log')))
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    $row = [ordered]@{ name = $Name; timed_out = $false; exit_code = $null }
+    $processes.Add($row)
+    $started = $false
+    $outTask = $null
+    $errTask = $null
+    try {
+        $started = $process.Start()
+        if (-not $started) { throw ('Could not start validation child: ' + $Name) }
+        $row.pid = $process.Id
+        $outTask = $process.StandardOutput.BaseStream.CopyToAsync($out)
+        $errTask = $process.StandardError.BaseStream.CopyToAsync($err)
+        if (-not $process.WaitForExit($Seconds * 1000)) {
+            $row.timed_out = $true
+            Stop-Tree $process
+        }
+        $row.exit_code = $process.ExitCode
+        # Detached children retaining inherited pipes must not hang lifecycle cleanup.
+        if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), 15000)) {
+            throw ('Validation child retained output pipes after exit: ' + $Name)
+        }
+        if ($row.timed_out -or $row.exit_code -ne 0) { throw ('Validation child failed: ' + $Name + '; exit=' + $row.exit_code + '; timed_out=' + $row.timed_out) }
+    } finally {
+        if ($started) { Stop-Tree $process }
+        $out.Dispose()
+        $err.Dispose()
+        $process.Dispose()
+    }
+}
+
+function Stop-ProductProcesses {
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        # Include leaked gateway/helper children carrying this run's unique private directory.
+        $owned = @(Get-CimInstance Win32_Process | Where-Object {
+            $_.ProcessId -ne $PID -and $_.ExecutablePath -and (
+                ([string]$_.ExecutablePath).StartsWith($install + '\', [StringComparison]::OrdinalIgnoreCase) -or
+                ($_.CommandLine -and ([string]$_.CommandLine).IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+            )
+        })
+        if ($owned.Count -eq 0) { return }
+        foreach ($item in $owned) {
+            $process = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
+            if ($null -ne $process) { Stop-Tree $process; $process.Dispose() }
+        }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Product processes remain after the 30-second cleanup deadline.'
+}
+
+function Assert-PrivatePath([string] $Path) {
+    $full = [IO.Path]::GetFullPath($Path)
+    if (-not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or
+        $full.StartsWith($evidence + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Preservation file is outside the private validation directory.' }
+    $cursor = $full
+    while ($cursor -ne $root) {
+        $item = Get-Item -LiteralPath $cursor -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Preservation paths must not traverse links or junctions.' }
+        $cursor = [IO.Path]::GetDirectoryName($cursor)
+    }
+    return $full
+}
+
+function Snapshot-Files([string[]] $Paths) {
+    foreach ($path in ($Paths | Sort-Object -Unique)) {
+        $full = Assert-PrivatePath $path
+        $item = Get-Item -LiteralPath $full
+        if ($item.PSIsContainer) { throw 'Preservation manifest must list files, not directories.' }
+        [ordered]@{ path = [IO.Path]::GetRelativePath($root, $full); bytes = $item.Length; sha256 = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant() }
+    }
+}
+
+function Assert-Snapshot([string] $Name, $Snapshot) {
+    if (@($Snapshot).Count -eq 0) { throw ('No preservation baseline was captured: ' + $Name) }
+    $rows = @(
+        foreach ($entry in $Snapshot) {
+            $path = Join-Path $root $entry.path
+            $exists = Test-Path -LiteralPath $path -PathType Leaf
+            $actual = if ($exists) { (Get-FileHash -LiteralPath (Assert-PrivatePath $path) -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
+            [ordered]@{ path = $entry.path; expected_sha256 = $entry.sha256; actual_sha256 = $actual; preserved = $exists -and $actual -eq $entry.sha256 }
+        }
+    )
+    Write-Evidence ($Name + '.json') $rows
+    if (@($rows | Where-Object { -not $_.preserved }).Count -ne 0) { throw ('Data preservation failed: ' + $Name) }
+}
+
+function Get-DurableHomeFiles {
+    $directories = [Collections.Generic.Stack[string]]::new()
+    $directories.Push($env:SHANQIAO_HOME)
+    while ($directories.Count -gt 0) {
+        foreach ($item in Get-ChildItem -LiteralPath $directories.Pop() -Force) {
+            $relative = [IO.Path]::GetRelativePath($env:SHANQIAO_HOME, $item.FullName)
+            if ($relative -match '^(dsh-runtimes|cache)(\\|/|$)|(^|[\\/])node_modules([\\/]|$)|^data[\\/]knowledge-local[\\/](package|models)([\\/]|$)') { continue }
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Durable product data must not escape through a link or junction.' }
+            if ($item.PSIsContainer) { $directories.Push($item.FullName) }
+            else { $item.FullName }
+        }
+    }
+}
+
+function Seed-File([string] $Path, [string] $Content, [switch] $Legacy) {
+    New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($Path)) -Force | Out-Null
+    [IO.File]::WriteAllText($Path, $Content, [Text.UTF8Encoding]::new($false))
+    if ($Legacy) { $legacyFiles.Add($Path) }
+}
+
+function Get-Integrations {
+    $uninstallEntries = @(
+        foreach ($base in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall', 'HKCU:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall')) {
+            if (-not (Test-Path $base)) { continue }
+            foreach ($key in Get-ChildItem $base) {
+                if ($key.GetValue('DisplayName') -eq '山桥AI平台' -or $key.GetValue('InstallLocation') -eq $install) {
+                    [ordered]@{ key = $key.Name; display_name = $key.GetValue('DisplayName'); display_version = $key.GetValue('DisplayVersion'); install_location = $key.GetValue('InstallLocation'); uninstall_string = $key.GetValue('UninstallString'); publisher = $key.GetValue('Publisher') }
+                }
+            }
+        }
+    )
+    $protocolPath = 'HKCU:\Software\Classes\shanqiao\shell\open\command'
+    $protocol = if (Test-Path $protocolPath) { (Get-Item $protocolPath).GetValue('') } else { $null }
+    $shell = New-Object -ComObject WScript.Shell
+    $links = @(
+        try {
+            $folders = @(
+                @{ kind = 'desktop'; path = [Environment]::GetFolderPath('DesktopDirectory') },
+                @{ kind = 'start-menu'; path = [Environment]::GetFolderPath('StartMenu') },
+                @{ kind = 'start-menu'; path = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu' }
+            )
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($folder in $folders) {
+                if (-not (Test-Path -LiteralPath $folder.path)) { continue }
+                foreach ($file in Get-ChildItem -LiteralPath $folder.path -Filter '*.lnk' -Recurse -File) {
+                    if (-not $seen.Add($file.FullName)) { continue }
+                    $link = $shell.CreateShortcut($file.FullName)
+                    if ($link.TargetPath -eq $env:PRODUCT_EXE -or $file.BaseName -eq '山桥AI平台') {
+                        [ordered]@{ kind = $folder.kind; path = $file.FullName; target = $link.TargetPath; arguments = $link.Arguments; icon = $link.IconLocation }
+                    }
+                    [Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) | Out-Null
+                }
+            }
+        } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) | Out-Null }
+    )
+    return [ordered]@{ uninstall = $uninstallEntries; protocol_command = $protocol; shortcuts = $links }
+}
+
+function Assert-InstalledIntegrations($Value) {
+    if ($Value.uninstall.Count -ne 1 -or $Value.uninstall[0].install_location.TrimEnd('\') -ne $install -or $Value.uninstall[0].display_name -ne '山桥AI平台') {
+        throw 'Installed Apps registration must uniquely identify the Chinese product and isolated install directory.'
+    }
+    if (-not $Value.protocol_command -or -not $Value.protocol_command.Contains($env:PRODUCT_EXE)) { throw 'shanqiao:// protocol registration does not target the installed executable.' }
+    foreach ($kind in @('desktop', 'start-menu')) {
+        if (@($Value.shortcuts | Where-Object { $_.kind -eq $kind -and $_.target -eq $env:PRODUCT_EXE -and [IO.Path]::GetFileNameWithoutExtension($_.path) -eq '山桥AI平台' }).Count -lt 1) {
+            throw ('Missing Chinese-named installed shortcut: ' + $kind)
+        }
+    }
+}
+
+try {
+    Invoke-Stage 'prepare-isolated-windows-environment' {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ValidationKnownFolders {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHSetKnownFolderPath(ref Guid id, uint flags, IntPtr token, string path);
+    [DllImport("shell32.dll")]
+    private static extern int SHGetKnownFolderPath(ref Guid id, uint flags, IntPtr token, out IntPtr path);
+    public static string Get(Guid id) {
+        IntPtr value;
+        Marshal.ThrowExceptionForHR(SHGetKnownFolderPath(ref id, 0, IntPtr.Zero, out value));
+        try { return Marshal.PtrToStringUni(value); } finally { Marshal.FreeCoTaskMem(value); }
+    }
+    public static void Set(Guid id, string path) { Marshal.ThrowExceptionForHR(SHSetKnownFolderPath(ref id, 0, IntPtr.Zero, path)); }
+}
+'@
+        foreach ($folder in @(
+            @{ id = [Guid]'3EB685DB-65F9-4CF6-A03A-E3EF65729F3D'; env = 'APPDATA'; name = 'Roaming' },
+            @{ id = [Guid]'F1B32785-6FBA-4FCF-9D55-7B8E7F157091'; env = 'LOCALAPPDATA'; name = 'Local' }
+        )) {
+            $path = Join-Path $root ('user\' + $folder.name)
+            New-Item -ItemType Directory -Path $path -Force | Out-Null
+            $knownFolders.Add(@{ id = $folder.id; original = [ValidationKnownFolders]::Get($folder.id) })
+            [ValidationKnownFolders]::Set($folder.id, $path)
+            if ([ValidationKnownFolders]::Get($folder.id) -ne $path) { throw 'Windows Known Folder redirection did not take effect.' }
+            [Environment]::SetEnvironmentVariable($folder.env, $path)
+        }
+        $env:TEMP = Join-Path $private 'temp'
+        $env:TMP = $env:TEMP
+        New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
+        Seed-File (Join-Path $env:DSH_HOME 'settings.yaml') "locale:`n  preference: en-US`n"
+        Seed-File (Join-Path $env:DSH_HOME 'profiles\desktop\cordis.patch.yml') "- id: locale`n  config:`n    preference: en-US`n" -Legacy
+        $legacyFiles.Add((Join-Path $env:DSH_HOME 'settings.yaml'))
+        Seed-File (Join-Path $env:DSH_HOME 'sessions\legacy-validation\history.marker') 'legacy-history-must-not-be-adopted-or-removed' -Legacy
+        Seed-File (Join-Path $root 'projects\legacy-project\project.marker') 'legacy-project-must-survive' -Legacy
+        foreach ($legacyName in @('DeepSeek Harness', '@deepseek-ai\dsh-desktop')) {
+            Seed-File (Join-Path $env:APPDATA ($legacyName + '\desktop\locale-cache')) 'en-US' -Legacy
+            Seed-File (Join-Path $env:APPDATA ($legacyName + '\legacy.marker')) 'legacy-brand-appdata-must-survive' -Legacy
+        }
+        Seed-File (Join-Path $env:LOCALAPPDATA 'dsh-desktop-updater\legacy.marker') 'legacy-updater-cache-must-survive' -Legacy
+        Seed-File (Join-Path $env:APPDATA '山桥AI平台\desktop\locale-cache') 'zh-CN'
+        Seed-File (Join-Path $env:SHANQIAO_HOME 'preservation.marker') 'shanqiao-home-must-survive'
+        Seed-File (Join-Path $root 'projects\shanqiao-project\project.marker') 'shanqiao-project-must-survive'
+        $script:legacySnapshot = @(Snapshot-Files $legacyFiles.ToArray())
+        Write-Evidence 'legacy-baseline.json' $legacySnapshot
+        $script:setupReady = $true
+    }
+    if ($setupReady) {
+        Invoke-Stage 'installer-identity' {
+            $input = Get-Content -LiteralPath (Join-Path $evidence 'input.json') -Raw | ConvertFrom-Json
+            $executables = @(Get-ChildItem -LiteralPath (Join-Path $root 'artifact') -Recurse -File -Filter '*.exe')
+            if ($executables.Count -ne 1 -or $executables[0].Name -notmatch '^山桥AI平台-.+\.exe$') { throw 'Artifact must contain exactly one Chinese-named 山桥AI平台 installer EXE.' }
+            $hash = (Get-FileHash -LiteralPath $executables[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -ne $input.expected_sha256) { throw 'Installer SHA-256 differs from the authorized dispatch digest.' }
+            $script:installer = $executables[0].FullName
+            Write-Evidence 'installer.json' @{ source_run_id = $input.run_id; name = $executables[0].Name; bytes = $executables[0].Length; sha256 = $hash; authenticode_status = [string](Get-AuthenticodeSignature -LiteralPath $installer).Status; windows_execution = 'running'; build_performed = $false }
+        }
+        if ($null -ne $installer) {
+            Invoke-Stage 'install' {
+                $script:installAttempted = $true
+                # NSIS requires /D last, without quotes, including when the directory has spaces.
+                Invoke-BoundedProcess 'install' $installer @() 480 ('/S /D=' + $install)
+                Stop-ProductProcesses
+                if (-not (Test-Path -LiteralPath $env:PRODUCT_EXE -PathType Leaf)) { throw 'Installer did not create the expected product executable.' }
+                $script:firstVersion = (Get-Item -LiteralPath $env:PRODUCT_EXE).VersionInfo.ProductVersion
+                $script:firstExeHash = (Get-FileHash -LiteralPath $env:PRODUCT_EXE -Algorithm SHA256).Hash
+                $script:installedIntegration = Get-Integrations
+                Write-Evidence 'installed-integrations.json' $installedIntegration
+                Assert-InstalledIntegrations $installedIntegration
+                Assert-Snapshot 'legacy-after-install' $legacySnapshot
+            }
+            if (Test-Path -LiteralPath $env:PRODUCT_EXE -PathType Leaf) {
+                Invoke-Stage 'temporary-playwright-dependencies' {
+                    $npmCli = Join-Path (Split-Path (Get-Command node.exe).Source) 'node_modules\npm\bin\npm-cli.js'
+                    Invoke-BoundedProcess 'npm-install' (Get-Command node.exe).Source @($npmCli, 'install', '--prefix', $env:PLAYWRIGHT_ROOT, '--no-audit', '--no-fund', '--ignore-scripts', '--no-package-lock', 'playwright@1.58.2', 'fflate@0.8.2') 180
+                }
+                Invoke-Stage 'installed-electron-ui' {
+                    Stop-ProductProcesses
+                    # ui.mjs owns Electron's desktop profile, the gateway origin, and its normal shutdown.
+                    Invoke-BoundedProcess 'ui' (Get-Command node.exe).Source @((Join-Path $PSScriptRoot 'ui.mjs')) 2280
+                }
+            }
+        }
+    }
+} finally {
+    if ($setupReady) {
+        Invoke-Stage 'stop-electron-before-lifecycle' { Stop-ProductProcesses }
+        Invoke-Stage 'snapshot-preserved-data' {
+            $files = [Collections.Generic.List[string]]::new()
+            $files.AddRange([string[]]$legacyFiles.ToArray())
+            $files.Add((Join-Path $env:SHANQIAO_HOME 'preservation.marker'))
+            $files.Add((Join-Path $root 'projects\shanqiao-project\project.marker'))
+            $manifest = Join-Path $root 'preserve-files.json'
+            if (Test-Path -LiteralPath $manifest) {
+                $requested = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -NoEnumerate
+                if ($requested -isnot [Array] -or $requested.Count -gt 10000) { throw 'preserve-files.json must be an array of at most 10000 private file paths.' }
+                foreach ($path in $requested) {
+                    if ($path -isnot [string]) { throw 'Preservation manifest paths must be strings.' }
+                    $files.Add($path)
+                }
+            }
+            # Include real settings, account state and knowledge index even when UI lists only projects.
+            foreach ($path in Get-DurableHomeFiles) { $files.Add($path) }
+            $script:preserveSnapshot = @(Snapshot-Files $files.ToArray())
+            Write-Evidence 'preservation-baseline.json' $preserveSnapshot
+        }
+        if ($installAttempted -and (Test-Path -LiteralPath $env:PRODUCT_EXE)) {
+            Invoke-Stage 'same-version-overwrite-not-cross-version-upgrade' {
+                Stop-ProductProcesses
+                Invoke-BoundedProcess 'same-version-overwrite' $installer @() 480 ('/S /D=' + $install)
+                Stop-ProductProcesses
+                $afterVersion = (Get-Item -LiteralPath $env:PRODUCT_EXE).VersionInfo.ProductVersion
+                $afterHash = (Get-FileHash -LiteralPath $env:PRODUCT_EXE -Algorithm SHA256).Hash
+                Write-Evidence 'same-version-overwrite.json' @{ scope = 'Same installer/version overwrite only; NOT cross-version upgrade or updater acceptance.'; before_version = $firstVersion; after_version = $afterVersion; executable_sha256_unchanged = $afterHash -eq $firstExeHash }
+                if ($afterVersion -ne $firstVersion -or $afterHash -ne $firstExeHash) { throw 'Same-version overwrite changed executable identity.' }
+                $value = Get-Integrations
+                Write-Evidence 'overwritten-integrations.json' $value
+                Assert-InstalledIntegrations $value
+            }
+            Invoke-Stage 'data-after-overwrite' { Assert-Snapshot 'preserved-after-overwrite' $preserveSnapshot }
+        }
+        if ($installAttempted) {
+            Invoke-Stage 'uninstall' {
+                Stop-ProductProcesses
+                $uninstallers = @(Get-ChildItem -LiteralPath $install -Filter 'Uninstall *.exe' -File -ErrorAction Stop)
+                if ($uninstallers.Count -ne 1) { throw 'Expected exactly one installed product uninstaller.' }
+                $copy = Join-Path $private 'uninstall.exe'
+                Copy-Item -LiteralPath $uninstallers[0].FullName -Destination $copy
+                # Running a private copy with _? avoids the NSIS asynchronous self-copy handoff.
+                Invoke-BoundedProcess 'uninstall' $copy @() 240 ('/S _?=' + $install)
+                if (Test-Path -LiteralPath $env:PRODUCT_EXE) { throw 'Product executable remains after uninstallation.' }
+                $value = Get-Integrations
+                Write-Evidence 'uninstalled-integrations.json' $value
+                if ($value.uninstall.Count -ne 0 -or $value.shortcuts.Count -ne 0 -or $value.protocol_command) { throw 'Product registration or shortcuts remain after uninstallation.' }
+                if ($null -ne $installedIntegration) {
+                    foreach ($link in $installedIntegration.shortcuts) {
+                        if (Test-Path -LiteralPath $link.path) { throw 'An originally installed shortcut remains after uninstallation.' }
+                    }
+                }
+            }
+        }
+        Invoke-Stage 'data-after-uninstall' { Assert-Snapshot 'preserved-after-uninstall' $preserveSnapshot }
+        Invoke-Stage 'legacy-isolation-after-uninstall' { Assert-Snapshot 'legacy-after-uninstall' $legacySnapshot }
+    }
+    Invoke-Stage 'final-process-cleanup' { Stop-ProductProcesses }
+    Invoke-Stage 'firewall-cleanup' {
+        $removed = @(
+            foreach ($rule in Get-NetFirewallRule -Name 'BuddyValidation-*' -ErrorAction SilentlyContinue) {
+                $applications = @($rule | Get-NetFirewallApplicationFilter)
+                if (@($applications | Where-Object { $_.Program -eq $env:PRODUCT_EXE }).Count -gt 0) {
+                    $rule | Remove-NetFirewallRule
+                    $rule.Name
+                }
+            }
+        )
+        Write-Evidence 'firewall-cleanup.json' @{ removed_owned_rules = $removed }
+    }
+    foreach ($folder in $knownFolders) {
+        Invoke-Stage ('restore-known-folder-' + $folder.id) { [ValidationKnownFolders]::Set($folder.id, $folder.original) }
+    }
+    foreach ($key in $oldEnvironment.Keys) { [Environment]::SetEnvironmentVariable($key, $oldEnvironment[$key]) }
+    $failed = @($stages | Where-Object { $_.status -ne 'passed' })
+    Write-Evidence 'result.json' @{ windows_executed = $true; platform = [Environment]::OSVersion.VersionString; node = (& node --version); status = $(if ($failed.Count -eq 0) { 'passed' } else { 'failed' }); failed_stages = @($failed | ForEach-Object { $_.stage }); cross_version_upgrade = 'not tested'; sensitive_material = 'Private temporary directories only; DB, source bundle, credentials and raw logs are not uploaded.' }
+}
+if (@($stages | Where-Object { $_.status -ne 'passed' }).Count -gt 0) { exit 1 }

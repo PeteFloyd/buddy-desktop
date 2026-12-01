@@ -1,3 +1,4 @@
+import { desktopArtifactBasename } from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -22,7 +23,7 @@ class Store implements InstalledUpdatePublicationStore {
   async publicRead(url: string) {
     if (this.failure === 'public') return digest(Buffer.from('stale public bytes'))
     expect(url).not.toContain('?')
-    return this.read(new URL(url).pathname.slice(1))
+    return this.read(decodeURIComponent(new URL(url).pathname.slice(1)))
   }
   async put(key: string, object: Parameters<InstalledUpdatePublicationStore['put']>[1]) {
     this.writes.push({ key, immutable: object.forbidOverwrite })
@@ -52,7 +53,7 @@ async function fixture(body: (context: {
     for (const version of run.versions) {
       const directory = join(run.root, version, 'installer')
       await mkdir(directory, { recursive: true })
-      const name = `deepseek-harness-${version}-win-x64.exe`
+      const name = desktopArtifactBasename({ version, os: 'win', arch: 'x64' }) + '.exe'
       const bytes = Buffer.from(`inert installer ${version}`)
       await writeFile(join(directory, name), bytes)
       await writeFile(join(directory, `${name}.blockmap`), 'inert map')

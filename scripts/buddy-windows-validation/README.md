@@ -1,0 +1,7 @@
+# Windows 安装成品验收
+
+从既有成功打包的 Run 下载安装包并核对 SHA-256，在原生 Windows runner 上安装和启动 Electron。通过实际欢迎窗、文件夹选择器和对话工具执行登录、制度回读和个人资料检索，最后覆盖安装并卸载。结果与截图上传为验收 artifact。
+
+工作流为 `buddy-windows-validation.yml`。输入 `run_id`、`expected_sha256` 和 `gateway_bundle`。网关源码输入为当前 `buddy-auth-server/src` 除 CLI 外的运行文件，用 ustar+gzip+base64 编码，长度上限 32000 字符。源代码及临时账号留在 runner 私有目录。外部 IdP、HQ 和模型采用受控 HTTP 服务，真实网关与安装包业务代码原样执行。真实企业认证和 HQ 授权另行验收。
+
+先用 `node scripts/buddy-windows-validation/input.mjs --json <dispatch.json>` 校验派发输入。Linux 可运行 `node --test scripts/buddy-windows-validation/input.test.mjs` 和 `node --check`，实际 Windows 结果以对应 Actions Run 的 artifact 为准。相同安装包覆盖安装只证明同版本覆盖，跨版本升级仍需两个不同版本的产品。

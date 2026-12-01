@@ -67,8 +67,15 @@ function hostAddonBuilt(): boolean {
     if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error
     return false
   }
-  const manifest = JSON.parse(readFileSync(prebuilds, 'utf8')) as { readonly binaries: readonly { readonly path: string }[] }
-  return manifest.binaries.every(binary => existsSync(join(dirname(prebuilds), binary.path)))
+  const manifest = JSON.parse(readFileSync(prebuilds, 'utf8')) as {
+    readonly binaries: readonly { readonly tool: string; readonly libc?: string; readonly path: string }[]
+  }
+  const libc = platform === 'linux'
+    ? ((process.report.getReport() as { header: { glibcVersionRuntime?: string } }).header.glibcVersionRuntime ? 'glibc' : 'musl')
+    : undefined
+  // The host-only build emits the flock addon for the running libc.
+  const addons = manifest.binaries.filter(binary => binary.tool === 'flock' && binary.libc === libc)
+  return addons.length > 0 && addons.every(binary => existsSync(join(dirname(prebuilds), binary.path)))
 }
 
 async function buildNativeSystem(): Promise<void> {

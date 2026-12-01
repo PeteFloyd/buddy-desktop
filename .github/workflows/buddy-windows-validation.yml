@@ -1,0 +1,75 @@
+name: 山桥AI平台 · Windows 成品验收
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Existing unsigned packaging run (no build is performed)'
+        type: string
+        required: true
+        default: '46646129057'
+      expected_sha256:
+        description: 'Expected SHA-256 of the single Chinese-named installer'
+        type: string
+        required: true
+        default: '16ec418efacff73e6a32bd049d051a53f5bcd0fe4213de12c45b5a148f6b79e1'
+      gateway_bundle:
+        description: 'Canonical base64 of gzip ustar containing real src/ (max 32000 characters; never logged)'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VALIDATION_ROOT: ${{ runner.temp }}/buddy-validation-${{ github.run_id }}-${{ github.run_attempt }}
+      GATEWAY_ROOT: ${{ runner.temp }}/buddy-validation-${{ github.run_id }}-${{ github.run_attempt }}/gateway
+      DSH_TELEMETRY_DISABLED: '1'
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/buddy-windows-validation
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24'
+      - name: Create private validation workspace
+        run: |
+          New-Item -ItemType Directory -Path $env:VALIDATION_ROOT -ErrorAction Stop | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $env:VALIDATION_ROOT 'evidence') -ErrorAction Stop | Out-Null
+          @{ windows_executed = $false; status = 'pending'; scope = 'Existing installer only; no build or cross-version upgrade' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:VALIDATION_ROOT 'evidence/result.json') -Encoding utf8
+      - name: Validate inputs and extract the restricted gateway source archive
+        id: input
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+          GATEWAY_BUNDLE: ${{ inputs.gateway_bundle }}
+        run: node scripts/buddy-windows-validation/input.mjs
+      - name: Download the existing unsigned installer
+        uses: actions/download-artifact@v4
+        with:
+          name: shanqiao-ai-platform-windows-unsigned
+          run-id: ${{ steps.input.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ env.VALIDATION_ROOT }}/artifact
+      - name: Validate the installed Windows product and its lifecycle
+        timeout-minutes: 52
+        run: ./scripts/buddy-windows-validation/run.ps1
+      - name: Upload only sanitized validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buddy-windows-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.VALIDATION_ROOT }}/evidence/
+          if-no-files-found: warn
+          include-hidden-files: false
+          retention-days: 14
