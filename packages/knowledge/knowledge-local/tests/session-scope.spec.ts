@@ -208,6 +208,51 @@ describe('per-Session document scope', () => {
     expect(await ask(b, 'OVER-B-MARKER')).toEqual([join(folderB, 'note.md')])
   }, 120_000)
 
+  it('makes a concurrent second use wait for the same session’s sync', async () => {
+    // Readiness covers activation AND the first reconciliation, so a second
+    // caller cannot observe an empty index while the first one is syncing.
+    const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-wait-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    const packageRoot = join(root, 'package')
+    await preparedHome(root, packageRoot)
+    vi.stubEnv('DSH_HOME', join(root, 'home'))
+    const folder = join(root, 'wait-docs')
+    await mkdir(folder)
+    await writeFile(join(folder, 'note.md'), 'WAIT-MARKER 等')
+
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+    await ctx.plugin(FakeAccount)
+    const harness = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(KnowledgeLocal as never, {
+      documentsRoot: '', packageRoot, databaseRoot: join(root, 'db'), modelCache: join(root, 'mc'), nodeExecutable: process.execPath,
+    })
+    const agent = await harness.create(brandString<SessionId>('wait-one'), { provider: 'mock', model: 'mock' }, { cwd: folder })
+    const firstUse = async (): Promise<string> => await ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
+      callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
+    }) as string
+
+    // Two first uses overlap; both must report a completed sync, never an
+    // early "ready" while the other is still reconciling.
+    const [one, two] = await Promise.all([firstUse(), firstUse()])
+    expect(one).toContain('已就绪')
+    expect(two).toContain('已就绪')
+    expect(one).not.toContain('未完成')
+    expect(two).not.toContain('未完成')
+
+    // Immediately afterwards the folder's file is already searchable.
+    await ctx.tools.execute({
+      agent, signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+    })
+    const batch = await ctx.tools.execute({
+      agent, signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'WAIT-MARKER' }) }],
+    })
+    expect(hitsOf(batch.results[0]!.result).map(hit => hit.filePath)).toEqual([join(folder, 'note.md')])
+  }, 120_000)
+
   it('re-scopes only the Session that moved, never the other', async () => {
     // A Session's own move must not change what another open Session sees.
     const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-move-'))
@@ -260,8 +305,18 @@ describe('per-Session document scope', () => {
     }
     expect(movedNow).toBe(folderC)
 
-    // The Session that did not move still answers from its original folder:
-    // its own server is untouched by the other Session's move.
-    await vi.waitFor(() => { expect(ctx.tools.get('mcp__local-knowledge__load_tools', still)).toBeDefined() })
+    // The Session that did not move still answers from A: its own server and
+    // index are untouched by the other Session's move.
+    await ctx.tools.execute({
+      agent: still,
+      signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
+    })
+    const stillBatch = await ctx.tools.execute({
+      agent: still,
+      signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'A-MARKER' }) }],
+    })
+    expect(hitsOf(stillBatch.results[0]!.result).map(hit => hit.filePath)).toEqual([join(folderA, 'note.md')])
   }, 120_000)
 })

@@ -42,7 +42,15 @@ const tools = [
  * only `structuredContent` therefore fails here, as it would in production.
  */
 function text(value) {
-  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }], isError: false }
+  // The real server appends configuration/model warnings as extra text blocks
+  // after the JSON document; a caller must read the first one, not concatenate.
+  return {
+    content: [
+      { type: 'text', text: JSON.stringify(value, null, 2) },
+      { type: 'text', text: 'Warning: fixture warning block after the payload' },
+    ],
+    isError: false,
+  }
 }
 
 function call(name, args) {

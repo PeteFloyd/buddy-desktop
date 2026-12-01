@@ -207,7 +207,13 @@ export async function apply(
    * folder's index: A and B open at once never answer from each other, and
    * returning to A resumes A's own mount instead of B's.
    */
-  const mounts = new Map<Agent, { accountId: string; folder: string; scope: Scope; ready: Promise<void> }>()
+  const mounts = new Map<Agent, { accountId: string; folder: string; scope: Scope; ready: Promise<string | undefined> }>()
+  /**
+   * Per-Session serialization. Two first uses can start in the same step; the
+   * second must wait for the first mount (and so for its sync) rather than
+   * racing it into a second scope.
+   */
+  const inFlight = new WeakMap<Agent, { accountId: string; folder: string; ready: Promise<string | undefined> }>()
   /**
    * The lifecycle generation: bumped when the identity changes or the plugin
    * is disposed, never by one Session's own withdrawal. A mount that suspends
@@ -309,14 +315,34 @@ export async function apply(
    * Mount the server for one (employee, folder) scope. Preparation happens here,
    * on first use, and never at sign-in: a normal conversation downloads nothing.
    */
-  const scope = async (agent: Agent, accountId: string, folder: string): Promise<void> => {
+  const scope = (agent: Agent, accountId: string, folder: string, signal: AbortSignal): Promise<string | undefined> => {
+    // Reserve synchronously: two first uses in one step both call this before
+    // either awaits, so a check-then-await would let both start a mount.
+    const claimed = inFlight.get(agent)
+    if (claimed !== undefined) {
+      if (claimed.accountId === accountId && claimed.folder === folder) return claimed.ready
+      return claimed.ready.catch(() => undefined).then(() => mountScope(agent, accountId, folder, signal))
+    }
+    const ready = mountScope(agent, accountId, folder, signal)
+    inFlight.set(agent, { accountId, folder, ready })
+    void ready.catch(() => undefined).finally(() => {
+      if (inFlight.get(agent)?.ready === ready) inFlight.delete(agent)
+    })
+    return ready
+  }
+  /**
+   * Mount one (employee, folder) scope for a Session. Callers reach this only
+   * through {@link scope}, which keeps one mount per Session.
+   */
+  const mountScope = async (agent: Agent, accountId: string, folder: string, signal: AbortSignal): Promise<string | undefined> => {
     const existing = mounts.get(agent)
     if (existing?.accountId === accountId && existing.folder === folder) {
-      await existing.ready
-      return
+      // The same folder may be asked again while its index is still filling:
+      // wait for the mount's own readiness, then report any unfinished sync.
+      return await existing.ready
     }
     withdraw(agent)
-    if (accountId === '' || disposed) return
+    if (accountId === '' || disposed) return undefined
     const mine = epoch
     const myAgentEpoch = epochOf(agent)
     const paths = resolveKnowledgePaths(resolved, folder, accountId)
@@ -332,13 +358,17 @@ export async function apply(
     }
     // The identity may have changed, or the plugin been disposed, while the
     // preparation ran: then this one may never be published.
-    if (disposed || epoch !== mine || epochOf(agent) !== myAgentEpoch) return
+    if (disposed || epoch !== mine || epochOf(agent) !== myAgentEpoch) return undefined
     // The server mounts under the requesting Agent's own scope, so its tools
     // and its index belong to that Session and end with it. Activation awaits
     // the initial connection and tool sync, so the caller's first search never
     // runs against a server that is still connecting.
     const scoped = createScope(ctx, agent)
-    const ready = (async () => {
+    // Readiness covers activation AND the folder's first reconciliation: the
+    // server's `query_documents` only reads what is already indexed, so a
+    // mounted-but-unsynced folder would answer "no documents" to a real
+    // question. Anything else waiting on this mount thereby waits for the index.
+    const ready: Promise<string | undefined> = (async () => {
       try {
         const entry = knowledgeServerEntry(resolved, paths, folder)
         await scoped.ctx.plugin(McpClient, McpClient.Config({
@@ -351,18 +381,18 @@ export async function apply(
         await scoped.dispose()
         throw error
       }
+      // A denied or failed sync is reported, not hidden: the folder stays
+      // queryable but the caller must know its index may be incomplete.
+      return await syncNow(agent, signal).catch((error: unknown) =>
+        error instanceof Error ? error.message : String(error))
     })()
     mounts.set(agent, { accountId, folder, scope: scoped, ready })
     try {
-      await ready
+      return await ready
     } catch (error) {
-      mounts.delete(agent)
+      if (mounts.get(agent)?.ready === ready) mounts.delete(agent)
       throw error
     }
-    // A freshly mounted folder is queryable only once its own files are
-    // indexed: the server owns ingestion, so reconcile it here. Every path that
-    // reaches a new folder — a first use and a workspace move alike — gets this.
-    await syncNow(agent, new AbortController().signal).catch(() => undefined)
   }
 
   /**
@@ -510,8 +540,9 @@ export async function apply(
       if (agent === undefined) return '尚未打开任何文件夹，无法检索个人资料。'
       const next = folderOf(agent.session as SessionLike)
       if (next === '') return '尚未打开任何文件夹，无法检索个人资料。'
+      let unfinished: string | undefined
       try {
-        await scope(agent, account, next)
+        unfinished = await scope(agent, account, next, exec.signal)
       } catch (error) {
         // Only an identity change can cancel a preparation; a failure on the
         // same account is reported and retried on the next call.
@@ -523,7 +554,11 @@ export async function apply(
         return `个人资料首次准备失败（${state.status === 'failed' ? state.reason : 'unknown'}），请检查网络后重试。`
       }
       if (!mounts.has(agent)) return '个人资料尚未就绪，请重试。'
-      return '个人资料已就绪，可继续检索或同步。'
+      // An unfinished reconciliation is named: the folder is mounted, but its
+      // index may not contain every file yet.
+      return unfinished === undefined
+        ? '个人资料已就绪，可继续检索或同步。'
+        : `个人资料已就绪，但首次同步未完成（${unfinished}），可再次尝试。`
     },
   })), 'knowledge-local: first use')
 
@@ -538,7 +573,10 @@ export async function apply(
         if (agent === undefined || !mounts.has(agent)) return
         const next = folderOf(session)
         if (next === '' || next === mounts.get(agent)?.folder) return
-        if (activeAccount !== '') void scope(agent, activeAccount, next).catch(() => undefined)
+        // A background re-scope keeps its own lifetime signal: the move is
+        // Host-initiated, so there is no caller to cancel it. Its readiness is
+        // still what a later search waits on.
+        if (activeAccount !== '') void scope(agent, activeAccount, next, lifetime.signal).catch(() => undefined)
       })
       return () => { off() }
     }, 'knowledge-local: follow workspace moves')
