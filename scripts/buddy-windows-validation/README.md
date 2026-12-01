@@ -6,6 +6,8 @@
 
 工作流日志只输出场景编号和运行状态，便于观察首次下载等长步骤；账号、工具回包及原始子进程输出不进入进度日志。
 
+个人资料首次使用先强制终止实际观察到的 Electron pnpm 准备子进程，核对失败提示与临时目录清理，再在同一桌面进程重试真实安装、检索和同步。此场景验证安装中断恢复，不等同于网络丢包试验。
+
 先用 `node scripts/buddy-windows-validation/input.mjs --json <dispatch.json>` 校验派发输入。Linux 可运行 `node --test scripts/buddy-windows-validation/input.test.mjs` 和 `node --check`，实际 Windows 结果以对应 Actions Run 的 artifact 为准。相同安装包覆盖安装只证明同版本覆盖，跨版本升级仍需两个不同版本的产品。
 
 `buddy-windows-lifecycle.yml` 另行安装真实一期 DSH 和上一版山桥，再用日期版升级，覆盖默认、相对和绝对数据目录及卸载保留。每次启动通过 `ready.mjs` 等待可见的登录或已登录工作区控件，空白 CDP 页面不算启动成功。

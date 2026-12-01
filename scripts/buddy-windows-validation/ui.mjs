@@ -24,7 +24,7 @@ const report = {
   status: 'running',
   entry: 'Installed Chinese EXE; unmodified Electron main and desktop profile; Playwright CDP renderer',
   substitutes: ['Company IdP HTTP server', 'HQ HTTP server', 'OpenAI-compatible model HTTP server'],
-  gaps: ['真实公司SSO/HQ/模型由负责人另验', '同一EXE覆盖安装不等于跨版本升级', '未安装旧DSH二进制；只验证旧配置/语言/历史/项目标记保留', '未覆盖下载中断重试、自定义索引父目录、默认/相对SHANQIAO_HOME', 'Midscene/Stagehand未配置，本轮使用Playwright和Windows UIAutomation'],
+  gaps: ['真实公司SSO/HQ/模型由负责人另验', '同一EXE覆盖安装不等于跨版本升级，另见生命周期工作流', '本工作流只验证旧配置/项目标记，真实旧DSH共存另见生命周期工作流', '未覆盖自定义索引父目录', 'Midscene/Stagehand未配置，本轮使用Playwright和Windows UIAutomation'],
   cases: [],
 }
 let gateway, child, browser, page, launchNumber = 0
@@ -338,6 +338,22 @@ try {
     }, ['native-workspace-and-ordinary-chat'])
   }
   gateway.control.hq('match')
+  await scenario('personal-interrupted-preparation', async () => {
+    const interruption = native('interrupt-install', [
+      '-Executable', executable,
+      '-Directory', join(home, 'data', 'knowledge-local', 'package.staging'),
+      '-Output', join(evidence, 'personal-install-interruption.json'),
+    ]).then(() => ({ ok: true }), error => ({ error }))
+    const plan = await ask('personal-interrupt', '首次准备个人资料。', [prepare()], 120_000)
+    const outcome = await interruption
+    if (outcome.error) throw outcome.error
+    const content = JSON.stringify(plan.results)
+    assert.match(content, /个人资料首次准备失败/)
+    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package')), false)
+    await poll(() => !existsSync(join(home, 'data', 'knowledge-local', 'package.staging')))
+    assert.equal(await page.locator('[data-signed-out="false"]').count(), 1)
+    return { termination: 'only observed Electron pnpm preparation child', desktopPid: child.pid, failedPreparationVisible: true, stagingCleaned: true, retry: 'next scenario in same desktop process' }
+  }, ['native-workspace-and-ordinary-chat'])
   await scenario('personal-first-download-docx-pdf', async () => {
     const plan = await ask('personal-first', '查我的个人资料：项目周报约定及差旅材料，分别返回编号。', [prepare(), load(), query('项目周报约定与差旅报销编号')], 32 * 60_000)
     const content = queryContent(plan)

@@ -1,5 +1,5 @@
 param(
-  [Parameter(Mandatory)][ValidateSet('pick', 'snapshot', 'watch', 'offline-on', 'offline-off')][string]$Action,
+  [Parameter(Mandatory)][ValidateSet('pick', 'snapshot', 'watch', 'interrupt-install', 'offline-on', 'offline-off')][string]$Action,
   [int]$ProductPid,
   [string]$Directory,
   [string]$Output,
@@ -9,6 +9,29 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 switch ($Action) {
+  'interrupt-install' {
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    $installer = $null
+    do {
+      $matches = @(Get-CimInstance Win32_Process | Where-Object {
+        $_.ExecutablePath -eq $Executable -and $_.CommandLine -and
+        ([string]$_.CommandLine).Contains($Directory) -and
+        ([string]$_.CommandLine).Contains('pnpm.mjs') -and
+        ([string]$_.CommandLine).Contains('mcp-local-rag@0.23.3')
+      })
+      if ($matches.Count -gt 1) { throw 'Concurrent plugin installers detected before interruption.' }
+      if ($matches.Count -eq 1) { $installer = $matches[0]; break }
+      Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($null -eq $installer) { throw 'No installed Electron plugin preparation process found.' }
+    $process = Get-Process -Id $installer.ProcessId -ErrorAction Stop
+    try {
+      $process.Kill($true)
+      if (-not $process.WaitForExit(15000)) { throw 'Interrupted installer did not exit.' }
+      @{ processId = $installer.ProcessId; parentProcessId = $installer.ParentProcessId; stagingDirectory = $Directory; interruption = 'forced termination of observed plugin preparation child; desktop remains running' } |
+        ConvertTo-Json | Set-Content -LiteralPath $Output -Encoding utf8
+    } finally { $process.Dispose() }
+  }
   'watch' {
     $seen = [Collections.Generic.HashSet[int]]::new()
     [IO.File]::WriteAllText($Output, '')
