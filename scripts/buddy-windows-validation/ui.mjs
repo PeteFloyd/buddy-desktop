@@ -80,6 +80,7 @@ async function scenario(id, action, dependencies = []) {
   if (missing) { report.cases.push({ id, status: 'blocked', reason: `Depends on ${missing}` }); return false }
   const row = { id, status: 'running', startedAt: new Date().toISOString() }
   report.cases.push(row)
+  await writeFile(join(evidence, 'ui-results.json'), JSON.stringify(report, null, 2))
   try { row.details = await action(); row.status = 'passed' }
   catch (error) { row.status = 'failed'; row.error = redact(error.stack); console.error(`${id}: ${redact(error.message)}`) }
   try { await save(id) } catch (error) { row.evidenceError = redact(error.message) }

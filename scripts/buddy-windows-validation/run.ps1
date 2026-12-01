@@ -99,9 +99,29 @@ function Invoke-BoundedProcess([string] $Name, [string] $File, [string[]] $Argum
         $row.pid = $process.Id
         $outTask = $process.StandardOutput.BaseStream.CopyToAsync($out)
         $errTask = $process.StandardError.BaseStream.CopyToAsync($err)
-        if (-not $process.WaitForExit($Seconds * 1000)) {
-            $row.timed_out = $true
-            Stop-Tree $process
+        $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+        $lastProgress = ''
+        while (-not $process.WaitForExit(1000)) {
+            if ([DateTime]::UtcNow -ge $deadline) {
+                $row.timed_out = $true
+                Stop-Tree $process
+                break
+            }
+            if ($Name -eq 'ui') {
+                $uiState = $null
+                try { $uiState = Get-Content -LiteralPath (Join-Path $evidence 'ui-results.json') -Raw -ErrorAction Stop | ConvertFrom-Json }
+                catch {
+                    # The writer may be replacing an incomplete JSON document; the next poll retries it.
+                    $uiState = $null
+                }
+                if ($null -ne $uiState) {
+                    $progress = (@($uiState.cases | ForEach-Object { [string]$_.id + ':' + [string]$_.status })) -join ', '
+                    if ($progress -ne $lastProgress) {
+                        Write-Host ("[Windows acceptance] " + $progress)
+                        $lastProgress = $progress
+                    }
+                }
+            }
         }
         $row.exit_code = $process.ExitCode
         # Detached children retaining inherited pipes must not hang lifecycle cleanup.
