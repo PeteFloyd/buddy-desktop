@@ -198,6 +198,16 @@ async function chooseDirectory(directory, first = false) {
   await page.locator('[data-composer-input][contenteditable="true"]').last().waitFor()
   await poll(async () => (await page.locator('body').innerText()).includes(directory.split(/[\\/]/).at(-1)))
 }
+async function selectSession(key, directory) {
+  const workspace = page.locator('[data-row-key^="workspace:"]').filter({ hasText: directory.split(/[\\/]/).at(-1) })
+  await workspace.waitFor()
+  // Workspace expansion is retained independently of the active session. A
+  // restart can legitimately restore B collapsed while A remains selected.
+  if (await workspace.getAttribute('aria-expanded') === 'false') await workspace.click()
+  const session = page.locator(`[data-row-key="${key}"]`)
+  await session.click()
+  await poll(async () => await session.getAttribute('aria-selected') === 'true')
+}
 async function ask(id, text, steps, timeout = 90_000) {
   const unselected = page.getByRole('button', { name: '请选择模型', exact: true })
   if (await unselected.count()) {
@@ -434,7 +444,7 @@ try {
     assert.ok(sessionB, 'No selected real session in folder B')
   }, ['personal-sync-edited-docx'])
   await scenario('personal-return-folder-a', async () => {
-    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    await selectSession(sessionA, a.directory)
     const plan = await ask('personal-return-a', '重新查询甲目录个人资料的编号。', [prepare(), load(), query('项目周报约定与差旅报销编号')], 180_000)
     const content = queryContent(plan)
     assert.ok(content.includes('A-DOCX-902') && !content.includes('B-DOCX-'), content)
@@ -448,7 +458,7 @@ try {
     await networkProbe('https://registry.npmjs.org/mcp-local-rag', 'blocked', 'offline-external-blocked')
     await networkProbe(`${gateway.origin}/api/health`, 'reachable', 'offline-loopback-reachable')
     await start(); page = await findPage('[data-signed-out="false"]')
-    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    await selectSession(sessionA, a.directory)
     const plan = await ask('personal-offline', '离线重新查询个人资料的项目周报编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
     const content = queryContent(plan)
     assert.ok(content.includes('A-DOCX-902'), content)
@@ -458,7 +468,7 @@ try {
   await scenario('personal-employee-isolation', async () => {
     const before = await indexDirectories()
     await signOut(); await passwordLogin(gateway.users[1])
-    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    await selectSession(sessionA, a.directory)
     const plan = await ask('personal-employee-b', '查询当前目录个人资料。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
     assert.ok(queryContent(plan).includes('A-DOCX-902'))
     const after = await indexDirectories()
@@ -472,16 +482,16 @@ try {
     // Exercise the existing supported configuration; document parsing and index construction stay in the plugin.
     await appendFile(join(home, 'cordis.patch.yml'), `\n- id: knowledge-local\n  config:\n    documentsRoot: ''\n    databaseRoot: ${JSON.stringify(custom)}\n    nodeExecutable: !!js process.env.DSH_DESKTOP_NODE_EXECUTABLE ?? ''\n`)
     await start(); page = await findPage('[data-signed-out="false"]')
-    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    await selectSession(sessionA, a.directory)
     const first = await ask('personal-custom-a', '查询当前甲目录个人资料编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
     assert.ok(queryContent(first).includes('A-DOCX-902') && !queryContent(first).includes('B-DOCX-'))
     assert.equal((await indexDirectories(custom)).length, 1)
-    await page.locator(`[data-row-key="${sessionB}"]`).click()
+    await selectSession(sessionB, b.directory)
     const second = await ask('personal-custom-b', '查询当前乙目录个人资料编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
     assert.ok(queryContent(second).includes('B-DOCX-701') && !queryContent(second).includes('A-DOCX-'))
     assert.equal((await indexDirectories(custom)).length, 2)
     await signOut(); await passwordLogin(gateway.users[0])
-    await page.locator(`[data-row-key="${sessionA}"]`).click()
+    await selectSession(sessionA, a.directory)
     const third = await ask('personal-custom-employee-a', '查询此员工的甲目录个人资料编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
     assert.ok(queryContent(third).includes('A-DOCX-902') && !queryContent(third).includes('B-DOCX-'))
     assert.equal((await indexDirectories(custom)).length, 3)
