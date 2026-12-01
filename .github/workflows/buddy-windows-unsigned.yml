@@ -15,6 +15,11 @@ on:
         type: string
         default: 'http://10.43.5.1:8787'
         required: true
+      build_version:
+        description: 'Optional dated build version extending the product version'
+        type: string
+        default: ''
+        required: false
 
 permissions:
   contents: read
@@ -77,13 +82,21 @@ jobs:
         env:
           DSH_DESKTOP_UNSIGNED: '1'
           BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
-        run: pnpm run package:desktop:win:x64:unsigned --check
+          BUILD_VERSION: ${{ inputs.build_version }}
+        run: |
+          $versionArgs = @()
+          if ($env:BUILD_VERSION) { $versionArgs = @('--build-version', $env:BUILD_VERSION) }
+          pnpm run package:desktop:win:x64:unsigned --check @versionArgs
 
       - name: Package the unsigned .exe
         env:
           DSH_DESKTOP_UNSIGNED: '1'
           BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
-        run: pnpm run package:desktop:win:x64:unsigned
+          BUILD_VERSION: ${{ inputs.build_version }}
+        run: |
+          $versionArgs = @()
+          if ($env:BUILD_VERSION) { $versionArgs = @('--build-version', $env:BUILD_VERSION) }
+          pnpm run package:desktop:win:x64:unsigned @versionArgs
 
       - name: Diagnose git status on packaging failure
         if: failure()
