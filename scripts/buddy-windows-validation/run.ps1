@@ -234,7 +234,7 @@ function Assert-InstalledIntegrations($Value) {
     if ($Value.uninstall.Count -ne 1 -or $Value.uninstall[0].install_location.TrimEnd('\') -ne $install -or $Value.uninstall[0].display_name -ne '山桥AI平台') {
         throw 'Installed Apps registration must uniquely identify the Chinese product and isolated install directory.'
     }
-    if (-not $Value.protocol_command -or -not $Value.protocol_command.Contains($env:PRODUCT_EXE)) { throw 'shanqiao:// protocol registration does not target the installed executable.' }
+    if ($Value.protocol_command -and -not $Value.protocol_command.Contains($env:PRODUCT_EXE)) { throw 'shanqiao:// protocol registration targets another executable.' }
     foreach ($kind in @('desktop', 'start-menu')) {
         if (@($Value.shortcuts | Where-Object { $_.kind -eq $kind -and $_.target -eq $env:PRODUCT_EXE -and [IO.Path]::GetFileNameWithoutExtension($_.path) -eq '山桥AI平台' }).Count -lt 1) {
             throw ('Missing Chinese-named installed shortcut: ' + $kind)
@@ -288,6 +288,7 @@ public static class ValidationKnownFolders {
             Seed-File $marker 'legacy-updater-cache-must-survive' -Legacy
         }
         Seed-File (Join-Path $env:APPDATA '山桥AI平台\desktop\locale-cache') 'zh-CN'
+        Seed-File (Join-Path $env:SHANQIAO_HOME 'settings.yaml') "locale:`n  preference: zh`n"
         Seed-File (Join-Path $env:SHANQIAO_HOME 'preservation.marker') 'shanqiao-home-must-survive'
         Seed-File (Join-Path $root 'projects\shanqiao-project\project.marker') 'shanqiao-project-must-survive'
         $script:legacySnapshot = @(Snapshot-Files $legacyFiles.ToArray())
@@ -327,6 +328,13 @@ public static class ValidationKnownFolders {
                     Stop-ProductProcesses
                     # ui.mjs owns Electron's desktop profile, the gateway origin, and its normal shutdown.
                     Invoke-BoundedProcess 'ui' (Get-Command node.exe).Source @((Join-Path $PSScriptRoot 'ui.mjs')) 2280
+                }
+                Invoke-Stage 'protocol-after-first-launch' {
+                    $integration = Get-Integrations
+                    Write-Evidence 'launched-integrations.json' $integration
+                    if (-not $integration.protocol_command -or -not $integration.protocol_command.Contains($env:PRODUCT_EXE)) {
+                        throw 'First launch did not register shanqiao:// for this executable.'
+                    }
                 }
             }
         }
