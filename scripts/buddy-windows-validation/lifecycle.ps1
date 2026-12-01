@@ -106,7 +106,7 @@ try {
             Run-Installer $final ("/S /D=" + $directory)
             $newVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
             Check ($newVersion -ne $oldVersion) 'Cross-version upgrade must change installed ProductVersion.'
-            Check ((Registration $directory).Count -eq 1) 'Upgrade did not preserve a unique installation record.'
+            Check (@(Registration $directory).Count -eq 1) 'Upgrade did not preserve a unique installation record.'
             Preserved $baseline
             Preserved $legacyBaseline
             Boot $exe 19303 ("final-" + $mode)
@@ -117,7 +117,7 @@ try {
             Copy-Item -LiteralPath $uninstaller[0].FullName -Destination $copy
             Run-Installer $copy ("/S _?=" + $directory)
             Check (-not (Test-Path -LiteralPath $exe)) 'Uninstall left the product executable.'
-            Check ((Registration $directory).Count -eq 0) 'Uninstall left the product registration.'
+            Check (@(Registration $directory).Count -eq 0) 'Uninstall left the product registration.'
             Preserved $baseline
             Preserved $legacyBaseline
             $row.status = 'passed'
