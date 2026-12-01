@@ -184,7 +184,15 @@ async function main(args) {
     return
   }
   demand(args.length === 0, 'Usage: node input.mjs [--json dispatch.json]')
-  const result = validateInputs({ run_id: process.env.RUN_ID, expected_sha256: process.env.EXPECTED_SHA256, gateway_bundle: process.env.GATEWAY_BUNDLE })
+  let inputs = { run_id: process.env.RUN_ID, expected_sha256: process.env.EXPECTED_SHA256, gateway_bundle: process.env.GATEWAY_BUNDLE }
+  if (process.env.GITHUB_EVENT_PATH) {
+    try {
+      inputs = JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH, 'utf8')).inputs
+    } catch (_invalidEvent) {
+      throw new Error('Dispatch event must be valid JSON (input contents withheld)')
+    }
+  }
+  const result = validateInputs(inputs)
   delete process.env.GATEWAY_BUNDLE
   demand(process.env.VALIDATION_ROOT && process.env.GATEWAY_ROOT && process.env.RUNNER_TEMP, 'VALIDATION_ROOT, GATEWAY_ROOT and RUNNER_TEMP are required')
   const temp = await realpath(process.env.RUNNER_TEMP)
