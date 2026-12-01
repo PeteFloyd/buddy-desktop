@@ -224,7 +224,7 @@ async function ask(id, text, steps, timeout = 90_000) {
 }
 const tool = (match, args = {}) => ({ match, args })
 const prepare = () => tool('prepare_personal_documents')
-const load = () => tool('mcp__local-knowledge__load_tools', { tools: ['query_documents', 'sync_start', 'sync_status'] })
+const load = () => tool('mcp__local-knowledge__load_tools', { tools: ['query_documents', 'sync_start', 'sync_status', 'status', 'list_files'] })
 const query = text => tool('mcp__local-knowledge__query_documents', { query: text })
 function queryContent(plan) {
   const calls = plan.results.filter(result => result.name === 'mcp__local-knowledge__query_documents')
@@ -375,7 +375,10 @@ try {
     return { termination: 'only observed Electron pnpm preparation child', desktopPid: child.pid, failedPreparationVisible: true, stagingCleaned: true, retry: 'next scenario in same desktop process' }
   }, ['native-workspace-and-ordinary-chat'])
   await scenario('personal-first-download-docx-pdf', async () => {
-    const plan = await ask('personal-first', '查我的个人资料：项目周报约定及差旅材料，分别返回编号。', [prepare(), load(), query('项目周报约定与差旅报销编号')], 32 * 60_000)
+    const plan = await ask('personal-first', '查我的个人资料：项目周报约定及差旅材料，分别返回编号。', [
+      prepare(), load(), tool('mcp__local-knowledge__status'), tool('mcp__local-knowledge__list_files'), query('项目周报约定与差旅报销编号'),
+    ], 32 * 60_000)
+    await writeFile(join(evidence, 'personal-first-tools.json'), JSON.stringify(plan, null, 2))
     const content = queryContent(plan)
     assert.ok(content.includes('A-DOCX-701'), content)
     assert.ok(content.includes('A-PDF-802'), content)
@@ -389,6 +392,21 @@ try {
     assert.equal(scopes.length, 1)
     return { version: metadata.version, indexDirectories: scopes, docx: a.docx, pdf: a.pdf }
   }, ['native-workspace-and-ordinary-chat'])
+  // Preserve the first-use verdict above. A separate real sync diagnoses a
+  // failed first search; it cannot turn that first-use acceptance green.
+  if (report.cases.find(row => row.id === 'personal-first-download-docx-pdf')?.status === 'failed') {
+    await scenario('personal-index-diagnostics', async () => {
+      const plan = await ask('personal-diagnose', '检查当前个人资料插件的实际扫描和同步状态。', [
+        load(), tool('mcp__local-knowledge__status'), tool('mcp__local-knowledge__list_files'),
+        tool('mcp__local-knowledge__sync_start'),
+        { ...tool('mcp__local-knowledge__sync_status', { jobId: '$jobId' }), until: 'terminal', maxCalls: 120 },
+        tool('mcp__local-knowledge__status'), tool('mcp__local-knowledge__list_files'), query('项目周报约定与差旅报销编号'),
+      ], 180_000)
+      await writeFile(join(evidence, 'personal-index-diagnostics.json'), JSON.stringify(plan, null, 2))
+      await processSnapshot('personal-diagnostics')
+      return { captured: 'real MCP status, list_files, sync summary, and unmodified query result; original first-use verdict retained' }
+    }, ['native-workspace-and-ordinary-chat'])
+  }
   await scenario('personal-open-docx', () => localCitation('项目约定.docx', 'A-DOCX-701'), ['personal-first-download-docx-pdf'])
   await scenario('personal-open-pdf', () => localCitation('差旅办法.pdf', 'A-PDF-802'), ['personal-first-download-docx-pdf'])
   await scenario('personal-sync-edited-docx', async () => {
