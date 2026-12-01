@@ -4,6 +4,7 @@ param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'run.ps1 requires native Windows PowerShell 7; Windows validation has not run on this host.' }
+. (Join-Path $PSScriptRoot 'shortcut.ps1')
 
 $root = [IO.Path]::GetFullPath($env:VALIDATION_ROOT)
 $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\', '/')
@@ -206,9 +207,7 @@ function Get-Integrations {
     )
     $protocolPath = 'HKCU:\Software\Classes\shanqiao\shell\open\command'
     $protocol = if (Test-Path $protocolPath) { (Get-Item $protocolPath).GetValue('') } else { $null }
-    $shell = New-Object -ComObject WScript.Shell
     $links = @(
-        try {
             $folders = @(
                 @{ kind = 'desktop'; path = [Environment]::GetFolderPath('DesktopDirectory') },
                 @{ kind = 'start-menu'; path = [Environment]::GetFolderPath('StartMenu') },
@@ -219,15 +218,13 @@ function Get-Integrations {
                 if (-not (Test-Path -LiteralPath $folder.path)) { continue }
                 foreach ($file in Get-ChildItem -LiteralPath $folder.path -Filter '*.lnk' -Recurse -File) {
                     if (-not $seen.Add($file.FullName)) { continue }
-                    $link = $shell.CreateShortcut($file.FullName)
-                    if ($link.TargetPath -eq $env:PRODUCT_EXE -or $file.BaseName -eq '山桥AI平台') {
+                    $link = [ValidationShortcut]::Read($file.FullName)
+                    if ($link[0] -eq $env:PRODUCT_EXE -or $file.BaseName -eq '山桥AI平台') {
                         Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $evidence ("shortcut-" + $folder.kind + ".lnk.bin")) -Force
-                        [ordered]@{ kind = $folder.kind; path = $file.FullName; bytes = $file.Length; target = $link.TargetPath; arguments = $link.Arguments; icon = $link.IconLocation }
+                        [ordered]@{ kind = $folder.kind; path = $file.FullName; bytes = $file.Length; target = $link[0]; arguments = $link[2]; icon = $link[1] }
                     }
-                    [Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) | Out-Null
                 }
             }
-        } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) | Out-Null }
     )
     return [ordered]@{ uninstall = $uninstallEntries; protocol_command = $protocol; shortcuts = $links }
 }
@@ -321,16 +318,10 @@ public static class ValidationKnownFolders {
                 $script:firstVersion = (Get-Item -LiteralPath $env:PRODUCT_EXE).VersionInfo.ProductVersion
                 $script:firstExeHash = (Get-FileHash -LiteralPath $env:PRODUCT_EXE -Algorithm SHA256).Hash
                 $shortcutProbe = Join-Path $private 'shortcut-probe.lnk'
-                $probeShell = New-Object -ComObject WScript.Shell
-                $probeLink = $probeShell.CreateShortcut($shortcutProbe)
-                $probeLink.TargetPath = $env:PRODUCT_EXE
-                $probeLink.IconLocation = $env:PRODUCT_EXE
-                $probeLink.Save()
-                [Runtime.InteropServices.Marshal]::FinalReleaseComObject($probeLink) | Out-Null
-                $probeLink = $probeShell.CreateShortcut($shortcutProbe)
-                Write-Evidence 'shortcut-reader-probe.json' @{ expected = $env:PRODUCT_EXE; target = $probeLink.TargetPath; icon = $probeLink.IconLocation; bytes = (Get-Item $shortcutProbe).Length }
-                [Runtime.InteropServices.Marshal]::FinalReleaseComObject($probeLink) | Out-Null
-                [Runtime.InteropServices.Marshal]::FinalReleaseComObject($probeShell) | Out-Null
+                [ValidationShortcut]::Create($shortcutProbe, $env:PRODUCT_EXE)
+                $probeLink = [ValidationShortcut]::Read($shortcutProbe)
+                Write-Evidence 'shortcut-reader-probe.json' @{ expected = $env:PRODUCT_EXE; target = $probeLink[0]; icon = $probeLink[1]; bytes = (Get-Item $shortcutProbe).Length }
+                if ($probeLink[0] -ne $env:PRODUCT_EXE) { throw 'Native Unicode shortcut reader qualification failed.' }
                 $script:installedIntegration = Get-Integrations
                 Write-Evidence 'installed-integrations.json' $installedIntegration
                 Assert-InstalledIntegrations $installedIntegration

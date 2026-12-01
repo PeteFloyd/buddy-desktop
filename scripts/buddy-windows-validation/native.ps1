@@ -57,44 +57,23 @@ switch ($Action) {
       $graphics.CopyFromScreen($rect.Location, [System.Drawing.Point]::Empty, $rect.Size)
       $bitmap.Save("$Output.png", [System.Drawing.Imaging.ImageFormat]::Png)
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
-    # Only the real dialog receives input; no renderer or picker implementation is replaced.
-    $shell = New-Object -ComObject WScript.Shell
-    if (-not $shell.AppActivate($ProductPid)) { throw 'Cannot focus Electron folder dialog' }
-    $dialog.SetFocus()
-    [System.Windows.Forms.Clipboard]::SetText($Directory)
-    [System.Windows.Forms.SendKeys]::SendWait('%d')
-    [System.Windows.Forms.SendKeys]::SendWait('^v')
-    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-    $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
-      [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
-    $select = $null
-    while ($null -eq $select -and [DateTime]::UtcNow -lt $deadline) {
-      $buttons = $dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
-      foreach ($button in $buttons) {
-        if ($button.Current.Name -match '^(Select Folder|选择文件夹|选择文件夹\([A-Z]\))' -and $button.Current.IsEnabled) { $select = $button; break }
-      }
-      if ($null -eq $select) { Start-Sleep -Milliseconds 200 }
-    }
-    if ($null -eq $select) {
-      $nodes = $dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-      @($nodes | ForEach-Object { @{ name = $_.Current.Name; id = $_.Current.AutomationId; type = $_.Current.ControlType.ProgrammaticName } }) |
-        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$Output.controls.json" -Encoding utf8
-      throw 'Native Select Folder button not found'
-    }
-    # Explorer finishes address navigation asynchronously. Verify its address exposes our path.
-    $matched = $false
-    while (-not $matched -and [DateTime]::UtcNow -lt $deadline) {
-      $nodes = $dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-      foreach ($node in $nodes) {
-        if ($node.Current.Name.Contains($Directory)) { $matched = $true; break }
-        $pattern = $null
-        if ($node.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
-          if ($pattern.Current.Value -eq $Directory) { $matched = $true; break }
-        }
-      }
-      if (-not $matched) { Start-Sleep -Milliseconds 200 }
-    }
-    if (-not $matched) { throw 'Native dialog did not navigate to requested directory' }
+    $nodes = $dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    @($nodes | ForEach-Object { @{ name = $_.Current.Name; id = $_.Current.AutomationId; type = $_.Current.ControlType.ProgrammaticName } }) |
+      ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$Output.controls.json" -Encoding utf8
+    # The folder picker accepts an absolute directory in its native Folder field.
+    $editCondition = [System.Windows.Automation.AndCondition]::new(
+      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit),
+      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, '1001'))
+    $field = $dialog.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editCondition)
+    if ($null -eq $field) { throw 'Native folder path field 1001 not found; see controls evidence.' }
+    $value = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $value.SetValue($Directory)
+    if ($value.Current.Value -ne $Directory) { throw 'Native folder field did not accept the requested path.' }
+    $buttonCondition = [System.Windows.Automation.AndCondition]::new(
+      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button),
+      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, '1'))
+    $select = $dialog.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
+    if ($null -eq $select -or -not $select.Current.IsEnabled) { throw 'Native folder confirmation button 1 not available.' }
     $buttonName = $select.Current.Name
     $invoke = $select.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     $invoke.Invoke()
