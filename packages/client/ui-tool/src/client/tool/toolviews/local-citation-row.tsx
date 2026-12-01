@@ -13,7 +13,6 @@ import { useMemo } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ToolCallViewProps } from '../../contract/slots.ts'
-import { resultText } from '../models/tool-call-model.ts'
 import { ToolDetails } from '../components/ToolDetails.tsx'
 import type { ToolDetailsModel } from '../components/ToolDetails.tsx'
 import { CONVERSATION_NS as NS } from '../../locale.ts'
@@ -77,16 +76,22 @@ function decodeHit(value: unknown): LocalHit | undefined {
 export function localHits(node: ToolCallViewProps['block']): readonly LocalHit[] | undefined {
   if (!('kind' in node) || node.kind !== 'tool-result') return undefined
   if (node.isError) return undefined
-  const text = resultText(node)
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    return undefined
+  // Each text block is parsed on its own: the pinned server appends a
+  // configuration warning or an image description after the hit array, and
+  // concatenating them would hide every citation.
+  for (const block of node.content) {
+    if (block.type !== 'text') continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(block.text)
+    } catch {
+      continue
+    }
+    if (!Array.isArray(parsed)) continue
+    const hits = parsed.map(decodeHit).filter((hit): hit is LocalHit => hit !== undefined)
+    if (hits.length > 0) return hits
   }
-  if (!Array.isArray(parsed)) return undefined
-  const hits = parsed.map(decodeHit).filter((hit): hit is LocalHit => hit !== undefined)
-  return hits.length === 0 ? undefined : hits
+  return undefined
 }
 
 /** One page, or an inclusive range, as the card names it. */

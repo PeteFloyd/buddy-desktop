@@ -108,7 +108,11 @@ async function request(
     response = await fetchImpl(new URL(path, base).href, {
       ...init,
       redirect: 'error',
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      // The call's own cancellation must win over the deadline: a superseded
+      // conversation ends its search instead of letting it run to the timeout.
+      signal: init.signal === undefined || init.signal === null
+        ? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+        : AbortSignal.any([init.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
     })
   } catch {
     return { kind: 'unavailable', reason: 'unreachable', message: 'the policy gateway could not be reached' }

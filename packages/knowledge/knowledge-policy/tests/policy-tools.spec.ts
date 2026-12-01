@@ -277,6 +277,24 @@ describe('policy tools', () => {
     expect(value.text).toBe('当前账号无权查看规章制度知识库')
   })
 
+  it('stops the search when the conversation it belongs to is cancelled', async () => {
+    const script: GatewayScript = { status: 200, seen: [], receipt: { query: '差旅报销？', passages: [PASSAGE] } }
+    const origin = await gateway(script)
+    const host = mountPlugin(origin)
+    // The employee cancels the turn while the gateway is answering; the request
+    // must end then, not run on to the request deadline.
+    const controller = new AbortController()
+    const pending = host.tools.get('search_policy')!.execute(
+      { query: '差旅报销？' },
+      { signal: controller.signal },
+    ) as Promise<SearchValue>
+    controller.abort()
+    const value = await pending
+    expect(value.state).toBe('unavailable')
+    // A cancelled call never reports a match, whatever the gateway would have said.
+    expect(value.state).not.toBe('match')
+  })
+
   it('does not look up a question too short to be one', async () => {
     const script: GatewayScript = { status: 200, seen: [], receipt: { query: ' ?', passages: [PASSAGE] } }
     const origin = await gateway(script)

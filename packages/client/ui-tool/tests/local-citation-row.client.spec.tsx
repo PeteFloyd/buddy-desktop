@@ -42,6 +42,19 @@ const HITS = [
   },
 ]
 
+/**
+ * A settled result whose hit array is followed by an extra block, as the pinned
+ * server appends a configuration warning or an image description.
+ */
+function settledWith(blocks: Array<{ type: 'text'; text: string }>): ToolResultNode {
+  const argsRaw = '{"query":"项目周报每周哪天提交？"}'
+  return {
+    kind: 'tool-result', seq: 10, time: 2_000, callId: 'c1', name: 'mcp__local-knowledge__query_documents',
+    args: PartialArguments.fromText(argsRaw), call: { name: 'mcp__local-knowledge__query_documents', argsRaw },
+    callTime: 1_000, content: blocks as never, isError: false, subCalls: [],
+  }
+}
+
 function settled(name = 'mcp__local-knowledge__query_documents', body: unknown = HITS): ToolResultNode {
   const argsRaw = '{"query":"项目周报每周哪天提交？"}'
   return {
@@ -99,5 +112,15 @@ describe('local document citations', () => {
     const node = { ...settled(), isError: true } as ToolResultNode
     render(<LocalCitationRow {...props(node)} />)
     expect(screen.queryByText('项目约定.docx')).toBeNull()
+  })
+
+  it('still opens files when the server appends a warning block after the hits', () => {
+    // 0.23.3 can return the hit array followed by a configuration warning; the
+    // citations must not disappear because the concatenated text is not JSON.
+    const node = settledWith([
+      { type: 'text', text: JSON.stringify(HITS) },
+      { type: 'text', text: 'Configuration warning: MODEL_NAME uses the bundled default.' },
+    ])
+    expect(localHits(node as never)).toHaveLength(2)
   })
 })
