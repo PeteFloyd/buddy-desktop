@@ -22,7 +22,7 @@ async function inspect(target) {
             title: document.title,
             surface: ['#sso-login-button', '#login-button', '[data-signed-out="false"]'].find(selector => {
               const element = document.querySelector(selector);
-              return element && element.getClientRects().length > 0;
+              return element && element.checkVisibility({ opacityProperty: true, visibilityProperty: true });
             }) ?? null
           })`,
         },

@@ -171,7 +171,13 @@ async function chooseDirectory(directory, first = false) {
   const settled = picker.then(() => ({ ok: true }), error => ({ error }))
   if (first) {
     await page.getByRole('button', { name: '选择工作区', exact: true }).click()
-    await page.getByRole('menuitem', { name: '添加工作区…', exact: true }).click()
+    const add = page.getByRole('menuitem', { name: '添加工作区…', exact: true })
+    // An existing default workspace opens a menu; a genuinely empty list opens the picker directly.
+    const menuOpened = await Promise.race([
+      settled.then(() => false),
+      add.waitFor({ state: 'visible', timeout: 50_000 }).then(() => true),
+    ])
+    if (menuOpened) await add.click()
   } else await page.getByRole('button', { name: '添加工作区', exact: true }).click()
   const outcome = await settled
   if (outcome.error) throw outcome.error
