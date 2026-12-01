@@ -118,9 +118,9 @@ public static class ValidationFolderControls {
     $windows = @([ValidationFolderControls]::Children([IntPtr]$dialog.Current.NativeWindowHandle))
     @($windows | ForEach-Object { @{ handle = $_.ToInt64(); id = [ValidationFolderControls]::GetDlgCtrlID($_); class = [ValidationFolderControls]::ClassName($_); text = [ValidationFolderControls]::Text($_) } }) |
       ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$Output.win32-controls.json" -Encoding utf8
-    $fields = @($windows | Where-Object { [ValidationFolderControls]::ClassName($_) -eq 'Edit' -and [ValidationFolderControls]::GetDlgCtrlID($_) -eq 1148 })
+    $fields = @($windows | Where-Object { [ValidationFolderControls]::ClassName($_) -eq 'Edit' -and [ValidationFolderControls]::GetDlgCtrlID($_) -eq 1152 })
     $buttons = @($windows | Where-Object { [ValidationFolderControls]::ClassName($_) -eq 'Button' -and [ValidationFolderControls]::GetDlgCtrlID($_) -eq 1 })
-    if ($fields.Count -ne 1 -or $buttons.Count -ne 1) { throw 'Unique native Folder edit 1148 and confirmation button 1 not found; see Win32 controls.' }
+    if ($fields.Count -ne 1 -or $buttons.Count -ne 1) { throw 'Unique native Folder edit 1152 and confirmation button 1 not found; see Win32 controls.' }
     [void][ValidationFolderControls]::SetText($fields[0], 0x000C, [IntPtr]::Zero, $Directory)
     if ([ValidationFolderControls]::EditText($fields[0]) -ne $Directory) { throw 'Native Folder edit did not accept the requested path.' }
     if (-not [ValidationFolderControls]::IsWindowEnabled($buttons[0])) { throw 'Native folder confirmation is disabled.' }
