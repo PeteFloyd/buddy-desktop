@@ -90,8 +90,14 @@ async function scenario(id, action, dependencies = []) {
 }
 async function findPage(selector) {
   return await poll(async () => {
+    assert.ok(browser.isConnected(), 'Installed Electron CDP connection unexpectedly closed')
     for (const context of browser.contexts()) for (const candidate of context.pages()) {
-      if (!candidate.isClosed() && await candidate.locator(selector).count()) return candidate
+      try {
+        if (!candidate.isClosed() && await candidate.locator(selector).count()) return candidate
+      } catch (error) {
+        // Successful login closes Welcome while its replacement Workspace opens.
+        if (!candidate.isClosed()) throw error
+      }
     }
   }, 120_000)
 }
@@ -130,7 +136,12 @@ async function start() {
 async function stop() {
   if (child && child.exitCode === null) {
     // This explicitly tests abrupt process-tree restart; it does not claim normal quit coverage.
-    await command('taskkill', ['/PID', String(child.pid), '/T', '/F'])
+    try { await command('taskkill', ['/PID', String(child.pid), '/T', '/F']) }
+    catch (error) {
+      // taskkill can report an already-exited renderer while successfully ending its parent.
+      try { await poll(() => child.exitCode !== null, 15_000) }
+      catch { throw error }
+    }
     await poll(() => child.exitCode !== null, 15_000)
   }
   browser = undefined; page = undefined; child = undefined
