@@ -8,14 +8,21 @@
  * Plain Node and newline-delimited JSON-RPC, so the fixture adds no dependency
  * to the package it proves. Environment: `BASE_DIR`.
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const baseDir = process.env.BASE_DIR ?? ''
 const indexed = new Set()
 const jobs = new Map()
-/** Epoch ms until which a `sync_status` answer is withheld. */
-let holdUntil = 0
+/**
+ * A releaseable barrier for the FIRST `sync_status` answer. When the test sets
+ * `SYNC_BARRIER_DIR`, the server signals `reached` and then waits for `release`
+ * to appear, so the "mounted but not yet reconciled" window is observable
+ * without sleeping. Read from the environment because the first sync runs
+ * before any tool the test could call.
+ */
+const barrierDir = process.env.SYNC_BARRIER_DIR ?? ''
+let barrierUsed = false
 let jobsStarted = 0
 
 /** The folder's Markdown files, as the server scans them. */
@@ -74,15 +81,20 @@ function call(name, args) {
     }, 20)
     return text({ jobId })
   }
-  if (name === 'hold_sync') {
-    // Hold the next sync_status answer, so a test can observe the window in
-    // which the mount is still reconciling.
-    holdUntil = Date.now() + Number(args.ms ?? 0)
-    return text({ held: Number(args.ms ?? 0) })
-  }
-  if (Date.now() < holdUntil) {
-    // Answer late: the caller must be waiting on this very response.
-    return new Promise(resolve => { setTimeout(() => { resolve(text(jobs.get(args.jobId ?? '') ?? { state: 'failed' })) }, holdUntil - Date.now()) })
+  if (barrierDir !== '' && !barrierUsed) {
+    barrierUsed = true
+    writeFileSync(join(barrierDir, 'reached'), '')
+    // Answer only once the test releases the barrier.
+    return new Promise((resolve) => {
+      const wait = () => {
+        if (existsSync(join(barrierDir, 'release'))) {
+          resolve(text(jobs.get(args.jobId ?? '') ?? { state: 'failed' }))
+          return
+        }
+        setTimeout(wait, 10)
+      }
+      wait()
+    })
   }
   const job = jobs.get(args.jobId ?? '')
   if (job === undefined) return { content: [{ type: 'text', text: `Unknown sync job: ${args.jobId}. Only the current or latest job is kept` }], isError: true }

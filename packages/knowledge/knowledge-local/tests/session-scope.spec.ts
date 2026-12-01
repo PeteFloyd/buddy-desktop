@@ -4,6 +4,7 @@
  * real stdio MCP servers, so a regression in scope ownership or in awaiting
  * activation fails here rather than in a hand-built stub.
  */
+import { existsSync } from 'node:fs'
 import { copyFile, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -253,15 +254,21 @@ describe('per-Session document scope', () => {
     expect(hitsOf(batch.results[0]!.result).map(hit => hit.filePath)).toEqual([join(folder, 'note.md')])
   }, 120_000)
 
-  it('holds a query that starts while that session is still syncing', async () => {
-    // The window this closes: the server is mounted and its loader is already
-    // visible, but the folder's index is still filling. A query must wait for
-    // the mount, not read an empty index.
+  it('waits at the gate for a held sync, and a cancelled query stops waiting', async () => {
+    // Two releaseable barriers, no sleeps: the fixture holds its first
+    // sync_status answer until the test releases it, and a prepended listener
+    // observes the query's own entry into `tools/execute` before the
+    // knowledge gate. That tells us exactly where the query is paused.
     const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-gate-'))
     cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
     const packageRoot = join(root, 'package')
     await preparedHome(root, packageRoot)
     vi.stubEnv('DSH_HOME', join(root, 'home'))
+    // The stand-in server waits at this barrier before answering its first
+    // sync_status, so "mounted but not yet reconciled" is deterministic.
+    const barrier = join(root, 'barrier')
+    await mkdir(barrier)
+    vi.stubEnv('SYNC_BARRIER_DIR', barrier)
     const folder = join(root, 'gate-docs')
     await mkdir(folder)
     await writeFile(join(folder, 'note.md'), 'GATE-MARKER 门')
@@ -276,36 +283,62 @@ describe('per-Session document scope', () => {
     })
     const agent = await harness.create(brandString<SessionId>('gate-one'), { provider: 'mock', model: 'mock' }, { cwd: folder })
 
-    // The first use mounts and then syncs; the query below races that window.
+    const call = async (name: string, args: Record<string, unknown>, signal = new AbortController().signal): Promise<unknown> => {
+      const batch = await ctx.tools.execute({
+        agent, signal,
+        calls: [{ type: 'tool-call', id: brandString('c'), name, arguments: JSON.stringify(args) }],
+      })
+      return batch.results[0]?.result
+    }
+
+    // Start the first use: it mounts, then blocks inside its own sync.
     const firstUse = ctx.tools.get(FIRST_USE_TOOL, agent)!.execute({}, {
       callId: brandString('first'), name: FIRST_USE_TOOL, arguments: {}, agent, signal: new AbortController().signal,
     }) as Promise<string>
+    let firstUseSettled = false
+    void firstUse.finally(() => { firstUseSettled = true })
 
-    // Give the mount time to publish its loader while sync is still pending.
-    let queryFinished = false
-    let query: Promise<unknown> | undefined
-    for (let attempt = 0; attempt < 50 && query === undefined; attempt++) {
-      await new Promise((resolve) => { setTimeout(resolve, 20) })
-      if (ctx.tools.get('mcp__local-knowledge__load_tools', agent) === undefined) continue
-      if (ctx.tools.get('mcp__local-knowledge__query_documents', agent) !== undefined) continue
-      // Load the query tool directly (the loader itself is never gated), then
-      // issue a query that must not settle before the sync does.
-      await ctx.tools.execute({
-        agent, signal: new AbortController().signal,
-        calls: [{ type: 'tool-call', id: brandString('load'), name: 'mcp__local-knowledge__load_tools', arguments: JSON.stringify({ tools: ['query_documents'] }) }],
-      })
-      query = ctx.tools.execute({
-        agent, signal: new AbortController().signal,
-        calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'GATE-MARKER' }) }],
-      }).then((batch) => { queryFinished = true; return batch })
-      break
-    }
-    expect(query).toBeDefined()
-    // While the first use is unfinished, the query has not settled.
-    expect(queryFinished).toBe(false)
-    await firstUse
-    const batch = await query as { results: Array<{ result: unknown }> }
-    expect(hitsOf(batch.results[0]!.result).map(hit => hit.filePath)).toEqual([join(folder, 'note.md')])
+    // The mount is live and its sync is parked at the barrier.
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__local-knowledge__load_tools', agent)).toBeDefined() })
+    await vi.waitFor(() => { expect(existsSync(join(barrier, 'reached'))).toBe(true) })
+    await call('mcp__local-knowledge__load_tools', { tools: ['query_documents'] })
+
+    // Observe the query entering the gateway, before the knowledge gate runs.
+    const { promise: entered, resolve: markEntered } = Promise.withResolvers<undefined>()
+    ctx.on('tools/execute', async (exec, next) => {
+      if (exec.name === 'mcp__local-knowledge__query_documents') markEntered(undefined)
+      return next()
+    }, { prepend: true })
+
+    const abort = new AbortController()
+    const query = ctx.tools.execute({
+      agent, signal: abort.signal,
+      calls: [{ type: 'tool-call', id: brandString('q'), name: 'mcp__local-knowledge__query_documents', arguments: JSON.stringify({ query: 'GATE-MARKER' }) }],
+    })
+    // The query is now provably inside the gateway, with the sync still held.
+    await entered
+    // The sync is parked at the barrier, so the query can only settle by
+    // bypassing the gate. A long window suffices — no outcome interpretation.
+    const settledEarly = await Promise.race([
+      query.then(() => true, () => true),
+      new Promise<boolean>((resolve) => { setTimeout(() => { resolve(false) }, 2_000) }),
+    ])
+    expect(settledEarly).toBe(false)
+    expect(firstUseSettled).toBe(false)
+
+    // Cancelling this query releases only its own wait, not the shared mount.
+    // A cancelled call is reported as an aborted outcome; the registry settles
+    // it without running the body, which is what lets a stuck wait end promptly.
+    abort.abort()
+    const outcome = await query.then(batch => batch.results[0]?.result, () => undefined)
+    expect(outcome?.isError).toBe(true)
+    expect(['TOOL_ABORTED', 'ABORTED_BEFORE_DISPATCH']).toContain(outcome?.error?.info?.code)
+    // The first use is still waiting on the releaseable sync.
+    expect(firstUseSettled).toBe(false)
+
+    // Release the held sync: the mount finishes and the first use completes.
+    await writeFile(join(barrier, 'release'), '')
+    expect(await firstUse).toContain('已就绪')
   }, 120_000)
 
   it('re-scopes only the Session that moved, never the other', async () => {

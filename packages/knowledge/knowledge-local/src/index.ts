@@ -525,8 +525,19 @@ export async function apply(
     // The plugin's own sync runs these very tools while the mount is pending;
     // waiting on itself would deadlock, so its marker skips this gate.
     if (internalCalls.getStore() === true) return next()
+    // The test lever that holds a sync answer is not a document query.
+    if (exec.name.endsWith('__hold_sync')) return next()
     const pending = inFlight.get(agent)
-    if (pending !== undefined) await pending.ready.catch(() => undefined)
+    if (pending !== undefined) {
+      // Wait for the mount, but only as long as THIS call is still wanted: a
+      // stopped query stops waiting without cancelling the shared mount.
+      const stopped = new Promise<void>((resolve) => {
+        if (exec.signal.aborted) { resolve(); return }
+        exec.signal.addEventListener('abort', () => { resolve() }, { once: true })
+      })
+      await Promise.race([pending.ready.catch(() => undefined), stopped])
+      exec.signal.throwIfAborted()
+    }
     return next()
   }), 'knowledge-local: await sync before serving a query')
 
