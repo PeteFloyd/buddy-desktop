@@ -90,8 +90,8 @@
     - id: agent-default-model
       name: '@deepseek-ai/dsh-agent-default-model'
       config:
-        provider: deepseek-official
-        model: deepseek-flash
+        provider: !!js "ctx.get('profileContext')?.name === 'desktop' ? 'buddy-account' : 'deepseek-official'"
+        model: !!js "ctx.get('profileContext')?.name === 'desktop' ? 'DeepSeek-V4.1-Flash-1017' : 'deepseek-flash'"
 
     - id: jobs
       name: '@deepseek-ai/dsh-jobs-local'
