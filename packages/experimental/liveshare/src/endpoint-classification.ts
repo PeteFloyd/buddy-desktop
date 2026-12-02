@@ -114,7 +114,9 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'account/signOut': 'owner-only', // owner account and sign-in; the served page never reads it
   'account/startSignIn': 'owner-only', // owner account and sign-in; the served page never reads it
   'buddyAccount/cancelSso': 'owner-only', // owner Buddy session; the welcome window cancels its own attempt
+  'buddyAccount/completeDesktopSso': 'owner-only', // owner Buddy inner-test identity and session
   'buddyAccount/completeSso': 'owner-only', // owner Buddy session; the welcome window redeems its own attempt
+  'buddyAccount/startDesktopSso': 'owner-only', // owner Buddy inner-test browser attempt
   'buddyAccount/startSso': 'owner-only', // owner Buddy session; the welcome window starts its own attempt
   'buddyAccount/getState': 'owner-only', // owner Buddy session; the served page never reads it
   'buddyAccount/hasRunningAccountTasks': 'owner-only', // owner Buddy session; the served page never reads it

@@ -39,3 +39,9 @@ describe('owner-only namespaces', () => {
     for (const [endpoint, classOf] of presets) expect(classOf, endpoint).toBe('owner-only')
   })
 })
+
+
+it('keeps desktop direct sign-in endpoints unavailable to share viewers', () => {
+  expect(VIEWER_ENDPOINT_CLASSES['buddyAccount/startDesktopSso']).toBe('owner-only')
+  expect(VIEWER_ENDPOINT_CLASSES['buddyAccount/completeDesktopSso']).toBe('owner-only')
+})
