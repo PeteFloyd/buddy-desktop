@@ -163,6 +163,19 @@ pnpm run package:desktop:win:x64:unsigned
 
 先运行 `pnpm install --frozen-lockfile`，再运行 `pnpm run package:desktop:win:x64:unsigned --check` 校验配置和工具，最后执行上面的完整命令。打包自行执行完整构建和隔离的运行时 smoke，不调用在线模型。阶段日志保留在 `.desktop-build/packaging-runs/`；仅构建成功不代表安装包验证通过。依赖安装和运行时准备需要访问 npm、GitHub release 资源和 nodejs.org；网络需要时使用现有 registry 和代理配置。缓存与工具位置属于构建机器配置，不在跟踪文件中固定个人路径。
 
+### 山桥单点登录内测安装包
+
+Windows 未签名打包工作流还会上传 `shanqiao-ai-platform-nsis-replay-kit`。从公开 EXE 对应的成功运行下载该产物，从打包日志复制源提交及 manifest SHA-256。在私有 Linux 工作站将 kit 解压到独立目录，其中包含 electron-builder-binaries 官方的 `nsis-3.0.4.1.7z`。脚本校验编译器归档、manifest 和每个输入文件。
+
+```bash
+node apps/desktop/scripts/nsis-replay.mjs \
+  --kit "$kit_dir" --source "$source_sha" --manifest "$manifest_sha256" \
+  --sevenZip /usr/bin/7z \
+  --config "$private_config" --output "$private_dir/山桥AI平台-internal.exe"
+```
+
+配置文件权限设为 0600。输出文件使用私有目录中的新文件名，通过内部渠道交付给员工。取得该 EXE 的人可以提取其内置配置。升级时保留原有的有效配置。使用合成配置验证相同的编译流程可运行 `node apps/desktop/tests/nsis-replay.integration.mjs <nsis-3.0.4.1.7z> <nsis-resources-3.4.1.7z> <7z>`。
+
 <a id="local-macos-dmg-without-release-signing"></a>
 
 ## 无发布签名的本地 macOS DMG

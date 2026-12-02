@@ -246,6 +246,10 @@ ManifestDPIAware true
   !include "${__FILEDIR__}\installer-directories.nsh"
 !endif
 
+!ifdef BUDDY_PRIVATE_SSO_FILE
+  !include "${__FILEDIR__}\private-sso-install.nsh"
+!endif
+
 !macro customInstall
   Push $0
   StrCpy $0 0
@@ -260,7 +264,15 @@ ManifestDPIAware true
     StrCpy $RestartStatusJob 0
   ${EndIf}
   ; Standard uninstall-entry metadata read by inventory tools; the upstream template records it only under its private key.
+  !ifdef BUDDY_PRIVATE_SSO_FILE
+    ClearErrors
+  !endif
   WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" InstallLocation "$INSTDIR"
+  !ifdef BUDDY_PRIVATE_SSO_FILE
+    IfErrors 0 +2
+      StrCpy $0 1
+    !insertmacro buddyPublishPrivateSso
+  !endif
   ${If} $0 == 1
     SetErrors
   ${Else}

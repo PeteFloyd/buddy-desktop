@@ -88,8 +88,19 @@ jobs:
           if ($env:BUILD_VERSION) { $versionArgs = @('--build-version', $env:BUILD_VERSION) }
           pnpm run package:desktop:win:x64:unsigned --check @versionArgs
 
+      - name: Fetch the pinned NSIS archive for offline replay
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'nsis-3.0.4.1.7z'
+          Invoke-WebRequest -Uri 'https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis-3.0.4.1/nsis-3.0.4.1.7z' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne '9877df902530f96357d13a7a31ae2b9df67f48b11ffc9a1700a7c961574ec5fa') {
+            throw 'NSIS archive SHA-256 mismatch'
+          }
+
       - name: Package the unsigned .exe
         env:
+          BUDDY_EXPORT_NSIS_KIT: '1'
+          BUDDY_NSIS_ARCHIVE: ${{ runner.temp }}/nsis-3.0.4.1.7z
           DSH_DESKTOP_UNSIGNED: '1'
           BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
           BUILD_VERSION: ${{ inputs.build_version }}
@@ -116,3 +127,12 @@ jobs:
           path: |
             apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/*.exe
           compression-level: 0
+
+      - name: Upload the public NSIS replay kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: shanqiao-ai-platform-nsis-replay-kit
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          path: apps/desktop/.desktop-build/targets/win-x64/nsis-replay-kit/

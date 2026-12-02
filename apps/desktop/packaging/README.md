@@ -163,6 +163,19 @@ The command reads `.env.windows` and requires `DSH_DESKTOP_APP_ID` and the [mand
 
 Run `pnpm install --frozen-lockfile`, then `pnpm run package:desktop:win:x64:unsigned --check` to validate configuration and tooling before the full command above. Packaging performs its own complete build and isolated runtime smoke without an online model. Stage logs remain under `.desktop-build/packaging-runs/`; a successful build alone does not qualify the installer. Dependency installation and runtime preparation need access to npm, GitHub release assets and nodejs.org; use the existing registry and proxy configuration when the network requires it. Caches and tool locations belong to the build machine, not tracked personal paths.
 
+### Shanqiao internal SSO installer
+
+The unsigned Windows workflow also uploads `shanqiao-ai-platform-nsis-replay-kit`. Download it from the same successful run as the public EXE. Copy the source commit and manifest SHA-256 from the package log. On a private Linux workstation, extract the kit into its own directory with its included official `nsis-3.0.4.1.7z` compiler. The script checks the compiler archive, manifest and every input.
+
+```bash
+node apps/desktop/scripts/nsis-replay.mjs \
+  --kit "$kit_dir" --source "$source_sha" --manifest "$manifest_sha256" \
+  --sevenZip /usr/bin/7z \
+  --config "$private_config" --output "$private_dir/山桥AI平台-internal.exe"
+```
+
+The config file must have owner-only permissions (0600). Choose a new output filename in the private directory. Send the internal EXE through the private distribution channel. Anyone who obtains the EXE can extract its embedded config. A valid existing config stays in place during upgrade. To exercise the same compiler without a company credential, run `node apps/desktop/tests/nsis-replay.integration.mjs <nsis-3.0.4.1.7z> <nsis-resources-3.4.1.7z> <7z>`.
+
 <a id="local-macos-dmg-without-release-signing"></a>
 
 ## Local macOS DMG without release signing
