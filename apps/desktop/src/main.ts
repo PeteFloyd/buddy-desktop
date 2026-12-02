@@ -28,6 +28,7 @@ import {
 import { resolveDesktopPaths } from './paths.ts'
 import { PRODUCT_NAME, PRODUCT_SCHEME } from './product-identity.ts'
 import { resolveShanqiaoHome, withShanqiaoHome } from './data-root.ts'
+import { CompanySsoLog } from './company-sso-log.ts'
 import { createSsoCoordinator, resolveSsoCallback } from './sso-coordinator.ts'
 import { DesktopProjectManager } from './project-manager.ts'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
@@ -98,6 +99,8 @@ app.setName(PRODUCT_NAME)
 // Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
 // set before ready so the first fatal report already resolves under it.
 app.setAppLogsPath()
+const companySsoLog = new CompanySsoLog(app.getPath('logs'))
+const ssoWorkspaceWrites = new Set<Promise<void>>()
 // Read the cached language only now: the same userData directory that the
 // running shell writes belongs to Shanqiao, never to a sibling installation.
 let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('userData'))
@@ -765,6 +768,8 @@ async function main(): Promise<void> {
         if (stopFailure !== undefined) throw new DesktopUpdatePreparationError('stop-failed', locale.messages.updateStopFailed, stopFailure.message)
         await operationJournal?.drain(500)
         updateJournal?.action('install-confirmed')
+        await Promise.allSettled([...ssoWorkspaceWrites])
+        await companySsoLog.flush()
         shellInstallerOwnsQuit = true
       } catch (error) {
         operationReportsStopping = shuttingDown
@@ -1392,11 +1397,11 @@ async function main(): Promise<void> {
     })
     return window
   }
-  const enterWorkspace = async ({ activate = true, focus = false }: { activate?: boolean; focus?: boolean } = {}): Promise<void> => {
-    if (quitting) return
+  const enterWorkspace = async ({ activate = true, focus = false }: { activate?: boolean; focus?: boolean } = {}): Promise<boolean> => {
+    if (quitting) return false
     const window = mainWindow ?? createMainWindow()
     await navigateMain(applicationUrl)
-    if (isQuitting() || recovery.active || window.isDestroyed()) return
+    if (isQuitting() || recovery.active || window.isDestroyed()) return false
     if (process.platform === 'win32') window.setBackgroundColor(chromeFallbackFill())
     if (activate) window.show()
     else window.showInactive()
@@ -1417,6 +1422,7 @@ async function main(): Promise<void> {
     if (activate && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
       window.webContents.openDevTools({ mode: 'detach' })
     }
+    return true
   }
   let openingWelcome: Promise<void> | undefined
   const showWelcome = (): Promise<void> => {
@@ -1432,15 +1438,28 @@ async function main(): Promise<void> {
       if (initiatingBackend === undefined) throw new Error('desktop welcome: backend unavailable')
       const ssoResults = new Set<(result: WelcomeSsoResult) => void>()
       const sso = createSsoCoordinator({
+        record: (event) => {
+          if (!companySsoLog.write(event)) console.warn('desktop SSO: diagnostic event was not recorded')
+          void companySsoLog.flush().then((saved) => { if (!saved) console.warn('desktop SSO: sso.log unavailable') })
+        },
         address: resolveSsoCallback(),
         start: () => initiatingBackend.startSso(),
         complete: input => initiatingBackend.completeSso(input),
         cancel: (attemptId, proof) => initiatingBackend.cancelSso(attemptId, proof),
         openUrl: async (url) => { await shell.openExternal(url) },
-        onResult: (result) => {
+        onResult: (result, traceId) => {
           if (!result.ok) welcomeSsoActive = false
           for (const listener of ssoResults) listener(result)
-          if (result.ok) void enterWorkspace({ activate: welcomeSsoActive, focus: welcomeSsoActive }).catch(() => undefined)
+          if (result.ok) {
+            const recording = enterWorkspace({ activate: welcomeSsoActive, focus: welcomeSsoActive }).then((entered) => {
+              companySsoLog.write(entered ? { traceId, stage: 'workspace', status: 'succeeded' } : { traceId, stage: 'workspace', status: 'not_attempted' })
+            }, () => { companySsoLog.write({ traceId, stage: 'workspace', status: 'failed', errorCode: 'SSO_FAILED' }) })
+            ssoWorkspaceWrites.add(recording)
+            void recording.finally(async () => {
+              ssoWorkspaceWrites.delete(recording)
+              if (!await companySsoLog.flush()) console.warn('desktop SSO: sso.log unavailable')
+            })
+          }
         },
         // A cancellation the gateway refused still ends the wait locally, so
         // the window is told the outcome instead of staying busy forever. The
@@ -1558,13 +1577,15 @@ async function main(): Promise<void> {
     updateSchedule.dispose()
     updateDialog.dispose()
     mandatoryUI?.dispose()
-    void Promise.all([stopOperationReports(), Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()),
-      backend.close().then(async () => { await operationJournal?.drain(500) }, async (error: unknown) => {
-        await operationJournal?.drain(500)
-        throw error
-      }),
-      platformView.dispose(),
-      disposeFileDrag(),
+    void Promise.all([Promise.resolve(disposeWelcomeSso?.()).finally(async () => {
+      await Promise.allSettled([...ssoWorkspaceWrites]); await companySsoLog.close()
+    }), stopOperationReports(), Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()),
+    backend.close().then(async () => { await operationJournal?.drain(500) }, async (error: unknown) => {
+      await operationJournal?.drain(500)
+      throw error
+    }),
+    platformView.dispose(),
+    disposeFileDrag(),
     ].map(cleanup => cleanup.catch((error: unknown) => { console.error(error) })))
       .then(() => { app.quit() })
   }

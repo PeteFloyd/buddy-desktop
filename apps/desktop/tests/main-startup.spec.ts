@@ -1531,6 +1531,7 @@ describe('desktop main startup', () => {
         await vi.waitFor(() => { expect(welcome.isDestroyed()).toBe(true) })
         expect(harness.ssoCancel).not.toHaveBeenCalled()
         expect(harness.windows[0]!.show).toHaveBeenCalled()
+        await vi.waitFor(() => { expect(readFileSync(join(harness.app.getPath('logs'), 'sso.log'), 'utf8')).toContain('"stage":"workspace","status":"succeeded"') })
       } else {
         expect(harness.ssoCancel).toHaveBeenCalledExactlyOnceWith('sso-window-race', 'window-proof')
         if (action === 'manual-cancel') expect(welcome.isDestroyed()).toBe(false)

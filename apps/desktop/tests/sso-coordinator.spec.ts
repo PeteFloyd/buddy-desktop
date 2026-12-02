@@ -432,3 +432,47 @@ describe('SSO coordinator', () => {
     await vi.waitFor(() => expect(h.results).toHaveLength(1))
   })
 })
+
+it('records one safe trace for the real gateway flow while a failed diagnostic sink cannot change sign-in', async () => {
+  const port = await freePort(), h = harness(port), records: import('../src/company-sso-log.ts').CompanySsoStageEvent[] = []
+  const next = attempt('credential-state-marker'); h.attempts.push(next)
+  const coordinator = createSsoCoordinator({ ...h.deps, record: (event) => { records.push(event); if (event.stage === 'browser_open') throw new Error('private-error-marker') } })
+  running.push(() => coordinator.dispose())
+  expect((await coordinator.begin()).ok).toBe(true)
+  expect(await callback(port, 'code=private-code-marker&state=credential-state-marker')).toBe(200)
+  await vi.waitFor(() => { expect(h.results).toHaveLength(1) })
+  expect(h.results[0]?.ok).toBe(true)
+  expect(new Set(records.map(event => event.traceId)).size).toBe(1)
+  expect(records).toContainEqual(expect.objectContaining({ stage: 'account_session', status: 'succeeded' }))
+  expect(records).toContainEqual(expect.objectContaining({ stage: 'token_exchange', status: 'server_delegated' }))
+  for (const marker of ['private-code-marker', 'credential-state-marker', 'proof-', 'private-error-marker']) expect(JSON.stringify(records)).not.toContain(marker)
+})
+
+it('records a trace and safe failure even when the callback address cannot be configured', async () => {
+  const h = harness(await freePort()), records: import('../src/company-sso-log.ts').CompanySsoStageEvent[] = []
+  const coordinator = createSsoCoordinator({ ...h.deps, address: undefined, record: (event) => { records.push(event) } })
+  running.push(() => coordinator.dispose())
+  expect(await coordinator.begin()).toEqual({ ok: false, errorCode: 'SSO_CALLBACK_UNAVAILABLE' })
+  expect(records.map(event => event.stage)).toEqual(['start', 'attempt'])
+  expect(records[1]).toMatchObject({ status: 'failed', errorCode: 'SSO_CALLBACK_UNAVAILABLE' })
+})
+
+it('keeps cancelled and successful retries on distinct traces and ignores a cancelled late completion', async () => {
+  const port = await freePort(), h = harness(port), events: import('../src/company-sso-log.ts').CompanySsoStageEvent[] = [], resultTraces: string[] = []
+  const late = Promise.withResolvers<WelcomeSsoResult>()
+  let completed = 0
+  const coordinator = createSsoCoordinator({ ...h.deps, record: (event) => { events.push(event) },
+    complete: async (input) => { completed++; return completed === 1 ? late.promise : h.deps.complete(input) },
+    onResult: (result, traceId) => { h.results.push(result); resultTraces.push(traceId) },
+  })
+  running.push(() => coordinator.dispose()); h.attempts.push(attempt('first'), attempt('second'))
+  await coordinator.begin(); expect(await callback(port, 'code=old&state=first')).toBe(200)
+  await coordinator.cancel('first'); await coordinator.begin()
+  const firstTrace = events.find(event => event.stage === 'start')!.traceId
+  const secondTrace = events.filter(event => event.stage === 'start')[1]!.traceId
+  late.resolve({ ok: true, state: { status: 'signed_in', user: { id: 'old', username: 'old', displayName: 'old' } } })
+  await callback(port, 'code=new&state=second'); await vi.waitFor(() => expect(h.results).toHaveLength(2))
+  expect(firstTrace).not.toBe(secondTrace); expect(resultTraces).toEqual([firstTrace, secondTrace])
+  expect(events.filter(event => event.traceId === firstTrace)).not.toContainEqual(expect.objectContaining({ stage: 'backend_complete', status: 'succeeded' }))
+  expect(events.filter(event => event.traceId === secondTrace)).toContainEqual(expect.objectContaining({ stage: 'account_session', status: 'succeeded' }))
+})
