@@ -11,6 +11,7 @@
   "files": [
     "../apps/desktop/src/sso-coordinator.ts",
     "../apps/desktop/src/company-sso-client.ts",
+    "../apps/desktop/src/desktop-direct-sso.ts",
     "../apps/desktop/scripts/diagnose-company-sso.ts",
     "../apps/desktop/src/welcome-window.ts",
     "../apps/desktop/src/welcome-backend.ts",

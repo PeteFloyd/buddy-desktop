@@ -53,8 +53,10 @@ export type SsoStartResult = { ok: true; attempt: BuddySsoAttempt } | { ok: fals
 export interface SsoCoordinatorDeps {
   /** Optional main-only diagnostic projection; never receives raw callback or credentials. */
   record?(event: CompanySsoStageEvent): void
-  /** Start one gateway attempt. */
-  start(): Promise<SsoStartResult>
+  /** Direct mode owns local transport diagnostics; absence preserves delegated exchange. */
+  exchangeMode?: 'desktop-direct'
+  /** Start one owned attempt; replacement aborts its local network operations. */
+  start(context: { traceId: string; signal: AbortSignal }): Promise<SsoStartResult>
   /** Finish one attempt with the callback it received. */
   complete(input: { attemptId: string; proof: string; code: string; state: string }): Promise<WelcomeSsoResult>
   /** Cancel an abandoned attempt, including a grant issued while it was being abandoned. */
@@ -79,6 +81,7 @@ export interface SsoCoordinatorDeps {
 interface Pending {
   readonly traceId: string
   readonly began: number
+  readonly controller: AbortController
   attempt?: BuddySsoAttempt
   phase: 'starting' | 'waiting' | 'exchanging' | 'settled'
   timer?: NodeJS.Timeout
@@ -117,6 +120,7 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
   const release = (operation: Pending, cancel: boolean): Promise<void> => {
     if (operation.cleanup !== undefined) return operation.cleanup
     operation.phase = 'settled'
+    operation.controller.abort()
     if (cancel && !operation.terminalRecorded) {
       operation.terminalRecorded = true
       record(operation, { stage: 'attempt', status: 'cancelled', errorCode: 'cancelled' })
@@ -201,12 +205,14 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
       }
       // Claim before calling the Host, including while its exchange is pending.
       operation.phase = 'exchanging'
-      record(operation, { stage: 'token_exchange', status: 'server_delegated' })
-      record(operation, { stage: 'userinfo', status: 'server_delegated' })
-      record(operation, { stage: 'backend_complete', status: 'started' })
+      if (deps.exchangeMode !== 'desktop-direct') {
+        record(operation, { stage: 'token_exchange', status: 'server_delegated' })
+        record(operation, { stage: 'userinfo', status: 'server_delegated' })
+        record(operation, { stage: 'backend_complete', status: 'started' })
+      }
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end('completed')
       void deps.complete({ attemptId: attempt.attemptId, proof: attempt.proof, ...parsed })
-        .then((result) => { if (!current(operation)) return; record(operation, { stage: 'backend_complete', status: result.ok ? 'succeeded' : 'failed', ...result.ok ? {} : { errorCode: result.errorCode } }); settle(operation, result) }, (error: unknown) => {
+        .then((result) => { if (!current(operation)) return; if (deps.exchangeMode !== 'desktop-direct') record(operation, { stage: 'backend_complete', status: result.ok ? 'succeeded' : 'failed', ...result.ok ? {} : { errorCode: result.errorCode } }); settle(operation, result) }, (error: unknown) => {
           if (!current(operation)) return
           const causeCode = companySsoCause(error)
           record(operation, { stage: 'backend_complete', status: 'failed', errorCode: 'SSO_FAILED', ...(causeCode === undefined ? {} : { causeCode }) })
@@ -225,7 +231,7 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
   }
 
   const begin = async (): Promise<WelcomeSsoStartResult> => {
-    const operation: Pending = { phase: 'starting', traceId: randomBytes(18).toString('base64url'), began: now() }
+    const operation: Pending = { controller: new AbortController(), phase: 'starting', traceId: randomBytes(18).toString('base64url'), began: now() }
     record(operation, { stage: 'start', status: 'started' })
     if (closed || deps.address === undefined) {
       const errorCode = closed ? 'SSO_UNAVAILABLE' : 'SSO_CALLBACK_UNAVAILABLE'
@@ -239,8 +245,8 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
     if (!current(operation)) return { ok: false, errorCode: 'SSO_CANCELLED' }
     let started: SsoStartResult
     try {
-      record(operation, { stage: 'gateway_start', status: 'started' })
-      started = await deps.start()
+      if (deps.exchangeMode !== 'desktop-direct') record(operation, { stage: 'gateway_start', status: 'started' })
+      started = await deps.start({ traceId: operation.traceId, signal: operation.controller.signal })
     } catch (error) {
       const causeCode = companySsoCause(error)
       record(operation, { stage: 'gateway_start', status: 'failed', errorCode: 'SSO_UNAVAILABLE', ...(causeCode === undefined ? {} : { causeCode }) })
@@ -249,12 +255,12 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
       return { ok: false, errorCode: 'SSO_UNAVAILABLE' }
     }
     if (!started.ok) {
-      record(operation, { stage: 'gateway_start', status: 'failed', errorCode: started.errorCode })
+      if (deps.exchangeMode !== 'desktop-direct') record(operation, { stage: 'gateway_start', status: 'failed', errorCode: started.errorCode })
       record(operation, { stage: 'attempt', status: 'failed', errorCode: started.errorCode })
       if (current(operation)) pending = undefined
       return started
     }
-    record(operation, { stage: 'gateway_start', status: 'succeeded' })
+    if (deps.exchangeMode !== 'desktop-direct') record(operation, { stage: 'gateway_start', status: 'succeeded' })
     const attempt = started.attempt
     operation.attempt = attempt
     if (!current(operation)) {

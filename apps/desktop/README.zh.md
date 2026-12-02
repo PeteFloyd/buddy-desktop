@@ -35,9 +35,9 @@ Desktop 在显示欢迎页或工作区窗口前，从 Host 启动设置响应读
 
 公司 SSO 在协调器确认登录完成响应后打开工作区。更早到达的账号状态通知会保留欢迎窗，避免关闭窗口时撤销新会话。手动取消或关闭窗口仍会取消未完成的登录尝试。
 
-公司 SSO 将每次尝试写入 Electron 日志目录下的固定 `sso.log`，Windows 通常为 `%APPDATA%\山桥AI平台\logs\sso.log`。可将这个路径粘贴到资源管理器地址栏打开。每行 JSON 包含随机本地登录编号、阶段、状态、耗时，以及可选的安全错误码和 HTTP 状态码；不包含令牌、密钥、回调参数、姓名或登录名。主文件和唯一滚动文件 `sso.log.1` 各最多 64 KiB。写入失败不改变认证结果，并输出固定控制台提示。当前欢迎窗的换码与查人阶段记为 `server_delegated`，表示由服务端处理，不能据此认定客户端直连已完成。
+公司 SSO 将每次尝试写入 Electron 日志目录下的固定 `sso.log`，Windows 通常为 `%APPDATA%\山桥AI平台\logs\sso.log`。可将这个路径粘贴到资源管理器地址栏打开。每行 JSON 包含随机本地登录编号、阶段、状态、耗时，以及可选的安全错误码和 HTTP 状态码；不包含令牌、密钥、回调参数、姓名或登录名。主文件和唯一滚动文件 `sso.log.1` 各最多 64 KiB。写入失败不改变认证结果，并输出固定控制台提示。未启用本机模式时，欢迎窗的换码与查人阶段记为 `server_delegated`；显式启用直连内测模式后，记录实际本机请求阶段。
 
-本机公司认证诊断在仓库根目录以受支持的 Node 运行：`node apps/desktop/scripts/diagnose-company-sso.ts --config <私有env文件>`。文件提供 `SSO_CLIENT_SECRET` 及可选的 `SSO_CLIENT_ID`；不接受命令行明文密钥。诊断仅监听 `127.0.0.1:3000/callback`，打印本次授权链接供手动在浏览器打开，链接不写日志。Windows 日志位置与产品相同，其他系统默认 `~/.shanqiao/logs/sso.log`，可用 `--logs <目录>` 指定。公司认证成功仍不创建山桥账号，结果明确标记 `account_session: not_attempted`；产品欢迎窗继续沿用既有网关换码流程，安装包不内置客户端密钥。
+本机公司认证诊断在仓库根目录以受支持的 Node 运行：`node apps/desktop/scripts/diagnose-company-sso.ts --config <私有env文件>`。文件提供 `SSO_CLIENT_SECRET` 及可选的 `SSO_CLIENT_ID`；不接受命令行明文密钥。诊断仅监听 `127.0.0.1:3000/callback`，打印本次授权链接供手动在浏览器打开，链接不写日志。Windows 日志位置与产品相同，其他系统默认 `~/.shanqiao/logs/sso.log`，可用 `--logs <目录>` 指定。公司认证成功仍不创建山桥账号，结果明确标记 `account_session: not_attempted`；安装包不内置客户端密钥。要在欢迎窗启用直连内测，在 Electron 的 `userData`（Windows 通常为 `%APPDATA%\山桥AI平台`）放置私有 `sso-client.env`，包含 `SSO_DESKTOP_DIRECT_DEMO=1`、`SSO_CLIENT_ID`、`SSO_CLIENT_SECRET`。仅 main 读取该文件，不修改进程环境，也不将密钥传给 Host 或 renderer。启用但配置无效时明确失败，不回退服务端；未启用时沿用原流程，密码登录仍保留。可选 `SSO_ENTRY_URL`、`SSO_AUTHORIZE_URL`、`SSO_TOKEN_URL`、`SSO_USERINFO_URL` 沿用传输层 HTTPS／本机回环校验。直连时仅将原 state、尝试凭据及 `uid`、`loginname`、`displayName` 身份交给网关。网关也须单独启用内测开关，本版暂信客户端身份，仅供内测，正式分发前须补公司侧验真。
 
 Electron 在 `userData/desktop/locale-cache` 缓存最近确认的界面语言，使启动恢复弹窗在 Host 设置尚不可用时也能使用该语言。缓存缺失、无效或不可读时回退到系统语言；缓存写入失败不阻断启动。Host 成功启动或界面语言变更时会刷新缓存；在此之前，变更后的系统语言可能与缓存语言不同。
 

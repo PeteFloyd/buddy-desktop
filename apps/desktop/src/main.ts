@@ -28,7 +28,8 @@ import {
 import { resolveDesktopPaths } from './paths.ts'
 import { PRODUCT_NAME, PRODUCT_SCHEME } from './product-identity.ts'
 import { resolveShanqiaoHome, withShanqiaoHome } from './data-root.ts'
-import { CompanySsoLog } from './company-sso-log.ts'
+import { desktopDirectSsoOperations, readDesktopDirectSsoConfig } from './desktop-direct-sso.ts'
+import { CompanySsoLog, type CompanySsoStageEvent } from './company-sso-log.ts'
 import { createSsoCoordinator, resolveSsoCallback } from './sso-coordinator.ts'
 import { DesktopProjectManager } from './project-manager.ts'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
@@ -1437,15 +1438,20 @@ async function main(): Promise<void> {
       const initiatingBackend = welcomeBackend
       if (initiatingBackend === undefined) throw new Error('desktop welcome: backend unavailable')
       const ssoResults = new Set<(result: WelcomeSsoResult) => void>()
-      const sso = createSsoCoordinator({
-        record: (event) => {
-          if (!companySsoLog.write(event)) console.warn('desktop SSO: diagnostic event was not recorded')
-          void companySsoLog.flush().then((saved) => { if (!saved) console.warn('desktop SSO: sso.log unavailable') })
-        },
-        address: resolveSsoCallback(),
+      const recordSso = (event: CompanySsoStageEvent): void => {
+        if (!companySsoLog.write(event)) console.warn('desktop SSO: diagnostic event was not recorded')
+        void companySsoLog.flush().then((saved) => { if (!saved) console.warn('desktop SSO: sso.log unavailable') })
+      }
+      const directConfig = await readDesktopDirectSsoConfig(app.getPath('userData'))
+      const operations = directConfig.mode === 'server' ? {
         start: () => initiatingBackend.startSso(),
-        complete: input => initiatingBackend.completeSso(input),
-        cancel: (attemptId, proof) => initiatingBackend.cancelSso(attemptId, proof),
+        complete: (input: Parameters<DesktopWelcomeBackend['completeSso']>[0]) => initiatingBackend.completeSso(input),
+        cancel: (attemptId: string, proof: string) => initiatingBackend.cancelSso(attemptId, proof),
+      } : desktopDirectSsoOperations(directConfig, initiatingBackend, recordSso)
+      const sso = createSsoCoordinator({
+        ...operations,
+        record: recordSso,
+        address: resolveSsoCallback(),
         openUrl: async (url) => { await shell.openExternal(url) },
         onResult: (result, traceId) => {
           if (!result.ok) welcomeSsoActive = false

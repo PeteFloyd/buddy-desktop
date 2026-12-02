@@ -236,6 +236,8 @@ const harness = await vi.hoisted(async () => {
     menu, popup, socketHeaders: vi.fn(), connectWelcome: vi.fn(), removeLegacyHostCookies: vi.fn(async () => {}), hostCookies: {},
     loginShell, readLoginShell, updateCheck, updateDownload, updateInstall,
     ssoStart: vi.fn<DesktopWelcomeBackend['startSso']>(),
+    ssoDesktopStart: vi.fn<DesktopWelcomeBackend['startDesktopSso']>(),
+    ssoDesktopComplete: vi.fn<DesktopWelcomeBackend['completeDesktopSso']>(),
     ssoComplete: vi.fn<DesktopWelcomeBackend['completeSso']>(),
     ssoCancel: vi.fn<DesktopWelcomeBackend['cancelSso']>(),
     platformDispose,
@@ -446,6 +448,8 @@ vi.mock('../src/welcome-backend.ts', () => ({
       save: async () => ({ ok: true }),
       account: { watch: harness.watchAccount, state: async () => ({ status: 'signed_out', reason: 'initial' }) },
       startSso: harness.ssoStart,
+      startDesktopSso: harness.ssoDesktopStart,
+      completeDesktopSso: harness.ssoDesktopComplete,
       completeSso: harness.ssoComplete,
       cancelSso: harness.ssoCancel,
     }
@@ -487,6 +491,8 @@ beforeEach(() => {
   vi.useFakeTimers()
   harness.reset()
   harness.ssoStart.mockReset()
+  harness.ssoDesktopStart.mockReset()
+  harness.ssoDesktopComplete.mockReset()
   harness.ssoComplete.mockReset()
   harness.ssoCancel.mockReset().mockResolvedValue(undefined)
   const userData = mkdtempSync(join(tmpdir(), 'dsh-main-user-data-'))
@@ -1486,7 +1492,7 @@ describe('desktop main startup', () => {
     } finally { harness.app.name = originalName }
   })
 
-  it.each(['complete', 'manual-close', 'manual-cancel'] as const)('keeps the welcome owned until SSO completion while preserving %s behavior', async (action) => {
+  it.each(['complete', 'manual-close', 'manual-cancel', 'direct-complete'] as const)('keeps the welcome owned until SSO completion while preserving %s behavior', async (action) => {
     const probe = createServer()
     await new Promise<void>((resolve) => { probe.listen(0, '127.0.0.1', resolve) })
     const address = probe.address()
@@ -1505,6 +1511,38 @@ describe('desktop main startup', () => {
       await completion.promise
       return { ok: true, state: signedIn }
     })
+    if (action === 'direct-complete') {
+      const company = createServer((req, res) => {
+        const url = new URL(req.url ?? '/', 'http://fixture')
+        if (url.pathname === '/entry') {
+          const target = new URL('/authorize', companyBase)
+          target.search = new URLSearchParams({ client_id: 'fixture', response_type: 'code', redirect_uri: 'http://127.0.0.1:3000/callback' }).toString()
+          res.writeHead(302, { location: target.href }).end(); return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(url.pathname === '/token'
+          ? { access_token: 'main-only-token', uid: 'uid' } : { loginname: 'employee', displayName: '员工' }))
+      })
+      await new Promise<void>(resolve => company.listen(0, '127.0.0.1', resolve))
+      const companyAddress = company.address()
+      if (companyAddress === null || typeof companyAddress === 'string') throw new Error('missing company listener')
+      const companyBase = `http://127.0.0.1:${companyAddress.port}`
+      onTestFinished(async () => {
+        await new Promise<void>((resolve) => { company.close(() => resolve()); company.closeAllConnections() })
+      })
+      writeFileSync(join(harness.app.getPath('userData'), 'sso-client.env'), [
+        'SSO_DESKTOP_DIRECT_DEMO=1', 'SSO_CLIENT_ID=fixture', 'SSO_CLIENT_SECRET=main-only-secret',
+        `SSO_ENTRY_URL=${companyBase}/entry`, `SSO_AUTHORIZE_URL=${companyBase}/authorize`,
+        `SSO_TOKEN_URL=${companyBase}/token`, `SSO_USERINFO_URL=${companyBase}/userinfo`,
+      ].join('\n'))
+      harness.ssoDesktopStart.mockImplementation(async input => ({
+        ok: true, attempt: { ...input, attemptId: 'sso-window-race', proof: 'window-proof' },
+      }))
+      harness.ssoDesktopComplete.mockImplementation(async () => {
+        harness.publishAccount(signedIn); exchangeEntered.resolve(undefined)
+        await completion.promise
+        return { ok: true, state: signedIn }
+      })
+    }
     try {
       await import('../src/main.ts')
       await harness.preparing.promise
@@ -1516,7 +1554,9 @@ describe('desktop main startup', () => {
       const welcome = harness.windows[1]!
       const sender = { sender: welcome.webContents, senderFrame: welcome.webContents.mainFrame }
       await harness.handlers.get(WELCOME_IPC.startSso)!(sender)
-      const response = await fetch(`http://127.0.0.1:${address.port}/callback?code=company-code&state=window-race`)
+      const callbackState = action === 'direct-complete'
+        ? new URL(harness.ssoDesktopStart.mock.calls[0]![0].authorizeUrl).searchParams.get('state') : 'window-race'
+      const response = await fetch(`http://127.0.0.1:${address.port}/callback?code=company-code&state=${callbackState}`)
       expect(response.status).toBe(200)
       await response.text()
       await exchangeEntered.promise
@@ -1527,11 +1567,20 @@ describe('desktop main startup', () => {
       if (action === 'manual-cancel') await harness.handlers.get(WELCOME_IPC.cancelSso)!(sender, 'sso-window-race')
       completion.resolve(undefined)
       await vi.advanceTimersByTimeAsync(0)
-      if (action === 'complete') {
+      if (action === 'complete' || action === 'direct-complete') {
         await vi.waitFor(() => { expect(welcome.isDestroyed()).toBe(true) })
         expect(harness.ssoCancel).not.toHaveBeenCalled()
         expect(harness.windows[0]!.show).toHaveBeenCalled()
         await vi.waitFor(() => { expect(readFileSync(join(harness.app.getPath('logs'), 'sso.log'), 'utf8')).toContain('"stage":"workspace","status":"succeeded"') })
+        if (action === 'direct-complete') {
+          const log = readFileSync(join(harness.app.getPath('logs'), 'sso.log'), 'utf8')
+          expect(log).toContain('"stage":"token_exchange","status":"succeeded"')
+          expect(log).toContain('"stage":"userinfo","status":"succeeded"')
+          expect(log).not.toContain('server_delegated')
+          expect(JSON.stringify(harness.ssoDesktopComplete.mock.calls)).not.toContain('main-only-token')
+          expect(JSON.stringify(harness.ssoDesktopComplete.mock.calls)).not.toContain('main-only-secret')
+          expect(harness.ssoStart).not.toHaveBeenCalled()
+        }
       } else {
         expect(harness.ssoCancel).toHaveBeenCalledExactlyOnceWith('sso-window-race', 'window-proof')
         if (action === 'manual-cancel') expect(welcome.isDestroyed()).toBe(false)

@@ -29,6 +29,7 @@ for p in \
   apps/desktop/tests/welcome-startup.spec.ts \
   apps/desktop/tests/sso-coordinator.spec.ts \
   apps/desktop/tests/company-sso-client.spec.ts \
+  apps/desktop/tests/desktop-direct-sso.spec.ts \
   apps/desktop/tests/welcome-window.spec.ts \
   apps/desktop/tests/welcome-host.spec.ts \
   apps/desktop/tests/installer-locales.spec.ts \

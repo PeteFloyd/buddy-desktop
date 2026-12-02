@@ -36,6 +36,8 @@ interface Gateway {
   readonly logouts: string[]
   readonly logins: Array<{ username: string; password: string }>
   ssoStarts: number
+  readonly desktopStarts: string[]
+  readonly desktopCompletions: unknown[]
   readonly ssoCompletions: Array<{ attemptId: string; proof: string; code: string; state: string }>
   /** Cancellations the client sent, so revoking an abandoned response is observable. */
   readonly ssoCancellations: Array<{ attemptId: string; proof: string }>
@@ -67,11 +69,25 @@ async function gateway(): Promise<Gateway> {
   const state: Gateway = {
     origin: '', loginFailure: undefined, meStatus: undefined,
     holdMe: undefined, holdLogin: undefined, logouts: [], logins: [],
-    ssoStarts: 0, ssoCompletions: [], ssoCancellations: [], holdSso: undefined, holdSsoStart: undefined, ssoExpiresAt: undefined,
+    ssoStarts: 0, desktopStarts: [], desktopCompletions: [], ssoCompletions: [], ssoCancellations: [],
+    holdSso: undefined, holdSsoStart: undefined, ssoExpiresAt: undefined,
   }
   const server: Server = createServer((req, res) => {
     void (async () => {
       const body = await readBody(req)
+      if (req.url === '/api/auth/sso/desktop-direct/start') {
+        const input = JSON.parse(body) as { state: string }
+        state.desktopStarts.push(input.state)
+        await state.holdSsoStart
+        send(res, 200, { attemptId: `direct-${state.desktopStarts.length}`, proof: 'direct-proof', expiresAt: Date.now() + 60_000 })
+        return
+      }
+      if (req.url === '/api/auth/sso/desktop-direct/complete') {
+        state.desktopCompletions.push(JSON.parse(body))
+        await state.holdSso
+        send(res, 200, { token: 'direct-session', user: SESSION.user })
+        return
+      }
       if (req.url === '/api/auth/sso/start') {
         const id = ++state.ssoStarts
         await state.holdSsoStart
@@ -464,4 +480,55 @@ describe('Buddy SSO account lifetime', () => {
     expect(script.ssoCompletions).toEqual([])
     expect(await f.storedGrant()).toBeUndefined()
   })
+})
+
+
+describe('desktop direct SSO account lifetime', () => {
+  const identity = { uid: 'company-uid', loginname: 'Employee.Mixed', displayName: '员工姓名' }
+  const authorizeUrl = 'https://tyrz.crec.cn/idp/oauth2/authorize?state=local-random-state'
+  it('registers only local state and commits the ordinary grant from the direct endpoint', async () => {
+    const script = await gateway(), f = await mount(script.origin)
+    const result = await f.account().startDesktopSso({ authorizeUrl, expiresAt: Date.now() + 60_000 })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.attempt.authorizeUrl).toBe(authorizeUrl)
+    expect(script.desktopStarts).toEqual(['local-random-state']); expect(script.ssoStarts).toBe(0)
+    const input = { attemptId: result.attempt.attemptId, proof: result.attempt.proof, state: 'local-random-state', identity }
+    expect(await f.account().completeDesktopSso(input)).toEqual({ ok: true, state: SESSION })
+    expect(script.desktopCompletions).toEqual([input]); expect(script.ssoCompletions).toEqual([])
+    expect(await f.storedGrant()).toMatchObject({ token: 'direct-session' })
+    expect(await (await f.remount()).getState()).toEqual(SESSION)
+  })
+
+  it.each(['cancel', 'logout', 'password', 'replace', 'dispose'] as const)('never persists a late direct response after %s', async (action) => {
+    const script = await gateway(), f = await mount(script.origin), account = f.account()
+    const started = await account.startDesktopSso({ authorizeUrl, expiresAt: Date.now() + 60_000 })
+    if (!started.ok) throw new Error(started.errorCode)
+    const input = { attemptId: started.attempt.attemptId, proof: started.attempt.proof, state: 'local-random-state', identity }
+    const held = deferred(); script.holdSso = held.promise
+    const completing = account.completeDesktopSso(input)
+    try {
+      await vi.waitFor(() => expect(script.desktopCompletions).toHaveLength(1))
+      if (action === 'cancel') await account.cancelSso(input.attemptId, input.proof)
+      if (action === 'logout') await account.signOut()
+      if (action === 'password') await account.signIn('demo', 'secret')
+      if (action === 'replace') await account.startDesktopSso({ authorizeUrl, expiresAt: Date.now() + 60_000 })
+      if (action === 'dispose') await f.remount()
+    } finally { held.resolve() }
+    expect((await completing).ok).toBe(false)
+    if (action === 'password') expect(await f.storedGrant()).toMatchObject({ token: 'tok-1' })
+    else expect(await f.storedGrant()).toBeUndefined()
+    expect(script.ssoCancellations).toContainEqual({ attemptId: input.attemptId, proof: input.proof })
+  })
+
+  it('refuses callbacks through the other completion mode before any gateway exchange', async () => {
+    const script = await gateway(), f = await mount(script.origin), account = f.account()
+    const direct = await account.startDesktopSso({ authorizeUrl, expiresAt: Date.now() + 60_000 })
+    if (!direct.ok) throw new Error(direct.errorCode)
+    expect((await account.completeSso({ attemptId: direct.attempt.attemptId, proof: direct.attempt.proof, state: 'local-random-state', code: 'code' })).ok).toBe(false)
+    const normal = await account.startSso(); if (!normal.ok) throw new Error(normal.errorCode)
+    expect((await account.completeDesktopSso({ attemptId: normal.attempt.attemptId, proof: normal.attempt.proof, state: 'state-1', identity })).ok).toBe(false)
+    expect(script.desktopCompletions).toEqual([]); expect(script.ssoCompletions).toEqual([])
+  })
+
 })

@@ -17,7 +17,7 @@ import {
 } from './core.ts'
 import type {
   BuddyAccountState, BuddyGrantPayload, BuddyRequestCredential, BuddySignInErrorCode, BuddySsoAttempt,
-  BuddySsoErrorCode,
+  BuddySsoErrorCode, BuddyDesktopSsoComplete,
 } from './types.ts'
 
 export * from './types.ts'
@@ -75,7 +75,7 @@ export class BuddyAccount extends TypertRemoteService {
   private readonly runningTaskReports = new Set<() => boolean>()
   private removing: Promise<BuddyAccountState> | undefined
   private closed = false
-  private sso: { readonly epoch: number; readonly attempt: BuddySsoAttempt; phase: 'waiting' | 'exchanging' } | undefined
+  private sso: { readonly mode: 'server' | 'desktop-direct'; readonly epoch: number; readonly attempt: BuddySsoAttempt; phase: 'waiting' | 'exchanging' } | undefined
 
   /**
    * @param ctx - Host with the credentials service.
@@ -190,25 +190,67 @@ export class BuddyAccount extends TypertRemoteService {
    */
   @Remote
   async startSso(): Promise<{ ok: true; attempt: BuddySsoAttempt } | { ok: false; errorCode: BuddySsoErrorCode }> {
+    return this.beginSso('server')
+  }
+
+  /**
+   * Register the state of a main-process company browser attempt with the inner-test gateway.
+   * @param input - Local authorization URL and expiry; contains no company credential.
+   * @returns The gateway attempt with its private proof and the original local URL.
+   */
+  @Remote
+  async startDesktopSso(input: { authorizeUrl: string; expiresAt: number }): Promise<
+    { ok: true; attempt: BuddySsoAttempt } | { ok: false; errorCode: BuddySsoErrorCode }
+  > {
+    const local = parseSsoStart({ attemptId: 'pending', proof: 'pending', ...input })
+    if (local === undefined || local.expiresAt <= Date.now() || local.expiresAt > Date.now() + 30 * 60_000) {
+      return { ok: false, errorCode: 'SSO_FAILED' }
+    }
+    return this.beginSso('desktop-direct', local)
+  }
+
+  private async beginSso(mode: 'server' | 'desktop-direct', local?: BuddySsoAttempt): Promise<
+    { ok: true; attempt: BuddySsoAttempt } | { ok: false; errorCode: BuddySsoErrorCode }
+  > {
     const previous = this.sso?.attempt
     const cancelling = previous === undefined ? undefined : this.cancelSso(previous.attemptId, previous.proof)
     const epoch = ++this.epoch
     await this.removing
     await cancelling
     if (!this.isCurrent(epoch)) return { ok: false, errorCode: 'SSO_CANCELLED' }
-    const response = await this.request('/api/auth/sso/start', { method: 'POST', headers: { 'content-type': 'application/json' } })
+    const response = await this.request(mode === 'server' ? '/api/auth/sso/start' : '/api/auth/sso/desktop-direct/start', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      ...(local === undefined ? {} : { body: JSON.stringify({ state: new URL(local.authorizeUrl).searchParams.get('state') }) }),
+    })
     if (response === undefined) return { ok: false, errorCode: 'SSO_UNAVAILABLE' }
     if (!response.ok) {
       return { ok: false, errorCode: ssoErrorCode(response.status, await this.errorCodeOf(response)) }
     }
-    const attempt = parseSsoStart(await response.json().catch(() => undefined))
+    const payload: unknown = await response.json().catch(() => undefined)
+    const parsedAttempt = parseSsoStart(local === undefined ? payload
+      : typeof payload === 'object' && payload !== null && !Array.isArray(payload)
+        ? { ...payload, authorizeUrl: local.authorizeUrl } : undefined)
+    const attempt = parsedAttempt === undefined || local === undefined ? parsedAttempt
+      : { ...parsedAttempt, expiresAt: Math.min(parsedAttempt.expiresAt, local.expiresAt) }
     if (attempt === undefined) return { ok: false, errorCode: 'SSO_FAILED' }
     if (!this.isCurrent(epoch)) {
       await this.cancelSso(attempt.attemptId, attempt.proof)
       return { ok: false, errorCode: 'SSO_CANCELLED' }
     }
-    this.sso = { epoch, attempt, phase: 'waiting' }
+    this.sso = { mode, epoch, attempt, phase: 'waiting' }
     return { ok: true, attempt }
+  }
+
+  /**
+   * Complete the explicitly enabled desktop inner-test flow with client-provided identity.
+   * @param input - Attempt proof, returned state and main-only company identity.
+   * @returns The ordinary signed-in account state or safe SSO failure.
+   */
+  @Remote
+  async completeDesktopSso(input: BuddyDesktopSsoComplete): Promise<
+    { ok: true; state: BuddyAccountState } | { ok: false; errorCode: BuddySsoErrorCode }
+  > {
+    return this.finishSso(input, 'desktop-direct')
   }
 
   /**
@@ -224,9 +266,16 @@ export class BuddyAccount extends TypertRemoteService {
     code: string
     state: string
   }): Promise<{ ok: true; state: BuddyAccountState } | { ok: false; errorCode: BuddySsoErrorCode }> {
+    return this.finishSso(input, 'server')
+  }
+
+  private async finishSso(
+    input: { attemptId: string; proof: string; code: string; state: string } | BuddyDesktopSsoComplete,
+    mode: 'server' | 'desktop-direct',
+  ): Promise<{ ok: true; state: BuddyAccountState } | { ok: false; errorCode: BuddySsoErrorCode }> {
     await this.removing
     const operation = this.sso
-    if (operation === undefined || !this.isCurrent(operation.epoch)
+    if (operation === undefined || operation.mode !== mode || !this.isCurrent(operation.epoch)
       || operation.phase !== 'waiting' || operation.attempt.attemptId !== input.attemptId
       || operation.attempt.proof !== input.proof
       || new URL(operation.attempt.authorizeUrl).searchParams.get('state') !== input.state) {
@@ -249,7 +298,7 @@ export class BuddyAccount extends TypertRemoteService {
       }
       return { ok: false, errorCode }
     }
-    const response = await this.request('/api/auth/sso/complete', {
+    const response = await this.request(mode === 'server' ? '/api/auth/sso/complete' : '/api/auth/sso/desktop-direct/complete', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(input),

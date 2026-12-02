@@ -27,6 +27,21 @@ export interface BuddySsoAttempt {
   readonly expiresAt: number
 }
 
+/** Client-provided identity accepted only by the explicitly enabled desktop inner-test gateway. */
+export interface BuddyDesktopSsoIdentity {
+  readonly uid: string
+  readonly loginname: string
+  readonly displayName: string
+}
+
+/** Main-only direct completion; no company token or client secret crosses this API. */
+export interface BuddyDesktopSsoComplete {
+  readonly attemptId: string
+  readonly proof: string
+  readonly state: string
+  readonly identity: BuddyDesktopSsoIdentity
+}
+
 /** Signed-in identity as the gateway reports it; never carries a token. */
 export interface BuddyUser {
   readonly id: string

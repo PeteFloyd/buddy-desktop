@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/account/buddy-account/README.md
+/buddy-account:
+  en: 7cda0c7c394b8e46
+  zh: 918d2f36f2e064f4
+/buddy-account/configuration:
+  en: 1193efb0f7af4af6
+  zh: 6ac9ab322f6bf82f
+/buddy-account/desktop-direct-sso:
+  en: 425a7cf05ea98765
+  zh: 960906ea8f5f9924
+/buddy-account/model-experience:
+  en: 8360cf23f513e906
+  zh: f8e0fbdea56bfded
+/buddy-account/model-experience/kv-cache-effect:
+  en: 4cf0258b9d883d47
+  zh: 14590595170183db
+/buddy-account/known-limitations-and-deferred-work:
+  en: 16b9bdc9a1e8a40b
+  zh: 64ecf77ce088da1a

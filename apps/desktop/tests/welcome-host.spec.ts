@@ -149,3 +149,22 @@ it('does not report a failed Host cancellation as success', async () => {
   const backend = connectDesktopWelcome(url, cookie, async () => { throw new Error('disconnected') })
   await expect(backend.cancelSso('a1', 'proof')).rejects.toThrow('disconnected')
 })
+
+
+it('uses named direct Remote inputs without exposing any company credential', async () => {
+  const calls: Array<{ method: string; args: unknown }> = []
+  const attempt = { attemptId: 'direct', proof: 'proof', authorizeUrl: 'https://id.example/authorize?state=state', expiresAt: Date.now() + 60_000 }
+  const backend = connectDesktopWelcome(url, cookie, async (_url, init) => {
+    const { rpcId, method, payload } = JSON.parse(init!.body as string)
+    calls.push({ method, args: payload.args })
+    const value = method.endsWith('/startDesktopSso') ? { ok: true, attempt } : { ok: true, state: SIGNED_IN }
+    return Response.json({ type: 'server-response', rpcId, result: { ok: true, value } })
+  })
+  expect(await backend.startDesktopSso({ authorizeUrl: attempt.authorizeUrl, expiresAt: attempt.expiresAt })).toEqual({ ok: true, attempt })
+  const input = { attemptId: 'direct', proof: 'proof', state: 'state', identity: { uid: 'uid', loginname: 'employee', displayName: '员工' } }
+  expect(await backend.completeDesktopSso(input)).toEqual({ ok: true, state: SIGNED_IN })
+  expect(calls).toEqual([
+    { method: 'buddyAccount/startDesktopSso', args: { input: { authorizeUrl: attempt.authorizeUrl, expiresAt: attempt.expiresAt } } },
+    { method: 'buddyAccount/completeDesktopSso', args: { input } },
+  ])
+})

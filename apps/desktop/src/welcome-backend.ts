@@ -1,7 +1,7 @@
 /** Native welcome operations using the shared Web authentication and RPC APIs. */
 
 import type { ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
-import type { BuddyAccountState, BuddySignInErrorCode, BuddySsoErrorCode } from '@deepseek-ai/dsh-buddy-account/types'
+import type { BuddyAccountState, BuddySignInErrorCode, BuddySsoErrorCode, BuddyDesktopSsoComplete } from '@deepseek-ai/dsh-buddy-account/types'
 import { randomUUID } from 'node:crypto'
 import { accountState, desktopAccountBackend, type DesktopAccountBackend } from './account-backend.ts'
 
@@ -50,6 +50,18 @@ export interface DesktopWelcomeBackend {
   completeSso(input: { attemptId: string; proof: string; code: string; state: string }): Promise<
     { readonly ok: true; readonly state: BuddyAccountState } | { readonly ok: false; readonly errorCode: BuddySsoErrorCode }
   >
+  /**
+   * Register an explicitly enabled main-process browser attempt.
+   * @param input - Local browser URL and expiry; never contains a company secret.
+   * @returns The private gateway attempt or a safe panel error.
+   */
+  startDesktopSso(input: { authorizeUrl: string; expiresAt: number }): ReturnType<DesktopWelcomeBackend['startSso']>
+  /**
+   * Complete an inner-test attempt after main authenticated directly with the company.
+   * @param input - Gateway proof, original state and main-only identity.
+   * @returns The ordinary signed-in state or a safe panel error.
+   */
+  completeDesktopSso(input: BuddyDesktopSsoComplete): ReturnType<DesktopWelcomeBackend['completeSso']>
   /** @param attemptId - attempt to cancel. @param proof - the attempt's proof. */
   cancelSso(attemptId: string, proof: string): Promise<void>
 }
@@ -129,6 +141,33 @@ export function connectDesktopWelcome(
     }
     return { localePreference: typeof locale.value.preference === 'string' ? locale.value.preference : null, themePreference }
   }
+  const startSso = async (method: 'startSso' | 'startDesktopSso', input?: { authorizeUrl: string; expiresAt: number }): ReturnType<DesktopWelcomeBackend['startSso']> => {
+    try {
+      const result = await invoke({ namespace: 'buddyAccount', method, args: input === undefined ? {} : { input } })
+      if (!record(result)) throw new Error('desktop welcome: invalid SSO start result')
+      if (result.ok === true && record(result.attempt)) {
+        const { attemptId, authorizeUrl, proof, expiresAt } = result.attempt
+        if (typeof attemptId !== 'string' || typeof authorizeUrl !== 'string'
+          || typeof proof !== 'string' || typeof expiresAt !== 'number') throw new Error('desktop welcome: invalid SSO attempt')
+        return { ok: true, attempt: { attemptId, authorizeUrl, proof, expiresAt } }
+      }
+      return { ok: false, errorCode: ssoFailure(result.errorCode) }
+    } catch { return { ok: false, errorCode: 'SSO_UNAVAILABLE' } }
+  }
+  const completeSso = async (
+    method: 'completeSso' | 'completeDesktopSso', input: Parameters<DesktopWelcomeBackend['completeSso']>[0] | BuddyDesktopSsoComplete,
+  ): ReturnType<DesktopWelcomeBackend['completeSso']> => {
+    try {
+      const result = await invoke({ namespace: 'buddyAccount', method, args: { input } })
+      if (!record(result)) throw new Error('desktop welcome: invalid SSO result')
+      if (result.ok === true) {
+        const state = accountState(result.state)
+        if (state.status !== 'signed_in') throw new Error('desktop welcome: invalid SSO state')
+        return { ok: true, state }
+      }
+      return { ok: false, errorCode: ssoFailure(result.errorCode) }
+    } catch { return { ok: false, errorCode: 'SSO_UNAVAILABLE' } }
+  }
   return {
     account,
     async read() {
@@ -142,42 +181,10 @@ export function connectDesktopWelcome(
     },
     async report(event) { await invoke({ namespace: 'productAnalytics', method: 'report', args: { event } }, AbortSignal.timeout(1000)) },
     async readLocalePreference() { return (await preferences()).localePreference },
-    async startSso() {
-      try {
-        const result = await invoke({ namespace: 'buddyAccount', method: 'startSso', args: {} })
-        if (!record(result)) throw new Error('desktop welcome: invalid SSO start result')
-        if (result.ok === true && record(result.attempt)) {
-          const { attemptId, authorizeUrl, proof, expiresAt } = result.attempt
-          if (typeof attemptId !== 'string' || typeof authorizeUrl !== 'string'
-            || typeof proof !== 'string' || typeof expiresAt !== 'number') {
-            throw new Error('desktop welcome: invalid SSO attempt')
-          }
-          return { ok: true, attempt: { attemptId, authorizeUrl, proof, expiresAt } }
-        }
-        const code = ssoFailure(result.errorCode)
-        return { ok: false, errorCode: code }
-      } catch {
-        return { ok: false, errorCode: 'SSO_UNAVAILABLE' }
-      }
-    },
-    async completeSso(input) {
-      try {
-        // The generated Host descriptor takes one named parameter, `input`; the
-        // four attempt fields are its value, not the call's argument list.
-        const result = await invoke({
-          namespace: 'buddyAccount', method: 'completeSso', args: { input },
-        })
-        if (!record(result)) throw new Error('desktop welcome: invalid SSO result')
-        if (result.ok === true) {
-          const state = accountState(result.state)
-          if (state.status !== 'signed_in') throw new Error('desktop welcome: invalid SSO state')
-          return { ok: true, state }
-        }
-        return { ok: false, errorCode: ssoFailure(result.errorCode) }
-      } catch {
-        return { ok: false, errorCode: 'SSO_UNAVAILABLE' }
-      }
-    },
+    startSso: () => startSso('startSso'),
+    startDesktopSso: input => startSso('startDesktopSso', input),
+    completeSso: input => completeSso('completeSso', input),
+    completeDesktopSso: input => completeSso('completeDesktopSso', input),
     async cancelSso(attemptId, proof) {
       await invoke({ namespace: 'buddyAccount', method: 'cancelSso', args: { attemptId, proof } }, AbortSignal.timeout(10_000))
     },
