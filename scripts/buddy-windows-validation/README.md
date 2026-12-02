@@ -14,6 +14,8 @@
 
 受控模型服务在验收 artifact 中记录消息角色、长度及前180字，用于区分自动标题和对话请求；场景仅输入本工作流生成的合成资料，记录继续经过网关脱敏。
 
+默认模型验收放在原 `native-workspace-and-ordinary-chat` 场景：全新配置和新 SSO 账号进入后，选择原生目录并新建空会话，读取实际可见 ModelSelect 标签，要求 `data-provider-id=buddy-account`、`data-model-id=DeepSeek-V4.1-Flash-1017`，直接在 composer 发消息。脚本不打开模型菜单、不选择模型，也不写入预选配置。受控目录公布同名 1017；上游必须收到实际 `body.model=DeepSeek-V4.1-Flash-1017`，缺失或错误模型返回拒绝，不能自动改用预期名称回包。只有带场景编号的普通助手内容和普通请求收据能通过，自动标题不消费对话计划。`default-model.json` 记录界面 provider/model 和实际普通请求 model；provider 来自界面，OpenAI 请求体只提供 model，不冒称网关收到了 provider。此场景仍使用受控模型服务，不代表真实国算请求。此前会手动选择 `buddy-validation-model` 的 22 项结果不能证明新装默认模型正确。
+
 个人资料首次使用先强制终止实际观察到的 Electron pnpm 准备子进程，核对失败提示与临时目录清理，再在同一桌面进程重试真实安装、检索和同步。此场景验证安装中断恢复，不等同于网络丢包试验。
 
 先用 `node scripts/buddy-windows-validation/input.mjs --json <dispatch.json>` 校验派发输入。Linux 可运行 `node --test scripts/buddy-windows-validation/input.test.mjs scripts/buddy-windows-validation/sso-log.test.mjs` 和 `node --check`；日志检查器的用例包含旧成功记录、混用 trace、缺失或错序阶段、敏感字段、实际临时文件轮换、超限及缺失文件。设置 `GATEWAY_ROOT=<真实网关源码目录>` 后运行 `node --test scripts/buddy-windows-validation/gateway.test.mjs`，还可验证真实本机传输模块与完整网关 SQLite 的取消、自动建号和复用，网关 company 请求必须为零；这项协议测试不算 Electron／Windows 实物结果。实际 Windows 结果以对应 Actions Run 的 artifact 为准。相同安装包覆盖安装只证明同版本覆盖，跨版本升级仍需两个不同版本的产品。

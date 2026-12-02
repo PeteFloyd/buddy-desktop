@@ -19,6 +19,7 @@ const executable = process.env.PRODUCT_EXE
 const home = process.env.SHANQIAO_HOME
 const ssoMode = process.env.SSO_MODE ?? 'desktop_direct_demo'
 assert.ok(['server_delegated', 'desktop_direct_demo'].includes(ssoMode), 'SSO validation mode must be explicit')
+const defaultModelId = 'DeepSeek-V4.1-Flash-1017'
 const script = dirname(fileURLToPath(import.meta.url))
 const require = createRequire(join(process.env.PLAYWRIGHT_ROOT, 'package.json'))
 const { chromium } = require('playwright')
@@ -215,18 +216,18 @@ async function selectSession(key, directory) {
   await poll(async () => await session.getAttribute('aria-selected') === 'true')
 }
 async function ask(id, text, steps, timeout = 90_000) {
-  const unselected = page.getByRole('button', { name: '请选择模型', exact: true })
-  if (await unselected.count()) {
-    await unselected.click()
-    await page.getByRole('menuitemradio', { name: 'buddy-validation-model', exact: true }).click()
-    await unselected.waitFor({ state: 'hidden' })
-  }
-  gateway.control.plan({ id, steps })
-  const input = page.locator('[data-composer-input][contenteditable="true"]').last()
-  await input.fill(`[${id}] ${text}`)
-  await input.press('Enter')
-  let plan
+  const expected = gateway.control.plan({ id, steps }).expectedModel
+  let plan, modelSelection
   try {
+    assert.equal(expected, defaultModelId, 'The controlled gateway catalog must publish the required desktop default model')
+    assert.equal(await page.locator('[data-model-menu]').filter({ visible: true }).count(), 0, 'The model menu must remain closed during default-model acceptance')
+    const label = page.locator('[data-composer-card]').filter({ visible: true }).last().locator('button[aria-haspopup="menu"] [data-provider-id][data-model-id]')
+    await label.waitFor({ state: 'visible' })
+    modelSelection = { provider: await label.getAttribute('data-provider-id'), model: await label.getAttribute('data-model-id') }
+    assert.deepEqual(modelSelection, { provider: 'buddy-account', model: expected }, 'A new session must use the Buddy gateway catalog without manual model selection')
+    const input = page.locator('[data-composer-input][contenteditable="true"]').last()
+    await input.fill(`[${id}] ${text}`)
+    await input.press('Enter')
     plan = await poll(() => {
       const current = gateway.control.snapshot().plan
       if (current?.failed) throw new Error(`Model plan: ${current.error}`)
@@ -237,7 +238,9 @@ async function ask(id, text, steps, timeout = 90_000) {
     throw error
   }
   await page.locator('[data-chat-flow-kind="assistant-step"]').filter({ hasText: `[${id}]` }).last().waitFor({ timeout: 60_000 })
-  return plan
+  assert.ok(plan.requests.length > 0, 'No ordinary chat request reached the real gateway and controlled upstream')
+  assert.ok(plan.requests.every(request => request.model === modelSelection.model), 'The upstream received a different model than the visible composer selection')
+  return { ...plan, modelSelection }
 }
 const tool = (match, args = {}) => ({ match, args })
 const prepare = () => tool('prepare_personal_documents')
@@ -403,14 +406,22 @@ try {
     }
     await chooseDirectory(a.directory, true)
     await page.getByRole('button', { name: '新建会话', exact: true }).last().click()
+    assert.equal(await page.locator('[data-chat-flow-kind="assistant-step"]').count(), 0, 'Default-model acceptance must start in an empty conversation')
     const plan = await ask('ordinary-chat', '你好，请确认收到这条普通问候。', [])
     assert.equal(plan.results.length, 0)
+    assert.match(await page.locator('[data-chat-flow-kind="assistant-step"]').filter({ hasText: '[ordinary-chat]' }).last().innerText(), /完成（普通聊天，无工具调用）/)
+    const defaultModel = { ...plan.modelSelection, expectedFromGatewayCatalog: plan.expectedModel, manualModelSelection: false,
+      newConversation: true, newSsoAccount: ssoMode === 'desktop_direct_demo' && report.cases.find(row => row.id === 'sso-browser-cancel-retry')?.status === 'passed',
+      providerEvidence: 'Visible composer ModelSelect data-provider-id; provider is not part of the OpenAI HTTP body',
+      modelEvidence: 'Actual ordinary request received by the controlled upstream through the real gateway',
+      ordinaryRequestModels: plan.requests.map(request => request.model), ordinaryAssistantReply: true }
+    await writeFile(join(evidence, 'default-model.json'), JSON.stringify(defaultModel, null, 2))
     assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package')), false)
     assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package.staging')), false)
     assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'models')), false)
     sessionA = await page.locator('[data-row-key^="session:"][aria-selected="true"]').getAttribute('data-row-key')
     assert.ok(sessionA, 'No selected real session after UI submission')
-    return { nativeDialog: true, ordinaryChatTools: 0, noPersonalResourcesCreated: true }
+    return { nativeDialog: true, ordinaryChatTools: 0, noPersonalResourcesCreated: true, defaultModel }
   }, ['password-login-and-blank-workspace'])
   await scenario('policy-match-and-citation-readback', async () => {
     gateway.control.hq('match')

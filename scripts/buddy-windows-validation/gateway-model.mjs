@@ -127,7 +127,7 @@ export function createModelController({ record, redact, model }) {
   const ids = new Set();
   const snapshot = () => plan === null ? null : redact({
     id: plan.id, status: plan.status, completed: plan.status === 'completed', failed: plan.status === 'failed',
-    step: plan.step, totalSteps: plan.steps.length, results: plan.results,
+    expectedModel: model, step: plan.step, totalSteps: plan.steps.length, results: plan.results, requests: plan.requests,
     ...(plan.error ? { error: plan.error } : {}),
   });
   function install(input) {
@@ -145,7 +145,7 @@ export function createModelController({ record, redact, model }) {
     });
     if (input.answer !== undefined && typeof input.answer !== 'string') throw new Error('answer must be a string');
     ids.add(input.id);
-    plan = { id: input.id, steps, answer: input.answer ?? '', status: 'pending', step: 0, results: [], pending: null, calls: 0, jobId: undefined, controller: new AbortController() };
+    plan = { id: input.id, steps, answer: input.answer ?? '', status: 'pending', step: 0, results: [], requests: [], pending: null, calls: 0, jobId: undefined, controller: new AbortController() };
     record('model-plan', { id: plan.id, steps });
     return snapshot();
   }
@@ -180,6 +180,15 @@ export function createModelController({ record, redact, model }) {
     });
     // Host reminders use user roles after the human prompt; they must not hide the current scenario.
     const requested = current && messages.some(message => message.role === 'user' && textOf(message.content).includes(`[${current.id}]`));
+    if (body.model !== model) {
+      // Do not turn a wrong default into a response labelled with the expected fixture model.
+      // Unknown model strings are untrusted; retain a fixed reason without echoing their contents.
+      record('model-rejected', { id: requested ? current.id : undefined, reason: body.model === undefined ? 'missing_model' : 'unexpected_model', titleRequest });
+      if (requested && !titleRequest && !['completed', 'failed'].includes(current.status)) fail(current, 'Incoming model does not match the controlled model catalog');
+      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: { code: 'model_not_found', message: 'Requested model is not in the controlled model catalog' } }));
+      return;
+    }
     if (titleRequest || !current || !requested) {
       record('model-auxiliary', { model: body.model, planned: false, titleRequest });
       sendCompletion(res, body, { content: '山桥成品验收' }, model);
@@ -198,7 +207,9 @@ export function createModelController({ record, redact, model }) {
       }
       current.status = 'running';
       const tools = (Array.isArray(body.tools) ? body.tools : []).filter(tool => tool.type === 'function' && typeof tool.function?.name === 'string').map(tool => tool.function);
-      record('model-request', { id: current.id, step: current.step, stream: body.stream === true, tools: tools.map(tool => ({ name: tool.name, parameters: tool.parameters })) });
+      const receipt = { model: body.model, step: current.step, stream: body.stream === true };
+      current.requests.push(receipt);
+      record('model-request', { id: current.id, ...receipt, tools: tools.map(tool => ({ name: tool.name, parameters: tool.parameters })) });
       if (current.pending) {
         const pending = current.pending;
         const received = messages.filter(message => message.role === 'tool' && message.tool_call_id === pending.id);

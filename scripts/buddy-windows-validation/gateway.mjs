@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { createModelController } from './gateway-model.mjs';
 
 const CALLBACK = 'http://127.0.0.1:3000/callback';
-const MODEL = 'buddy-validation-model';
+const MODEL = 'DeepSeek-V4.1-Flash-1017';
 const KB = 'JQH2WC';
 const POLICY_DOCUMENTS = [
   { docId: 'policy-approval-a', chunkId: 'shared-chunk-001', filename: '验收制度甲.pdf', citationId: 'POLICY-A',

@@ -199,13 +199,32 @@ test('original gateway and controlled external protocols (not Electron acceptanc
   async function chat(messages, tools = [], stream = true) {
     const response = await fetch(`${gateway.origin}/v1/chat/completions`, { method: 'POST',
       headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'buddy-validation-model', messages, tools, stream }), signal: AbortSignal.timeout(5_000),
+      body: JSON.stringify({ model: 'DeepSeek-V4.1-Flash-1017', messages, tools, stream }), signal: AbortSignal.timeout(5_000),
     });
     assert.equal(response.status, 200);
     if (!stream) return response.json();
     assert.match(response.headers.get('content-type'), /text\/event-stream/u);
     return decodeSse(await response.text());
   }
+  await t.test('wrong or absent model IDs cannot be disguised by a successful fixture response', async () => {
+    for (const [id, model] of [['wrong-default-model', 'deepseek-flash'], ['missing-default-model', undefined], ['untrusted-model-name', 'PRIVATE_MODEL_MUST_NOT_ENTER_EVIDENCE']]) {
+      control.plan({ id, steps: [] });
+      const response = await fetch(`${gateway.origin}/v1/chat/completions`, { method: 'POST',
+        headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model, messages: [{ role: 'user', content: `[${id}] first prompt` }], stream: false }), signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(response.status, 502, 'The original gateway must propagate the controlled upstream model rejection');
+      assert.equal(control.snapshot().plan.failed, true);
+      assert.equal(control.snapshot().plan.completed, false);
+      assert.deepEqual(control.snapshot().plan.requests, []);
+    }
+    assert.equal(readFileSync(join(evidence, 'gateway.jsonl'), 'utf8').includes('PRIVATE_MODEL_MUST_NOT_ENTER_EVIDENCE'), false);
+    control.plan({ id: 'default-model-restored', steps: [] });
+    const restored = await chat([{ role: 'user', content: '[default-model-restored] first prompt' }], [], false);
+    assert.equal(restored.model, 'DeepSeek-V4.1-Flash-1017');
+    assert.equal(control.snapshot().plan.completed, true);
+    assert.equal(control.snapshot().plan.requests[0].model, 'DeepSeek-V4.1-Flash-1017');
+  });
   await t.test('same-id title request cannot consume either a tool plan or an empty chat plan', async () => {
     for (const steps of [[], [{ match: 'search_policy', args: { query: '公司差旅制度' } }]]) {
       const id = steps.length ? 'title-tool' : 'title-chat';
@@ -214,6 +233,7 @@ test('original gateway and controlled external protocols (not Electron acceptanc
       assert.equal(title.calls.length, 0);
       assert.equal(control.snapshot().plan.status, 'pending');
       assert.deepEqual(control.snapshot().plan.results, []);
+      assert.deepEqual(control.snapshot().plan.requests, []);
       const legacyTitle = await chat(titleMessages(id).filter(message => message.role !== 'system'));
       assert.equal(legacyTitle.calls.length, 0);
       assert.equal(control.snapshot().plan.status, 'pending');
@@ -226,6 +246,7 @@ test('original gateway and controlled external protocols (not Electron acceptanc
         assert.equal(answer.choices[0].finish_reason, 'stop');
         assert.ok(answer.choices[0].message.content.includes(`[${id}]`));
         assert.equal(control.snapshot().plan.completed, true);
+        assert.deepEqual(control.snapshot().plan.requests.map(request => request.model), ['DeepSeek-V4.1-Flash-1017']);
       } else {
         const abandoned = control.abort('title isolation test finished');
         assert.equal(abandoned.failed, true);
@@ -280,6 +301,8 @@ test('original gateway and controlled external protocols (not Electron acceptanc
     const result = records.find(entry => entry.event === 'tool-result' && entry.id === 'policy-roundtrip');
     assert.equal(result.name, 'search_policy');
     assert.deepEqual(result.payload.passages, searchReceipt.passages);
+    const ordinary = records.find(entry => entry.event === 'model-request' && entry.id === 'default-model-restored');
+    assert.equal(ordinary.model, 'DeepSeek-V4.1-Flash-1017');
     assert.ok(records.some(entry => entry.event === 'model-plan-failed' && entry.id === 'title-tool'));
     await gateway.close();
     assert.equal(readdirSync(root).some(name => name.startsWith('gateway-private-')), false);
@@ -364,7 +387,7 @@ test('sync orchestration takes the returned job id and abort cannot corrupt the 
     let encoded = '';
     const response = { headersSent: false, writeHead(status) { assert.equal(status, 200); this.headersSent = true; },
       end(chunk) { encoded += chunk; }, destroy(error) { throw error; } };
-    await controller.handle({ messages, tools, stream: false }, response);
+    await controller.handle({ model: 'protocol-only', messages, tools, stream: false }, response);
     return JSON.parse(encoded).choices[0].message;
   }
   const tools = [tool('mcp__local-knowledge__sync_start'), tool('mcp__local-knowledge__sync_status', { jobId: { type: 'string' } }, ['jobId'])];
