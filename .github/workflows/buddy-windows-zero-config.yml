@@ -1,6 +1,11 @@
 name: 山桥AI平台 · 单EXE合成免配置验收
 
 on:
+  push:
+    branches:
+      - build/phase2-final
+    paths:
+      - .github/workflows/buddy-windows-zero-config.yml
   workflow_dispatch:
     inputs:
       run_id:
@@ -40,7 +45,14 @@ permissions:
   actions: read
 
 jobs:
+  register:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Synthetic validation workflow registered. Run workflow_dispatch with the bound application source and kit identities to validate a product.'
   prepare:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -80,6 +92,7 @@ jobs:
           retention-days: 7
           compression-level: 0
   validate:
+    if: github.event_name == 'workflow_dispatch'
     needs: prepare
     runs-on: windows-latest
     timeout-minutes: 60
