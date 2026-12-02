@@ -28,7 +28,11 @@ function instrumentPrivate(text) {
   text = replace(text, 'buddySsoFailed:\n', 'buddySsoFailed:\n  !insertmacro buddyDiag nsis.failed\n')
   return replace(text, 'buddySsoDone:\n', 'buddySsoDone:\n  !insertmacro buddyDiag nsis.complete\n')
 }
-function instrumentPowerShell(text) {
+async function instrumentPowerShell(text) {
+  const current = (await readFile(new URL('../../apps/desktop/scripts/private-sso-install.ps1', import.meta.url), 'utf8')).replaceAll('\r\n', '\n')
+  const fixed = '[IO.File]::SetAccessControl($destination, $acl)'
+  if (text !== current) assert.equal(replace(text, 'Set-Acl -LiteralPath $destination -AclObject $acl', fixed), current)
+  text = current
   const mark = (needle, stage) => {
     text = replace(text, needle, "$diagStage = 'ps." + stage + "'\n    Write-Diagnostic $diagStage\n    " + needle)
   }
@@ -43,8 +47,8 @@ function instrumentPowerShell(text) {
   mark('$replace = Test-Path', 'lookup')
   mark('& $Node $validator $destination', 'validate_old')
   text = replace(text, 'if ($LASTEXITCODE -eq 0)', "Write-Diagnostic ('ps.old_result ' + [int]$LASTEXITCODE)\n        if ($LASTEXITCODE -eq 0)")
-  mark('Set-Acl -LiteralPath $destination', 'acl_old')
-  text = replace(text, 'Set-Acl -LiteralPath $destination -AclObject $acl\n', "Set-Acl -LiteralPath $destination -AclObject $acl\n            Write-Diagnostic 'ps.retained'\n")
+  mark(fixed, 'acl_old')
+  text = replace(text, fixed + '\n', fixed + "\n            Write-Diagnostic 'ps.retained'\n")
   mark('$file = [IO.FileStream]::new', 'stage')
   mark('& $Node $validator $temp', 'validate_new')
   mark('if (-not [Shanqiao.PrivateConfig]', 'promote')
@@ -70,7 +74,7 @@ export async function makeDiagnosticKit({kit, source, manifest, output}) {
     await mkdir(dirname(dst), {recursive:true})
     if (editors.has(rel)) {
       const text = (await readFile(src, 'utf8')).replaceAll('\r\n', '\n')
-      await writeFile(dst, editors.get(rel)(text))
+      await writeFile(dst, await editors.get(rel)(text))
       recipe.files[rel] = await fileHash(dst)
       assert.notEqual(recipe.files[rel], hash)
     } else await copyFile(src, dst)

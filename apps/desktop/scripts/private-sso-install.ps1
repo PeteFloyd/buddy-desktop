@@ -41,7 +41,7 @@ try {
         Assert-Regular $destination
         & $Node $validator $destination
         if ($LASTEXITCODE -eq 0) {
-            Set-Acl -LiteralPath $destination -AclObject $acl
+            [IO.File]::SetAccessControl($destination, $acl)
             exit 0
         }
         if ($LASTEXITCODE -ne 1) { throw 'existing config unreadable' }
