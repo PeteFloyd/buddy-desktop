@@ -294,11 +294,12 @@ async function installSsoConfig() {
   const content = Object.entries(config).map(([key, value]) => `${key}=${value}\r\n`).join('')
   await writeFile(join(companion, 'sso-client.env'), content, { flag: 'wx', mode: 0o600 })
   await copyFile(join(script, 'install-sso-client.ps1'), join(companion, 'install-sso-client.ps1'))
+  const oldFile = JSON.parse(await command('pwsh', ['-NoProfile', '-File', join(script, 'verify-sso-config.ps1'), '-Action', 'seed']))
   await command('pwsh', ['-NoProfile', '-File', join(companion, 'install-sso-client.ps1')])
   const actual = await readFile(join(process.env.APPDATA, '山桥AI平台', 'sso-client.env'), 'utf8')
   assert.ok(actual === content, 'One-click SSO import did not preserve the synthetic configuration')
   const permissions = JSON.parse(await command('pwsh', ['-NoProfile', '-File', join(script, 'verify-sso-config.ps1')]))
-  await writeFile(join(evidence, 'sso-config-import.json'), JSON.stringify(permissions, null, 2))
+  await writeFile(join(evidence, 'sso-config-import.json'), JSON.stringify({ ...permissions, oldFileCounterexample: oldFile }, null, 2))
 }
 try {
   gateway = await startGateway({ root, evidence, ssoMode })
