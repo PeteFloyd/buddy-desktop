@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { startGateway } from './gateway.mjs'
 import { writeDocuments } from './fixtures.mjs'
 import { probeInstalledCli } from './cli-probe.mjs'
+import { readSsoLogs, verifySsoAttempts } from './sso-log.mjs'
 
 assert.equal(process.platform, 'win32', 'This runner requires native Windows, not Wine')
 const root = process.env.VALIDATION_ROOT
@@ -35,6 +36,8 @@ let sessionB
 let processWatch
 const processHistory = join(evidence, 'installed-process-history.jsonl')
 const ruleName = `BuddyValidation-${process.pid}`
+// Match app.setName + app.setAppLogsPath, using the same actual APPDATA as the EXE.
+const ssoLogDirectory = join(process.env.APPDATA, '山桥AI平台', 'logs')
 const logs = []
 const redact = text => String(text)
   .replace(/(Bearer\s+)[\w.+/=-]+/gi, '$1[redacted]')
@@ -312,19 +315,39 @@ try {
   await scenario('installed-cli-arguments-cwd-and-exit', () => probeInstalledCli(executable, root, evidence), ['password-restart-persistence'])
   await scenario('password-signout', signOut, ['password-restart-persistence'])
   await scenario('sso-browser-cancel-retry', async () => {
+    const forbiddenValues = gateway.users.flatMap(user => [user.username, user.displayName, user.password])
+    const readLog = () => readSsoLogs(ssoLogDirectory, { allowMissing: true, forbiddenValues })
+    const baseline = (await readLog()).events.map(row => row.traceId)
+    const fresh = snapshot => snapshot.events.filter(row => !baseline.includes(row.traceId))
     gateway.control.idp('cancel')
     await page.locator('#sso-login-button').click()
     await page.locator('#sso-feedback').waitFor({ state: 'visible' })
     assert.equal(await page.locator('#sso-feedback').innerText(), '已取消单点登录，请重试。')
     await save('sso-cancelled')
+    const cancelledLog = await poll(async () => {
+      const snapshot = await readLog()
+      return fresh(snapshot).some(row => row.stage === 'attempt' && row.status === 'cancelled')
+        && fresh(snapshot).some(row => row.stage === 'browser_open' && row.status === 'succeeded') ? snapshot : false
+    }, 15_000)
+    verifySsoAttempts(cancelledLog.events, baseline, ['cancelled'])
     gateway.control.idp('success')
     await page.locator('#sso-login-button').click()
     page = await findPage('[data-signed-out="false"]')
+    const completedLog = await poll(async () => {
+      const snapshot = await readLog()
+      return fresh(snapshot).some(row => row.stage === 'workspace' && row.status === 'succeeded')
+        && new Set(fresh(snapshot).filter(row => row.stage === 'browser_open' && row.status === 'succeeded').map(row => row.traceId)).size === 2 ? snapshot : false
+    }, 15_000)
+    assert.ok(completedLog.segments.includes('sso.log'), 'The installed app did not create the fixed sso.log')
+    const logSummary = { path: '%APPDATA%\\山桥AI平台\\logs\\sso.log', segments: completedLog.segments,
+      bytes: completedLog.bytes, lines: completedLog.events.length, safeVocabulary: true,
+      ...verifySsoAttempts(completedLog.events, baseline, ['cancelled', 'succeeded']) }
+    await writeFile(join(evidence, 'sso-log-summary.json'), JSON.stringify(logSummary, null, 2))
     // A workspace appearing is insufficient: its freshly issued session must remain valid.
     await stop(); await start()
     page = await findPage('#sso-login-button, [data-signed-out="false"]')
     assert.equal(await page.locator('[data-signed-out="false"]').count(), 1, 'Completed SSO session did not survive startup validation')
-    return { callback: 'http://127.0.0.1:3000/callback', browser: 'OS default via Electron coordinator; no direct test HTTP callback' }
+    return { callback: 'http://127.0.0.1:3000/callback', browser: 'OS default via Electron coordinator; no direct test HTTP callback', ssoLog: logSummary }
   }, ['password-signout'])
   await scenario('native-workspace-and-ordinary-chat', async () => {
     // If SSO failed, recover through the already-tested password UI, retaining the SSO failure.
