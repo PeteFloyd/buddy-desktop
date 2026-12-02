@@ -1,6 +1,6 @@
 # Exercise an explicit extra ACL grant, then verify import and backup without printing identities or values.
 [CmdletBinding()]
-param([ValidateSet('seed', 'verify')][string] $Action = 'verify')
+param([ValidateSet('seed', 'verify', 'installed')][string] $Action = 'verify')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $appData = [Environment]::GetFolderPath('ApplicationData')
@@ -36,6 +36,13 @@ if ($Action -eq 'seed') {
 }
 if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'SSO companion configuration was not imported to ApplicationData.' }
 if (-not (Test-CurrentUserOnlyAcl $path)) { throw 'SSO companion configuration is not restricted to the current Windows user.' }
+if ($Action -eq 'installed') {
+    $backups = @(Get-ChildItem -LiteralPath $directory -Filter 'sso-client.env.before-*' -File)
+    $pending = @(Get-ChildItem -LiteralPath $directory -Filter '.sso-*.tmp' -File)
+    if ($backups.Count -ne 0 -or $pending.Count -ne 0) { throw 'Internal installation left companion backups or unpublished configuration files.' }
+    @{ target = '%APPDATA%\山桥AI平台\sso-client.env'; installer_published = $true; companion_imported = $false; acl_protected = $true; current_user_only = $true } | ConvertTo-Json -Compress
+    exit
+}
 $backups = @(Get-ChildItem -LiteralPath $directory -Filter 'sso-client.env.before-*' -File)
 if ($backups.Count -ne 1) { throw 'The synthetic existing SSO configuration was not backed up exactly once.' }
 if (-not (Test-CurrentUserOnlyAcl $backups[0].FullName)) { throw 'The SSO configuration backup retained extra permissions.' }

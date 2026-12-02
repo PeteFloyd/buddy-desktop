@@ -1,0 +1,126 @@
+name: 山桥AI平台 · 单EXE合成免配置验收
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Successful public packaging run containing the EXE and NSIS replay kit'
+        type: string
+        required: true
+      expected_sha256:
+        description: 'SHA-256 of that public EXE, before synthetic replay'
+        type: string
+        required: true
+      source_sha:
+        description: 'Exact 40-character source SHA embedded in the public kit'
+        type: string
+        required: true
+      manifest_sha256:
+        description: 'SHA-256 of the public kit manifest.json'
+        type: string
+        required: true
+      gateway_bundle:
+        description: 'Complete real gateway src gzip ustar, base64 piece 1 (max 32000)'
+        type: string
+        required: true
+      gateway_bundle_cont:
+        description: 'Optional piece 2 (each max 32000, combined max 60000)'
+        type: string
+        default: ''
+      installation_mode:
+        description: 'Explicitly synthetic internal installer; no company credentials are accepted'
+        type: choice
+        required: true
+        default: installer_internal
+        options:
+          - installer_internal
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/buddy-windows-validation
+            apps/desktop/scripts
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24'
+      - name: Validate bounded inputs without extracting gateway source
+        run: node scripts/buddy-windows-validation/input.mjs --event "$GITHUB_EVENT_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: shanqiao-ai-platform-windows-unsigned
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/buddy-public-installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: shanqiao-ai-platform-nsis-replay-kit
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/buddy-public-kit
+      - name: Recompile the real public kit with public synthetic loopback values
+        run: |
+          node scripts/buddy-windows-validation/prepare-synthetic.mjs \
+            --event "$GITHUB_EVENT_PATH" --kit "$RUNNER_TEMP/buddy-public-kit" \
+            --public "$RUNNER_TEMP/buddy-public-installer" --output "$RUNNER_TEMP/buddy-synthetic" --sevenZip /usr/bin/7z
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buddy-synthetic-internal-${{ github.run_id }}
+          path: ${{ runner.temp }}/buddy-synthetic/artifact/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+  validate:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DSH_TELEMETRY_DISABLED: '1'
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      SSO_MODE: desktop_direct_demo
+      INSTALLATION_MODE: installer_internal
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/buddy-windows-validation
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24'
+      - name: Create isolated Windows validation workspace
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "buddy-validation-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $root 'evidence') -ErrorAction Stop | Out-Null
+          "VALIDATION_ROOT=$root" >> $env:GITHUB_ENV
+          "GATEWAY_ROOT=$(Join-Path $root 'gateway')" >> $env:GITHUB_ENV
+          @{ windows_executed = $false; status = 'pending'; scope = 'Synthetic internal single EXE from the bound public kit' } | ConvertTo-Json | Set-Content (Join-Path $root 'evidence/result.json') -Encoding utf8
+      - name: Validate inputs and extract the complete restricted gateway source
+        run: node scripts/buddy-windows-validation/input.mjs
+      - uses: actions/download-artifact@v4
+        with:
+          name: buddy-synthetic-internal-${{ github.run_id }}
+          path: ${{ env.VALIDATION_ROOT }}/artifact
+      - name: Install the actual synthetic single EXE and run the existing business scenarios
+        timeout-minutes: 52
+        run: pwsh -NoProfile -STA -File ./scripts/buddy-windows-validation/run.ps1
+      - name: Upload only sanitized Windows evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buddy-windows-zero-config-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.VALIDATION_ROOT }}/evidence/
+          if-no-files-found: warn
+          retention-days: 14

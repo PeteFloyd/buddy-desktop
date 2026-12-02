@@ -21,3 +21,11 @@
 先用 `node scripts/buddy-windows-validation/input.mjs --json <dispatch.json>` 校验派发输入。Linux 可运行 `node --test scripts/buddy-windows-validation/input.test.mjs scripts/buddy-windows-validation/sso-log.test.mjs` 和 `node --check`；日志检查器的用例包含旧成功记录、混用 trace、缺失或错序阶段、敏感字段、实际临时文件轮换、超限及缺失文件。设置 `GATEWAY_ROOT=<真实网关源码目录>` 后运行 `node --test scripts/buddy-windows-validation/gateway.test.mjs`，还可验证真实本机传输模块与完整网关 SQLite 的取消、自动建号和复用，网关 company 请求必须为零；这项协议测试不算 Electron／Windows 实物结果。实际 Windows 结果以对应 Actions Run 的 artifact 为准。相同安装包覆盖安装只证明同版本覆盖，跨版本升级仍需两个不同版本的产品。
 
 `buddy-windows-lifecycle.yml` 另行安装真实一期 DSH 和上一版山桥，再用日期版升级，覆盖默认、相对和绝对数据目录及卸载保留。每次启动通过 `ready.mjs` 等待可见的登录或已登录工作区控件，空白 CDP 页面不算启动成功。
+
+新版单 EXE 使用独立 `buddy-windows-zero-config.yml`。输入同次公开打包的 `run_id`、公开 EXE `expected_sha256`、精确 `source_sha`、kit 的 `manifest_sha256`、完整网关两段归档，以及 `installation_mode=installer_internal`。Ubuntu 先下载同 run 的公开 EXE 和 `shanqiao-ai-platform-nsis-replay-kit`，调用原 `apps/desktop/scripts/nsis-replay.mjs`，只加入 `synthetic-sso.mjs` 中公开的 loopback 测试值；用同版本 NSIS 最终重编，检验实际编译包嵌入内容与公开 EXE 无私有载荷，记录 app payload、manifest、source、公开/合成成品摘要。传给 Windows 的 artifact 仅含合成内部 EXE 和安全来源 JSON。真实公司参数不进入 inputs、env、Actions 或 artifact。
+
+Windows 的 internal 模式从无 `sso-client.env`、无产品 EXE 开始，实际点击原生欢迎页“立即安装”，在真实完成页先验证安装器产出的配置与仅当前 SID 的受保护 ACL，再保留默认“立即启动”勾选并点“完成”；由 UIAutomation 确认该次启动出现实际登录控件和截图。此探针不调用导入 helper、不写目标配置。之后旧 22 场景仍由真实 EXE/Playwright 执行，internal 分支只读比对安装器配置与 ACL；公司受控服务固定监听 127.0.0.1:18793，与嵌入值一致。该端口冲突会失败，不能偷偷改端口或重写安装后配置。保存实际 SSO/密码双方式截图，粗验双栏、标题及已删静态说明，另从安装后的 EXE 提取图标观察红色品牌；安装器浅/深截图供人工复核无帽标记。
+
+原生扩展同时实际取消首次向导，确认不创建配置；业务场景后在有效旧配置加合成注释和显式额外读取权限，用同 EXE 覆盖安装确认字节、账号/索引数据保留且 ACL 收紧。持有配置独占句柄时静默安装须退出 2、不覆盖旧字节，释放后可以重试。此失败场景只证明静默失败，不宣称已验 GUI 错误完成页；覆盖仍明确为同版本，真实跨版本/手动打开由现独立 lifecycle 流程或负责人亲验。UIA 完成页控件无法观察时整个场景失败，不降级静默安装冒充立即启动。
+
+本地可运行 `node --test scripts/buddy-windows-validation/input.test.mjs scripts/buddy-windows-validation/synthetic-sso.test.mjs scripts/buddy-windows-validation/sso-log.test.mjs`，缺配置、坏来源/成品与严格模型负例均应被拒绝。`prepare-synthetic.mjs --event <GitHub-event-json> --kit <real-kit> --public <one-public-exe-directory> --output <new-private-directory> --sevenZip <full-7z>` 可在 Linux 复现合成重放；事件 `inputs` 使用上述值。实际 Windows 和完整产品仅以对应新 Run 的 artifact 为准，#20 的小合成 app kit 只可作重编编排冒烟。

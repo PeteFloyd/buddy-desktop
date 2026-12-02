@@ -14,6 +14,8 @@ if ([IO.Path]::GetDirectoryName($root) -ne $runnerTemp -or -not (Test-Path -Lite
 $evidence = Join-Path $root 'evidence'
 $private = Join-Path $root 'private'
 $install = Join-Path $root 'installed'
+$internalInstaller = $env:INSTALLATION_MODE -eq 'installer_internal'
+$ssoConfig = $null
 $env:PRODUCT_EXE = Join-Path $install '山桥AI平台.exe'
 $env:PLAYWRIGHT_ROOT = Join-Path $root 'tools'
 $env:SHANQIAO_HOME = Join-Path $root 'shanqiao-home'
@@ -70,7 +72,7 @@ function Stop-Tree([Diagnostics.Process] $Process) {
     }
 }
 
-function Invoke-BoundedProcess([string] $Name, [string] $File, [string[]] $Arguments, [int] $Seconds, [string] $RawArguments = '') {
+function Invoke-BoundedProcess([string] $Name, [string] $File, [string[]] $Arguments, [int] $Seconds, [string] $RawArguments = '', [int[]] $AllowedExitCodes = @(0)) {
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $File
     $start.WorkingDirectory = $root
@@ -128,7 +130,7 @@ function Invoke-BoundedProcess([string] $Name, [string] $File, [string[]] $Argum
         if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), 15000)) {
             throw ('Validation child retained output pipes after exit: ' + $Name)
         }
-        if ($row.timed_out -or $row.exit_code -ne 0) { throw ('Validation child failed: ' + $Name + '; exit=' + $row.exit_code + '; timed_out=' + $row.timed_out) }
+        if ($row.timed_out -or $row.exit_code -notin $AllowedExitCodes) { throw ('Validation child failed: ' + $Name + '; exit=' + $row.exit_code + '; timed_out=' + $row.timed_out) }
     } finally {
         if ($started) { Stop-Tree $process }
         $out.Dispose()
@@ -311,6 +313,7 @@ public static class ValidationKnownFolders {
             Seed-File $marker 'legacy-updater-cache-must-survive' -Legacy
         }
         Seed-File (Join-Path $env:APPDATA '山桥AI平台\desktop\locale-cache') 'zh-CN'
+        $script:ssoConfig = Join-Path $env:APPDATA '山桥AI平台\sso-client.env'
         Seed-File (Join-Path $env:SHANQIAO_HOME 'cordis.patch.yml') "- id: locale`n  config:`n    preference: zh`n"
         Seed-File (Join-Path $env:SHANQIAO_HOME 'preservation.marker') 'shanqiao-home-must-survive'
         Seed-File (Join-Path $root 'projects\shanqiao-project\project.marker') 'shanqiao-project-must-survive'
@@ -324,7 +327,12 @@ public static class ValidationKnownFolders {
             $executables = @(Get-ChildItem -LiteralPath (Join-Path $root 'artifact') -Recurse -File -Filter '*.exe')
             if ($executables.Count -ne 1 -or $executables[0].Name -notmatch '^山桥AI平台-.+\.exe$') { throw 'Artifact must contain exactly one Chinese-named 山桥AI平台 installer EXE.' }
             $hash = (Get-FileHash -LiteralPath $executables[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne $input.expected_sha256) { throw 'Installer SHA-256 differs from the authorized dispatch digest.' }
+            if ($internalInstaller) {
+                if ($input.installation_mode -ne 'installer_internal') { throw 'Internal installer mode differs from dispatch.' }
+                $checked = & node (Join-Path $PSScriptRoot 'check-synthetic.mjs') $executables[0].FullName (Join-Path $root 'artifact\synthetic-installer.json') (Join-Path $evidence 'input.json')
+                if ($LASTEXITCODE -ne 0) { throw 'Synthetic internal installer does not match the bound source and kit.' }
+                Write-Evidence 'synthetic-installer.json' ($checked | ConvertFrom-Json)
+            } elseif ($hash -ne $input.expected_sha256) { throw 'Installer SHA-256 differs from the authorized dispatch digest.' }
             $script:installer = $executables[0].FullName
             Write-Evidence 'installer.json' @{ source_run_id = $input.run_id; name = $executables[0].Name; bytes = $executables[0].Length; sha256 = $hash; authenticode_status = [string](Get-AuthenticodeSignature -LiteralPath $installer).Status; windows_execution = 'running'; build_performed = $false }
         }
@@ -353,14 +361,33 @@ public static class ValidationKnownFolders {
                     } finally { Stop-Tree $preview; $preview.Dispose() }
                 }
             }
+            if ($internalInstaller) {
+                Invoke-Stage 'single-exe-clean-configuration-precondition' {
+                    if (Test-Path -LiteralPath $ssoConfig) { throw 'Fresh internal installation must start without an SSO configuration.' }
+                    if (Test-Path -LiteralPath $env:PRODUCT_EXE) { throw 'Fresh internal installation must start without the product executable.' }
+                    Write-Evidence 'single-exe-precondition.json' @{ configuration_existed = $false; companion_import_called = $false; synthetic_only = $true }
+                }
+                Invoke-Stage 'single-exe-cancel-before-install' {
+                    Invoke-BoundedProcess 'wizard-cancel-fresh' (Get-Command pwsh).Source @('-NoProfile', '-STA', '-File', (Join-Path $PSScriptRoot 'installer-ui.ps1'), '-Action', 'cancel', '-Installer', $installer, '-Directory', $install, '-Executable', $env:PRODUCT_EXE, '-Output', (Join-Path $evidence 'wizard-cancel-fresh.json')) 90
+                    if (Test-Path -LiteralPath $ssoConfig) { throw 'Cancelling the fresh wizard created an SSO configuration.' }
+                }
+            }
             Invoke-Stage 'install' {
                 $script:installAttempted = $true
-                # NSIS requires /D last, without quotes, including when the directory has spaces.
-                Invoke-BoundedProcess 'install' $installer @() 480 ('/S /D=' + $install)
+                if ($internalInstaller) {
+                    # The actual wizard's default Launch now checkbox launches the first app process.
+                    Invoke-BoundedProcess 'install-wizard' (Get-Command pwsh).Source @('-NoProfile', '-STA', '-File', (Join-Path $PSScriptRoot 'installer-ui.ps1'), '-Action', 'install', '-Installer', $installer, '-Directory', $install, '-Executable', $env:PRODUCT_EXE, '-Output', (Join-Path $evidence 'install-wizard.json')) 600
+                } else {
+                    # Historical mode tests the existing silent path and later companion import.
+                    Invoke-BoundedProcess 'install' $installer @() 480 ('/S /D=' + $install)
+                }
                 Stop-ProductProcesses
                 if (-not (Test-Path -LiteralPath $env:PRODUCT_EXE -PathType Leaf)) { throw 'Installer did not create the expected product executable.' }
                 $script:firstVersion = (Get-Item -LiteralPath $env:PRODUCT_EXE).VersionInfo.ProductVersion
                 $script:firstExeHash = (Get-FileHash -LiteralPath $env:PRODUCT_EXE -Algorithm SHA256).Hash
+                if ($internalInstaller) {
+                    Invoke-BoundedProcess 'installed-icon' (Get-Command pwsh).Source @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'installed-icon.ps1'), '-Executable', $env:PRODUCT_EXE, '-Output', (Join-Path $evidence 'installed-application-icon')) 30
+                }
                 $shortcutProbe = Join-Path $private 'shortcut-probe.lnk'
                 [ValidationShortcut]::Create($shortcutProbe, $env:PRODUCT_EXE)
                 $probeLink = [ValidationShortcut]::Read($shortcutProbe)
@@ -399,6 +426,15 @@ public static class ValidationKnownFolders {
             $files.AddRange([string[]]$legacyFiles.ToArray())
             $files.Add((Join-Path $env:SHANQIAO_HOME 'preservation.marker'))
             $files.Add((Join-Path $root 'projects\shanqiao-project\project.marker'))
+            if ($internalInstaller) {
+                if (-not (Test-Path -LiteralPath $ssoConfig -PathType Leaf)) { throw 'Cannot preserve an internal configuration that the installer did not create.' }
+                # A valid existing file differs from the embedded file, so replacement would be observable.
+                [IO.File]::AppendAllText($ssoConfig, "`r`n# preserve-existing-valid-synthetic-config`r`n", [Text.UTF8Encoding]::new($false))
+                $acl = Get-Acl -LiteralPath $ssoConfig
+                $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'), 'Read', 'Allow'))
+                Set-Acl -LiteralPath $ssoConfig -AclObject $acl
+                $files.Add($ssoConfig)
+            }
             $manifest = Join-Path $root 'preserve-files.json'
             if (Test-Path -LiteralPath $manifest) {
                 $requested = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -NoEnumerate
@@ -414,6 +450,19 @@ public static class ValidationKnownFolders {
             Write-Evidence 'preservation-baseline.json' $preserveSnapshot
         }
         if ($installAttempted -and (Test-Path -LiteralPath $env:PRODUCT_EXE)) {
+            if ($internalInstaller) {
+                Invoke-Stage 'single-exe-cancel-preserves-existing-configuration' {
+                    Invoke-BoundedProcess 'wizard-cancel-existing' (Get-Command pwsh).Source @('-NoProfile', '-STA', '-File', (Join-Path $PSScriptRoot 'installer-ui.ps1'), '-Action', 'cancel', '-Installer', $installer, '-Directory', $install, '-Executable', $env:PRODUCT_EXE, '-Output', (Join-Path $evidence 'wizard-cancel-existing.json')) 90
+                }
+                Invoke-Stage 'single-exe-locked-config-fails-without-overwrite' {
+                    $before = (Get-FileHash -LiteralPath $ssoConfig).Hash
+                    $locked = [IO.File]::Open($ssoConfig, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+                    try { Invoke-BoundedProcess 'locked-config-install' $installer @() 480 ('/S /D=' + $install) @(2) }
+                    finally { $locked.Dispose() }
+                    if ((Get-FileHash -LiteralPath $ssoConfig).Hash -ne $before) { throw 'Failed installation overwrote existing configuration bytes.' }
+                    Write-Evidence 'locked-config-install.json' @{ scope = 'Silent installation failure; no GUI failure-page claim'; expected_exit_code = 2; configuration_unchanged = $true; immediate_launch = $false }
+                }
+            }
             Invoke-Stage 'same-version-overwrite-not-cross-version-upgrade' {
                 Stop-ProductProcesses
                 Invoke-BoundedProcess 'same-version-overwrite' $installer @() 480 ('/S /D=' + $install)
@@ -425,6 +474,11 @@ public static class ValidationKnownFolders {
                 $value = Get-Integrations
                 Write-Evidence 'overwritten-integrations.json' $value
                 Assert-InstalledIntegrations $value
+                if ($internalInstaller) {
+                    $aclCheck = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'verify-sso-config.ps1') -Action installed
+                    if ($LASTEXITCODE -ne 0) { throw 'Overwrite did not tighten the existing configuration ACL.' }
+                    Write-Evidence 'single-exe-overwrite-config.json' ($aclCheck | ConvertFrom-Json)
+                }
             }
             Invoke-Stage 'data-after-overwrite' { Assert-Snapshot 'preserved-after-overwrite' $preserveSnapshot }
         }

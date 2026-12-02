@@ -11,6 +11,7 @@ import { startGateway } from './gateway.mjs'
 import { writeDocuments } from './fixtures.mjs'
 import { probeInstalledCli } from './cli-probe.mjs'
 import { readSsoLogs, verifySsoAttempts } from './sso-log.mjs'
+import { verifyInstalledSyntheticConfig } from './synthetic-sso.mjs'
 
 assert.equal(process.platform, 'win32', 'This runner requires native Windows, not Wine')
 const root = process.env.VALIDATION_ROOT
@@ -20,6 +21,7 @@ const home = process.env.SHANQIAO_HOME
 const ssoMode = process.env.SSO_MODE ?? 'desktop_direct_demo'
 assert.ok(['server_delegated', 'desktop_direct_demo'].includes(ssoMode), 'SSO validation mode must be explicit')
 const defaultModelId = 'DeepSeek-V4.1-Flash-1017'
+const internalInstaller = process.env.INSTALLATION_MODE === 'installer_internal'
 const script = dirname(fileURLToPath(import.meta.url))
 const require = createRequire(join(process.env.PLAYWRIGHT_ROOT, 'package.json'))
 const { chromium } = require('playwright')
@@ -28,6 +30,7 @@ await writeFile(join(root, 'firewall-rule.txt'), `BuddyValidation-${process.pid}
 const report = {
   status: 'running',
   ssoMode,
+  configurationDelivery: internalInstaller ? 'installer_internal; no pre-import' : 'historical companion import',
   entry: 'Installed Chinese EXE; unmodified Electron main and desktop profile; Playwright CDP renderer',
   substitutes: ['Company IdP HTTP server', 'HQ HTTP server', 'OpenAI-compatible model HTTP server'],
   gaps: ['真实公司SSO/HQ/模型由负责人另验', ...(ssoMode === 'desktop_direct_demo' ? ['本机直连为显式内测模式，网关暂信客户端身份，未验证公司签名'] : []), '同一EXE覆盖安装不等于跨版本升级，另见生命周期工作流', '本工作流只验证旧配置/项目标记，真实旧DSH共存另见生命周期工作流', 'Midscene/Stagehand未配置，本轮使用Playwright和Windows UIAutomation'],
@@ -158,6 +161,7 @@ async function stop() {
 async function passwordLogin(user, wrong = false) {
   page = await findPage('#sso-login-button')
   await page.locator('#auth-method-switch').click()
+  if (internalInstaller) { await page.locator('#account-input').waitFor(); await save(`welcome-password-${launchNumber}`) }
   await page.locator('#account-input').fill(user.username)
   if (wrong) {
     await page.locator('#password-input').fill('deliberately-wrong-password')
@@ -292,6 +296,12 @@ async function installSsoConfig() {
     return
   }
   assert.ok(config, 'Direct validation requires synthetic main-only configuration')
+  if (internalInstaller) {
+    await verifyInstalledSyntheticConfig(join(process.env.APPDATA, '山桥AI平台', 'sso-client.env'))
+    const permissions = JSON.parse(await command('pwsh', ['-NoProfile', '-File', join(script, 'verify-sso-config.ps1'), '-Action', 'installed']))
+    await writeFile(join(evidence, 'sso-installer-config.json'), JSON.stringify(permissions, null, 2))
+    return
+  }
   const companion = join(root, 'private', 'sso-demo-companion')
   await mkdir(companion, { recursive: true })
   const content = Object.entries(config).map(([key, value]) => `${key}=${value}\r\n`).join('')
@@ -305,7 +315,7 @@ async function installSsoConfig() {
   await writeFile(join(evidence, 'sso-config-import.json'), JSON.stringify({ ...permissions, oldFileCounterexample: oldFile }, null, 2))
 }
 try {
-  gateway = await startGateway({ root, evidence, ssoMode })
+  gateway = await startGateway({ root, evidence, ssoMode, syntheticInstaller: internalInstaller })
   await installSsoConfig()
   processWatch = command('pwsh', ['-NoProfile', '-File', join(script, 'native.ps1'), '-Action', 'watch', '-Executable', executable, '-Output', processHistory], 48 * 60_000)
     .then(() => ({ ok: true }), error => ({ error: redact(error.message) }))
@@ -322,9 +332,20 @@ try {
     const bounds = await page.locator('#auth-method-switch').boundingBox()
     const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
     assert.ok(bounds.x > viewport.width / 2 && bounds.y < viewport.height / 3, 'Method switch is not top-right')
+    let approvedLayout
+    if (internalInstaller) {
+      const brand = await page.locator('.brand-panel').boundingBox()
+      const auth = await page.locator('.auth-panel').boundingBox()
+      const heading = await page.locator('#welcome-heading').boundingBox()
+      assert.ok(brand && auth && heading && brand.x + brand.width <= auth.x + 4, 'The approved brand and authentication columns are not visible side by side')
+      assert.ok(heading.y < auth.y + auth.height / 2 && Math.abs(heading.x + heading.width / 2 - (auth.x + auth.width / 2)) < auth.width * 0.2, 'The authentication title is not centered in the upper area')
+      const text = await page.locator('body').innerText()
+      assert.ok(!text.includes('使用公司统一身份认证进入工作区') && !text.includes('点击后将在系统浏览器中完成公司认证，再返回此窗口。'), 'Removed static SSO instructions are still visible')
+      approvedLayout = { brandColumn: brand, authColumn: auth, heading, staticInstructionsRemoved: true }
+    }
     await processSnapshot('startup')
     assert.ok(existsSync(join(home, 'profiles', 'desktop')), 'Electron did not create the desktop profile')
-    return { language: await page.locator('html').getAttribute('lang'), switchBounds: bounds }
+    return { language: await page.locator('html').getAttribute('lang'), switchBounds: bounds, approvedLayout }
   })
   await scenario('password-login-and-blank-workspace', async () => {
     await passwordLogin(gateway.users[0], true)

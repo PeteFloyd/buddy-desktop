@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { createModelController } from './gateway-model.mjs';
+import { SYNTHETIC_PORT, SYNTHETIC_SSO } from './synthetic-sso.mjs';
 
 const CALLBACK = 'http://127.0.0.1:3000/callback';
 const MODEL = 'DeepSeek-V4.1-Flash-1017';
@@ -36,10 +37,10 @@ async function bodyText(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function listen(server) {
+async function listen(server, port = 0) {
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+    server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
   });
   return `http://127.0.0.1:${server.address().port}`;
 }
@@ -84,12 +85,13 @@ function createRedactor(root, secrets) {
  * Put the unique plan id in the UI prompt. For sync use args:{jobId:'$jobId'};
  * until:'terminal' polls real sync_status replies until state is 'succeeded'.
  */
-export async function startGateway({ root = process.env.VALIDATION_ROOT, evidence, ssoMode = 'server_delegated' } = {}) {
+export async function startGateway({ root = process.env.VALIDATION_ROOT, evidence, ssoMode = 'server_delegated', syntheticInstaller = false } = {}) {
   if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('Gateway validation requires Node 24 or newer for native TypeScript and node:sqlite');
   if (!root || !process.env.VALIDATION_ROOT) throw new Error('VALIDATION_ROOT is required');
   if (!process.env.GATEWAY_ROOT) throw new Error('GATEWAY_ROOT must name the unpacked original gateway');
   if (!['server_delegated', 'desktop_direct_demo'].includes(ssoMode)) throw new Error('Invalid SSO validation mode');
   const direct = ssoMode === 'desktop_direct_demo';
+  if (syntheticInstaller && !direct) throw new Error('Synthetic internal installer requires desktop direct mode');
   mkdirSync(root, { recursive: true, mode: 0o700 });
   root = realpathSync(root);
   if (root !== realpathSync(process.env.VALIDATION_ROOT)) throw new Error('root must equal VALIDATION_ROOT');
@@ -114,8 +116,9 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
   let sequence = 0;
   const record = (event, details = {}) => appendFileSync(evidenceFile, `${JSON.stringify(redact({ at: new Date().toISOString(), sequence: ++sequence, event, ...details }))}\n`, { mode: 0o600 });
   const upstreamKey = secret();
-  const clientSecret = secret();
-  const clientId = 'buddy-windows-validation';
+  const clientSecret = syntheticInstaller ? SYNTHETIC_SSO.SSO_CLIENT_SECRET : secret();
+  secrets.add(clientSecret);
+  const clientId = syntheticInstaller ? SYNTHETIC_SSO.SSO_CLIENT_ID : 'buddy-windows-validation';
   const directIdentities = [0, 1].map(index => ({ uid: `validation-direct-staff-${index + 1}`, loginname: `validation-direct-user-${index + 1}`, displayName: `成品验收直连用户${index + 1}` }));
   const codes = new Map();
   const accessTokens = new Map();
@@ -268,7 +271,7 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
         else res.destroy(error);
       });
     });
-    const upstreamOrigin = await listen(upstream);
+    const upstreamOrigin = await listen(upstream, syntheticInstaller ? SYNTHETIC_PORT : 0);
     const env = {
       UPSTREAM_BASE_URL: `${upstreamOrigin}/v1`, UPSTREAM_API_KEY: upstreamKey,
       ...(direct ? { SSO_DESKTOP_DIRECT_DEMO: '1', SSO_AUTO_CREATE: '1' } : {

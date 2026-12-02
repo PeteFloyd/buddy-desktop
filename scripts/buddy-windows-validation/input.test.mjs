@@ -93,6 +93,17 @@ test('rejects malformed dispatch fields and JSON documents before extracting', (
   assert.throws(() => validateInputs({ expected_sha256: null, gateway_bundle: validBundle }), /expected_sha256/)
 })
 
+test('internal installation requires explicit source and kit identities and cannot use delegated mode', () => {
+  const input = { gateway_bundle: validBundle, installation_mode: 'installer_internal', source_sha: 'a'.repeat(40), manifest_sha256: 'b'.repeat(64) }
+  const result = validateInputs(input)
+  assert.equal(result.installationMode, 'installer_internal')
+  assert.equal(result.sourceSha, input.source_sha)
+  for (const change of [{ source_sha: undefined }, { source_sha: ['a'.repeat(40)] }, { manifest_sha256: null },
+    { sso_mode: 'server_delegated' }, { installation_mode: 'companion' }, { installation_mode: null }]) {
+    assert.throws(() => validateInputs({ ...input, ...change }), /Internal installer|Kit identities|installation_mode/)
+  }
+})
+
 test('rejects noncanonical base64, invalid gzip and oversized compressed input', () => {
   for (const value of ['', `${validBundle}\n`, 'A===', 'AAAA!', 'Zh==', 'AAAA', 'A'.repeat(LIMITS.base64 + 4)]) {
     assert.throws(() => inspectGatewayBundle(value), /gateway_bundle/)
@@ -161,6 +172,10 @@ test('--json preflight writes no extracted source and does not print bundle or m
     assert.equal(JSON.parse(output).mode, 'preflight-only; no extraction')
     assert.equal(output.includes(validBundle), false)
     assert.deepEqual(await readdir(root), ['dispatch.json'])
+    await writeFile(input, JSON.stringify({ inputs: { gateway_bundle: validBundle }, ref: 'refs/heads/validation', repository: { name: 'public' }, sender: { login: 'fixture' } }))
+    const eventOutput = execFileSync(process.execPath, [cli, '--event', input], { encoding: 'utf8', timeout: 5000 })
+    assert.equal(JSON.parse(eventOutput).mode, 'preflight-only; no extraction')
+    assert.equal(eventOutput.includes(validBundle), false)
     await writeFile(input, '{"secret":"DO_NOT_PRINT_THIS", broken')
     assert.throws(() => execFileSync(process.execPath, [cli, '--json', input], { encoding: 'utf8', timeout: 5000, stdio: 'pipe' }), error => {
       assert.match(error.stderr, /valid JSON/)

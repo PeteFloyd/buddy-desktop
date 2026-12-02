@@ -329,7 +329,9 @@ test('real local company client completes direct gateway accounts without gatewa
   execFileSync('tar', ['-xzf', archive, '-C', unpacked]);
   process.env.VALIDATION_ROOT = root;
   process.env.GATEWAY_ROOT = unpacked;
-  gateway = await startGateway({ root, evidence, ssoMode: 'desktop_direct_demo' });
+  gateway = await startGateway({ root, evidence, ssoMode: 'desktop_direct_demo', syntheticInstaller: true });
+  const { SYNTHETIC_SSO } = await import('./synthetic-sso.mjs');
+  assert.deepEqual(gateway.desktopSsoConfig, SYNTHETIC_SSO, 'The actual installer fixture must match the controlled company endpoint');
   const { createCompanySsoClient } = await import('../../apps/desktop/src/company-sso-client.ts');
   const config = gateway.desktopSsoConfig;
   const client = createCompanySsoClient({ clientId: config.SSO_CLIENT_ID, clientSecret: config.SSO_CLIENT_SECRET,

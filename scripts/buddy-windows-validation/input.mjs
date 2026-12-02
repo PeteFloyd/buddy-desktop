@@ -115,7 +115,7 @@ export function inspectGatewayBundle(base64) {
  */
 export function validateInputs(inputs) {
   demand(inputs !== null && typeof inputs === 'object' && !Array.isArray(inputs), 'Dispatch inputs must be an object')
-  demand(Object.keys(inputs).every(key => ['run_id', 'expected_sha256', 'gateway_bundle', 'gateway_bundle_cont', 'sso_mode'].includes(key)), 'Unknown dispatch input')
+  demand(Object.keys(inputs).every(key => ['run_id', 'expected_sha256', 'gateway_bundle', 'gateway_bundle_cont', 'sso_mode', 'installation_mode', 'source_sha', 'manifest_sha256'].includes(key)), 'Unknown dispatch input')
   const runId = inputs.run_id === undefined ? DEFAULT_RUN_ID : inputs.run_id
   const expectedSha256 = inputs.expected_sha256 === undefined ? DEFAULT_SHA256 : inputs.expected_sha256
   demand(typeof runId === 'string' && /^[1-9][0-9]{0,19}$/.test(runId), 'run_id must be a positive decimal string')
@@ -127,7 +127,13 @@ export function validateInputs(inputs) {
   demand(first.length + continuation.length <= LIMITS.base64, 'Combined gateway_bundle exceeds 60000 characters')
   const ssoMode = inputs.sso_mode === undefined ? 'desktop_direct_demo' : inputs.sso_mode
   demand(['desktop_direct_demo', 'server_delegated'].includes(ssoMode), 'sso_mode must explicitly select desktop_direct_demo or server_delegated')
-  return { runId, expectedSha256: expectedSha256.toLowerCase(), ssoMode, bundle: inspectGatewayBundle(first + continuation) }
+  const installationMode = inputs.installation_mode === undefined ? 'companion' : inputs.installation_mode
+  demand(['companion', 'installer_internal'].includes(installationMode), 'installation_mode must explicitly select companion or installer_internal')
+  if (installationMode === 'installer_internal') {
+    demand(ssoMode === 'desktop_direct_demo' && typeof inputs.source_sha === 'string' && /^[a-f0-9]{40}$/.test(inputs.source_sha)
+      && typeof inputs.manifest_sha256 === 'string' && /^[a-f0-9]{64}$/.test(inputs.manifest_sha256), 'Internal installer requires direct mode, exact source_sha and manifest_sha256')
+  } else demand(inputs.source_sha === undefined && inputs.manifest_sha256 === undefined, 'Kit identities are only accepted in installer_internal mode')
+  return { runId, expectedSha256: expectedSha256.toLowerCase(), ssoMode, installationMode, sourceSha: inputs.source_sha, manifestSha256: inputs.manifest_sha256, bundle: inspectGatewayBundle(first + continuation) }
 }
 
 /** Check a GitHub dispatch JSON body ({ref, inputs}) or a bare inputs object.
@@ -175,23 +181,26 @@ export async function extractGatewayBundle(bundle, validationRoot, gatewayRoot) 
 function summary(result) {
   return { run_id: result.runId, expected_sha256: result.expectedSha256, gateway_bundle_sha256: result.bundle.sha256,
     sso_mode: result.ssoMode,
+    installation_mode: result.installationMode, source_sha: result.sourceSha, manifest_sha256: result.manifestSha256,
     gateway_compressed_bytes: result.bundle.compressedBytes, gateway_tar_bytes: result.bundle.tar.length,
     gateway_files: result.bundle.fileCount, gateway_entries: result.bundle.entries.length, source_format: 'restricted-ustar', windows_execution: 'pending' }
 }
 
 async function main(args) {
-  if (args.length === 2 && args[0] === '--json') {
-    demand((await stat(args[1])).size <= 65536, 'Dispatch JSON exceeds 64 KiB')
+  if (args.length === 2 && ['--json', '--event'].includes(args[0])) {
+    const event = args[0] === '--event'
+    demand((await stat(args[1])).size <= (event ? 1024 * 1024 : 65536), 'Dispatch JSON exceeds its bounded input size')
     let document
     try {
       document = JSON.parse(await readFile(args[1], 'utf8'))
     } catch (_invalidJson) {
       throw new Error('Dispatch file must be valid JSON (input contents withheld)')
     }
-    console.log(JSON.stringify({ ...summary(validateDispatchJson(document)), mode: 'preflight-only; no extraction' }, null, 2))
+    const checked = event ? validateInputs(document?.inputs) : validateDispatchJson(document)
+    console.log(JSON.stringify({ ...summary(checked), mode: 'preflight-only; no extraction' }, null, 2))
     return
   }
-  demand(args.length === 0, 'Usage: node input.mjs [--json dispatch.json]')
+  demand(args.length === 0, 'Usage: node input.mjs [--json dispatch.json | --event github-event.json]')
   let inputs = { run_id: process.env.RUN_ID, expected_sha256: process.env.EXPECTED_SHA256, gateway_bundle: process.env.GATEWAY_BUNDLE, gateway_bundle_cont: process.env.GATEWAY_BUNDLE_CONT, sso_mode: process.env.SSO_MODE }
   if (process.env.GITHUB_EVENT_PATH) {
     try {
