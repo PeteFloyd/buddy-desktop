@@ -84,10 +84,12 @@ function createRedactor(root, secrets) {
  * Put the unique plan id in the UI prompt. For sync use args:{jobId:'$jobId'};
  * until:'terminal' polls real sync_status replies until state is 'succeeded'.
  */
-export async function startGateway({ root = process.env.VALIDATION_ROOT, evidence } = {}) {
+export async function startGateway({ root = process.env.VALIDATION_ROOT, evidence, ssoMode = 'server_delegated' } = {}) {
   if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('Gateway validation requires Node 24 or newer for native TypeScript and node:sqlite');
   if (!root || !process.env.VALIDATION_ROOT) throw new Error('VALIDATION_ROOT is required');
   if (!process.env.GATEWAY_ROOT) throw new Error('GATEWAY_ROOT must name the unpacked original gateway');
+  if (!['server_delegated', 'desktop_direct_demo'].includes(ssoMode)) throw new Error('Invalid SSO validation mode');
+  const direct = ssoMode === 'desktop_direct_demo';
   mkdirSync(root, { recursive: true, mode: 0o700 });
   root = realpathSync(root);
   if (root !== realpathSync(process.env.VALIDATION_ROOT)) throw new Error('root must equal VALIDATION_ROOT');
@@ -114,6 +116,7 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
   const upstreamKey = secret();
   const clientSecret = secret();
   const clientId = 'buddy-windows-validation';
+  const directIdentities = [0, 1].map(index => ({ uid: `validation-direct-staff-${index + 1}`, loginname: `validation-direct-user-${index + 1}`, displayName: `成品验收直连用户${index + 1}` }));
   const codes = new Map();
   const accessTokens = new Map();
   const held = new Map();
@@ -125,7 +128,7 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
   let store;
   let gateway;
   let upstream;
-  const events = { entry: 0, authorize: 0, token: 0, userInfo: 0, hqSearch: 0, hqRead: 0 };
+  const events = { entry: 0, authorize: 0, token: 0, userInfo: 0, gatewayCompanyFetch: 0, directStart: 0, directComplete: 0, delegatedStart: 0, delegatedComplete: 0, hqSearch: 0, hqRead: 0 };
   const model = createModelController({ record, redact, model: MODEL });
   let users;
   const policyDocuments = structuredClone(POLICY_DOCUMENTS);
@@ -150,7 +153,7 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
       const authorize = new URL('/idp/oauth2/authorize', `http://${req.headers.host}`);
       authorize.search = new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: CALLBACK, state: 'entry-fixed-state' }).toString();
       events.entry++;
-      record('coohub-entry', { gatewayRead: true, mode: idpMode });
+      record('coohub-entry', { expectedCaller: direct ? 'desktop-main' : 'gateway', mode: idpMode });
       res.writeHead(302, { location: authorize.href });
       res.end();
       return;
@@ -196,17 +199,17 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
       accessTokens.set(token, authorized.userIndex);
       events.token++;
       record('idp-token', { userIndex: authorized.userIndex });
-      json(res, 200, { access_token: token, uid: `validation-staff-${authorized.userIndex + 1}` });
+      json(res, 200, { access_token: token, uid: direct ? directIdentities[authorized.userIndex].uid : `validation-staff-${authorized.userIndex + 1}` });
       return;
     }
     if (url.pathname === '/idp/oauth2/getUserInfo' && req.method === 'GET') {
       const userIndex = accessTokens.get(url.searchParams.get('access_token'));
-      if (userIndex === undefined || url.searchParams.get('client_id') !== clientId || url.searchParams.get('uid') !== `validation-staff-${userIndex + 1}`) {
+      if (userIndex === undefined || url.searchParams.get('client_id') !== clientId || url.searchParams.get('uid') !== (direct ? directIdentities[userIndex].uid : `validation-staff-${userIndex + 1}`)) {
         json(res, 401, { error: 'invalid_token' }); return;
       }
       events.userInfo++;
       record('idp-userinfo', { userIndex });
-      json(res, 200, { loginName: users[userIndex].username, displayName: users[userIndex].displayName });
+      json(res, 200, direct ? { loginName: directIdentities[userIndex].loginname, displayName: directIdentities[userIndex].displayName } : { loginName: users[userIndex].username, displayName: users[userIndex].displayName });
       return;
     }
     if (url.pathname.startsWith('/api/industrial-knowledge/')) {
@@ -268,25 +271,57 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
     const upstreamOrigin = await listen(upstream);
     const env = {
       UPSTREAM_BASE_URL: `${upstreamOrigin}/v1`, UPSTREAM_API_KEY: upstreamKey,
-      SSO_CLIENT_ID: clientId, SSO_CLIENT_SECRET: clientSecret, SSO_REDIRECT_URI: CALLBACK,
-      SSO_ENTRY_URL: `${upstreamOrigin}/coohub-entry`,
-      SSO_AUTHORIZE_URL: `${upstreamOrigin}/idp/oauth2/authorize`, SSO_TOKEN_URL: `${upstreamOrigin}/idp/oauth2/getToken`,
-      SSO_USERINFO_URL: `${upstreamOrigin}/idp/oauth2/getUserInfo`, POLICY_HQ_BASE_URL: upstreamOrigin, POLICY_KB_ID: KB,
+      ...(direct ? { SSO_DESKTOP_DIRECT_DEMO: '1', SSO_AUTO_CREATE: '1' } : {
+        SSO_CLIENT_ID: clientId, SSO_CLIENT_SECRET: clientSecret, SSO_REDIRECT_URI: CALLBACK,
+        SSO_ENTRY_URL: `${upstreamOrigin}/coohub-entry`,
+        SSO_AUTHORIZE_URL: `${upstreamOrigin}/idp/oauth2/authorize`, SSO_TOKEN_URL: `${upstreamOrigin}/idp/oauth2/getToken`,
+        SSO_USERINFO_URL: `${upstreamOrigin}/idp/oauth2/getUserInfo`,
+      }),
+      POLICY_HQ_BASE_URL: upstreamOrigin, POLICY_KB_ID: KB,
     };
-    gateway = createServer(store, { env, log: message => record('gateway-log', { message }) });
+    gateway = createServer(store, { env, log: message => record('gateway-log', { message }), fetch: async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname === '/coohub-entry' || url.pathname.startsWith('/idp/oauth2/') || url.hostname === 'tyrz.crec.cn' || url.pathname.includes('-interfaceMethod-externalLoginCallback')) {
+        events.gatewayCompanyFetch++;
+        if (direct) throw new Error('Desktop-direct gateway attempted a company request');
+      }
+      if (url.origin !== upstreamOrigin) throw new Error('Validation gateway attempted an uncontrolled external request');
+      return await fetch(input, init);
+    } });
     gateway.on('request', (req, res) => {
       const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      const counter = { '/api/auth/sso/desktop-direct/start': 'directStart', '/api/auth/sso/desktop-direct/complete': 'directComplete', '/api/auth/sso/start': 'delegatedStart', '/api/auth/sso/complete': 'delegatedComplete' }[path];
+      if (counter) events[counter]++;
       const start = Date.now();
       res.once('finish', () => record('gateway-http', { method: req.method, path, status: res.statusCode, durationMs: Date.now() - start }));
     });
     const origin = await listen(gateway);
     record('gateway-started', { origin, runtime: process.version, platform: process.platform, arch: process.arch,
-      nativeTypeScriptEntry: entry, controlledExternals: ['IdP', 'HQ', 'OpenAI'], desktopCallback: CALLBACK,
+      nativeTypeScriptEntry: entry, controlledExternals: ['IdP', 'HQ', 'OpenAI'], desktopCallback: CALLBACK, ssoMode,
       users: users.map(({ id, username, displayName }) => ({ id, username, displayName })), policyDocuments });
     let closed = false;
     return {
       origin, users, policyDocuments: structuredClone(policyDocuments),
+      // Main-only synthetic configuration. The UI runner writes it outside the evidence directory.
+      desktopSsoConfig: direct ? {
+        SSO_DESKTOP_DIRECT_DEMO: '1', SSO_CLIENT_ID: clientId, SSO_CLIENT_SECRET: clientSecret,
+        SSO_ENTRY_URL: `${upstreamOrigin}/coohub-entry`, SSO_AUTHORIZE_URL: `${upstreamOrigin}/idp/oauth2/authorize`,
+        SSO_TOKEN_URL: `${upstreamOrigin}/idp/oauth2/getToken`, SSO_USERINFO_URL: `${upstreamOrigin}/idp/oauth2/getUserInfo`,
+      } : undefined,
       control: {
+        directAccount({ userIndex = 0, bindPolicy = false } = {}) {
+          if (!direct || !directIdentities[userIndex]) throw new Error('Invalid direct account fixture request');
+          const accounts = store.listUsers().filter(user => user.displayName === directIdentities[userIndex].displayName);
+          if (accounts.length > 1) throw new Error('Direct SSO created duplicate accounts');
+          const account = accounts[0] ? store.findUser(accounts[0].username) : undefined;
+          if (bindPolicy) {
+            if (!account || users.some(user => user.id === account.id)) throw new Error('Direct SSO did not create a distinct account');
+            const hqToken = secret();
+            hqTokens.set(`Bearer ${hqToken}`, userIndex);
+            store.setPolicyBinding(account.id, { hqToken, kbId: KB });
+          }
+          return { exists: !!account, distinctFromPasswordAccounts: !!account && users.every(user => user.id !== account.id), count: store.listUsers().length, policyFixtureBound: bindPolicy };
+        },
         idp(mode, { userIndex = idpUser } = {}) {
           if (!['success', 'cancel', 'hold'].includes(mode)) throw new Error('Invalid IdP mode');
           if (userIndex !== 0 && userIndex !== 1) throw new Error('userIndex must be 0 or 1');

@@ -68,14 +68,20 @@ export async function readSsoLogs(directory, { allowMissing = false, forbiddenVa
   return { events, segments, bytes }
 }
 
-/** The product currently delegates company HTTP to its gateway; do not count it as client direct. */
-export function verifySsoAttempts(events, previousTraceIds, outcomes) {
+/** Select the expected transport explicitly; old delegated events can never prove client direct. */
+export function verifySsoAttempts(events, previousTraceIds, outcomes, mode = 'server_delegated') {
+  assert.ok(['server_delegated', 'desktop_direct_demo'].includes(mode), 'Unknown expected SSO transport')
   const previous = new Set(previousTraceIds)
   const current = events.filter(row => !previous.has(row.traceId))
   const starts = current.filter(row => row.stage === 'start' && row.status === 'started')
-  const ids = starts.map(row => row.traceId)
+  const ids = [...new Set(starts.map(row => row.traceId))]
+  for (const id of ids) {
+    const rows = current.filter(row => row.traceId === id)
+    const startIndexes = rows.flatMap((row, index) => row.stage === 'start' && row.status === 'started' ? [index] : [])
+    const firstRequest = rows.findIndex(row => ['entry', 'gateway_start'].includes(row.stage))
+    assert.ok(startIndexes.length <= (mode === 'desktop_direct_demo' ? 2 : 1) && startIndexes.every(index => index < firstRequest), 'SSO retry reused a trace identifier')
+  }
   assert.equal(ids.length, outcomes.length, 'SSO log does not contain the expected number of fresh attempts')
-  assert.equal(new Set(ids).size, ids.length, 'SSO retry reused a trace identifier')
   assert.ok(current.every(row => ids.includes(row.traceId)), 'SSO log contains an orphan trace')
   const attempts = ids.map((id, attemptIndex) => {
     const rows = current.filter(row => row.traceId === id)
@@ -88,7 +94,7 @@ export function verifySsoAttempts(events, previousTraceIds, outcomes) {
         last = next
       }
     }
-    const common = [['start', 'started'], ['gateway_start', 'started'], ['gateway_start', 'succeeded'], ['browser_open', 'started']]
+    const common = [['start', 'started'], ...(mode === 'desktop_direct_demo' ? [['entry', 'started'], ['entry', 'succeeded']] : []), ['gateway_start', 'started'], ['gateway_start', 'succeeded'], ['browser_open', 'started']]
     ordered([...common, ['callback_received', 'started'], ['callback_validated', 'succeeded']])
     // shell.openExternal may resolve after the browser has already reached the callback.
     ordered([['browser_open', 'started'], ['browser_open', 'succeeded']])
@@ -98,11 +104,15 @@ export function verifySsoAttempts(events, previousTraceIds, outcomes) {
       assert.ok(!rows.some(row => ['token_exchange', 'userinfo', 'backend_complete', 'account_session', 'workspace'].includes(row.stage)), 'Cancelled SSO attempt advanced to identity or account work')
     } else {
       assert.equal(outcome, 'succeeded', 'Unsupported expected SSO outcome')
-      ordered([...common, ['callback_received', 'started'], ['callback_validated', 'succeeded'], ['token_exchange', 'server_delegated'], ['userinfo', 'server_delegated'], ['backend_complete', 'started'], ['backend_complete', 'succeeded'], ['account_session', 'succeeded'], ['workspace', 'succeeded']])
+      const company = mode === 'desktop_direct_demo'
+        ? [['token_exchange', 'started'], ['token_exchange', 'succeeded'], ['userinfo', 'started'], ['userinfo', 'succeeded']]
+        : [['token_exchange', 'server_delegated'], ['userinfo', 'server_delegated']]
+      ordered([...common, ['callback_received', 'started'], ['callback_validated', 'succeeded'], ...company, ['backend_complete', 'started'], ['backend_complete', 'succeeded'], ['account_session', 'succeeded'], ['workspace', 'succeeded']])
       assert.ok(!rows.some(row => ['failed', 'cancelled', 'expired'].includes(row.status)), 'Successful SSO trace also contains a terminal failure')
-      assert.ok(!rows.some(row => ['token_exchange', 'userinfo'].includes(row.stage) && row.status !== 'server_delegated'), 'Gateway SSO stages were incorrectly reported as client direct')
+      if (mode === 'desktop_direct_demo') assert.ok(!rows.some(row => row.status === 'server_delegated' || row.status === 'not_attempted'), 'Client-direct trace contains delegated or unattempted work')
+      else assert.ok(!rows.some(row => ['token_exchange', 'userinfo'].includes(row.stage) && row.status !== 'server_delegated'), 'Gateway SSO stages were incorrectly reported as client direct')
     }
     return { attempt: attemptIndex + 1, outcome, stages: rows.map(({ stage, status, errorCode, causeCode, httpStatus }) => ({ stage, status, ...(errorCode === undefined ? {} : { errorCode }), ...(causeCode === undefined ? {} : { causeCode }), ...(httpStatus === undefined ? {} : { httpStatus }) })) }
   })
-  return { traceCount: ids.length, distinctRetryTrace: ids.length > 1, companyHttpMode: 'server_delegated', containsRawLog: false, attempts }
+  return { traceCount: ids.length, distinctRetryTrace: ids.length > 1, companyHttpMode: mode, containsRawLog: false, attempts }
 }

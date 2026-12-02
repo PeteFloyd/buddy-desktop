@@ -168,6 +168,7 @@ test('original gateway and controlled external protocols (not Electron acceptanc
     assert.equal(replay.body.code, 'SSO_ATTEMPT_INVALID');
     assert.equal(control.snapshot().events.token, 1);
     assert.equal(control.snapshot().events.userInfo, 1);
+    assert.equal(control.snapshot().events.gatewayCompanyFetch, 3, 'The gateway transport probe must detect entry, token and userinfo requests');
   });
   await t.test('cancel and hold never create an authenticated session from an abandoned attempt', async () => {
     control.idp('cancel');
@@ -283,6 +284,72 @@ test('original gateway and controlled external protocols (not Electron acceptanc
     await gateway.close();
     assert.equal(readdirSync(root).some(name => name.startsWith('gateway-private-')), false);
   });
+});
+
+test('real local company client completes direct gateway accounts without gateway company requests', { timeout: 15_000 }, async t => {
+  assert.ok(process.env.GATEWAY_ROOT, 'Set GATEWAY_ROOT to the original buddy-auth-server directory');
+  const source = resolve(process.env.GATEWAY_ROOT);
+  const previous = { root: process.env.VALIDATION_ROOT, gateway: process.env.GATEWAY_ROOT };
+  const root = mkdtempSync(join(tmpdir(), 'buddy-gateway-direct-'));
+  const unpacked = join(root, 'gateway'), evidence = join(root, 'evidence');
+  let gateway;
+  t.after(async () => {
+    try { await gateway?.close(); } finally {
+      if (previous.root === undefined) delete process.env.VALIDATION_ROOT; else process.env.VALIDATION_ROOT = previous.root;
+      process.env.GATEWAY_ROOT = previous.gateway;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  mkdirSync(unpacked);
+  const archive = join(root, 'gateway-src.tar.gz');
+  execFileSync('tar', ['--format=ustar', '-czf', archive, '-C', source, 'src']);
+  execFileSync('tar', ['-xzf', archive, '-C', unpacked]);
+  process.env.VALIDATION_ROOT = root;
+  process.env.GATEWAY_ROOT = unpacked;
+  gateway = await startGateway({ root, evidence, ssoMode: 'desktop_direct_demo' });
+  const { createCompanySsoClient } = await import('../../apps/desktop/src/company-sso-client.ts');
+  const config = gateway.desktopSsoConfig;
+  const client = createCompanySsoClient({ clientId: config.SSO_CLIENT_ID, clientSecret: config.SSO_CLIENT_SECRET,
+    entryUrl: config.SSO_ENTRY_URL, authorizeUrl: config.SSO_AUTHORIZE_URL, tokenUrl: config.SSO_TOKEN_URL, userInfoUrl: config.SSO_USERINFO_URL });
+  t.after(() => { client.cancel(); });
+  async function post(path, body) {
+    const response = await fetch(gateway.origin + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+    return { status: response.status, body: await response.json() };
+  }
+  const secrets = [...gateway.users.map(user => user.password), config.SSO_CLIENT_SECRET];
+  assert.equal(gateway.control.directAccount().exists, false);
+  for (const mode of ['cancel', 'success', 'success']) {
+    gateway.control.idp(mode);
+    const local = await client.start();
+    assert.equal(local.ok, true);
+    const state = new URL(local.attempt.authorizeUrl).searchParams.get('state');
+    const registered = await post('/api/auth/sso/desktop-direct/start', { state });
+    assert.equal(registered.status, 200);
+    assert.equal(registered.body.authorizeUrl, undefined);
+    const page = await fetch(local.attempt.authorizeUrl);
+    const callback = redirectFromHtml(await page.text());
+    const approved = await client.complete(local.attempt.attemptId, callback.search.slice(1));
+    secrets.push(state, registered.body.proof, callback.searchParams.get('code'));
+    if (mode === 'cancel') {
+      assert.equal(approved.ok, false);
+      assert.equal((await post('/api/auth/sso/cancel', registered.body)).status, 200);
+      assert.equal(gateway.control.directAccount().exists, false);
+    } else {
+      assert.equal(approved.ok, true);
+      secrets.push(approved.credential.accessToken);
+      const complete = await post('/api/auth/sso/desktop-direct/complete', { attemptId: registered.body.attemptId, proof: registered.body.proof, state,
+        identity: { uid: approved.credential.uid, ...approved.identity } });
+      assert.equal(complete.status, 200);
+      secrets.push(complete.body.token);
+      assert.equal((await fetch(gateway.origin + '/api/auth/me', { headers: { authorization: `Bearer ${complete.body.token}` } })).status, 200);
+      assert.equal(gateway.control.directAccount({ bindPolicy: true }).count, 3);
+    }
+  }
+  const counts = gateway.control.snapshot().events;
+  assert.deepEqual({ entry: counts.entry, token: counts.token, userInfo: counts.userInfo, directStart: counts.directStart, directComplete: counts.directComplete, gatewayCompanyFetch: counts.gatewayCompanyFetch, delegatedStart: counts.delegatedStart, delegatedComplete: counts.delegatedComplete },
+    { entry: 3, token: 2, userInfo: 2, directStart: 3, directComplete: 2, gatewayCompanyFetch: 0, delegatedStart: 0, delegatedComplete: 0 });
+  const transcript = readFileSync(join(evidence, 'gateway.jsonl'), 'utf8');
+  assert.ok(secrets.filter(Boolean).every(secret => !transcript.includes(secret)), 'Direct test evidence leaked a synthetic credential');
 });
 
 // Controlled tool replies below qualify orchestration only; they do not stand

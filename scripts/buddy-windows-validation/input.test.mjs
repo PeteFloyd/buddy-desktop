@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
+import { randomBytes } from 'node:crypto'
 import { DEFAULT_RUN_ID, DEFAULT_SHA256, LIMITS, extractGatewayBundle, inspectGatewayBundle, validateDispatchJson, validateInputs } from './input.mjs'
 
 function header({ name, content = '', type = '0', link = '', magic = 'ustar\0', size = Buffer.byteLength(content) }) {
@@ -48,11 +49,32 @@ test('accepts complete src tar, dispatch defaults, and official dispatch JSON wi
   const result = validateDispatchJson({ ref: 'validation-branch', inputs: { gateway_bundle: validBundle } })
   assert.equal(result.runId, DEFAULT_RUN_ID)
   assert.equal(result.expectedSha256, DEFAULT_SHA256)
+  assert.equal(result.ssoMode, 'desktop_direct_demo')
   assert.equal(result.bundle.fileCount, 2)
   assert.deepEqual(result.bundle.entries.map(entry => entry.name), ['src', 'src/server.ts', 'src/store', 'src/store/sqlite.ts'])
   const explicit = validateInputs({ run_id: '123', expected_sha256: 'A'.repeat(64), gateway_bundle: validBundle })
   assert.equal(explicit.runId, '123')
   assert.equal(explicit.expectedSha256, 'a'.repeat(64))
+})
+
+test('joins bounded source pieces before full archive validation and preserves the legacy single input', () => {
+  const split = validateInputs({ gateway_bundle: validBundle.slice(0, 7), gateway_bundle_cont: validBundle.slice(7), sso_mode: 'server_delegated' })
+  assert.equal(split.bundle.sha256, inspectGatewayBundle(validBundle).sha256)
+  assert.equal(split.ssoMode, 'server_delegated')
+  assert.equal(validateInputs({ gateway_bundle: validBundle, gateway_bundle_cont: '' }).bundle.fileCount, 2)
+  for (const inputs of [
+    { gateway_bundle: 'A'.repeat(LIMITS.chunk + 1) },
+    { gateway_bundle: validBundle, gateway_bundle_cont: 'A'.repeat(LIMITS.chunk + 1) },
+    { gateway_bundle: 'A'.repeat(LIMITS.chunk), gateway_bundle_cont: 'A'.repeat(LIMITS.chunk) },
+    { gateway_bundle: validBundle, gateway_bundle_cont: null },
+    { gateway_bundle: validBundle, gateway_bundle_cont: '!' },
+    { gateway_bundle: validBundle, sso_mode: 'automatic' },
+    { gateway_bundle: validBundle, sso_mode: null },
+  ]) assert.throws(() => validateInputs(inputs), /gateway_bundle|sso_mode/)
+  const large = encode([...sourceEntries, { name: 'src/complete-current-source.ts', content: randomBytes(27000).toString('base64') }])
+  assert.ok(large.length > LIMITS.chunk && large.length < LIMITS.base64)
+  assert.equal(validateInputs({ gateway_bundle: large.slice(0, LIMITS.chunk), gateway_bundle_cont: large.slice(LIMITS.chunk) }).bundle.fileCount, 3)
+  assert.throws(() => validateInputs({ gateway_bundle: large }), /each source piece/)
 })
 
 test('rejects malformed dispatch fields and JSON documents before extracting', () => {

@@ -16,6 +16,13 @@ const cancelled = attempt('cancelled-0001', false)
 const success = attempt('succeeded-0002', true)
 const encode = rows => rows.map(value => JSON.stringify(value) + '\n').join('')
 const check = events => verifySsoAttempts(events, [], ['cancelled', 'succeeded'])
+function direct(rows) {
+  return rows.flatMap(value => {
+    if (value.stage === 'gateway_start' && value.status === 'started') return [row(value.traceId, 'entry', 'started'), row(value.traceId, 'entry', 'succeeded'), value]
+    if (value.status === 'server_delegated') return [row(value.traceId, value.stage, 'started'), row(value.traceId, value.stage, 'response_received', { httpStatus: 200 }), row(value.traceId, value.stage, 'succeeded')]
+    return [value]
+  })
+}
 
 test('accepts fresh cancellation and successful retry with bounded, safe evidence only', () => {
   const rows = parseSsoLog(encode([...cancelled, ...success]))
@@ -42,6 +49,18 @@ test('rejects old successes, merged attempts, missing or out-of-order stages and
   assert.throws(() => check([...cancelled, ...success.map(value => value.stage === 'token_exchange' ? { ...value, status: 'succeeded' } : value)]), /required stage/)
   assert.throws(() => check([...cancelled, ...success, row('succeeded-0002', 'attempt', 'failed', { errorCode: 'SSO_FAILED' })]), /terminal failure/)
   assert.throws(() => check([...cancelled, ...success, row('orphan-0003', 'userinfo', 'server_delegated')]), /orphan trace/)
+})
+
+test('direct mode requires real entry/token/userinfo successes and rejects delegated checkpoint evidence', () => {
+  const events = direct([...cancelled, ...success])
+  assert.equal(verifySsoAttempts(events, [], ['cancelled', 'succeeded'], 'desktop_direct_demo').companyHttpMode, 'desktop_direct_demo')
+  const duplicateStarts = events.flatMap(value => value.stage === 'start' ? [value, { ...value }] : [value])
+  assert.equal(verifySsoAttempts(duplicateStarts, [], ['cancelled', 'succeeded'], 'desktop_direct_demo').traceCount, 2)
+  assert.throws(() => verifySsoAttempts([...events, row('succeeded-0002', 'start', 'started')], [], ['cancelled', 'succeeded'], 'desktop_direct_demo'), /reused a trace/)
+  assert.throws(() => verifySsoAttempts([...cancelled, ...success], [], ['cancelled', 'succeeded'], 'desktop_direct_demo'), /required stage/)
+  assert.throws(() => verifySsoAttempts(events, [], ['cancelled', 'succeeded'], 'server_delegated'), /required stage/)
+  assert.throws(() => verifySsoAttempts(events.filter(value => !(value.stage === 'userinfo' && value.status === 'succeeded')), [], ['cancelled', 'succeeded'], 'desktop_direct_demo'), /required stage/)
+  assert.throws(() => verifySsoAttempts([...events, row('succeeded-0002', 'userinfo', 'server_delegated')], [], ['cancelled', 'succeeded'], 'desktop_direct_demo'), /delegated/)
 })
 
 test('rejects sensitive fields and arbitrary values without copying them into errors', () => {

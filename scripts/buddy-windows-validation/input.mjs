@@ -7,8 +7,8 @@ import { gunzipSync } from 'node:zlib'
 
 export const DEFAULT_RUN_ID = '46646129057'
 export const DEFAULT_SHA256 = '16ec418efacff73e6a32bd049d051a53f5bcd0fe4213de12c45b5a148f6b79e1'
-// A dispatch input becomes one Windows environment variable (32,767 characters).
-export const LIMITS = Object.freeze({ base64: 32000, tar: 8 * 1024 * 1024, file: 2 * 1024 * 1024, entries: 2048, path: 200 })
+// Preserve old 32k single-input dispatches, but allow two bounded pieces of one archive.
+export const LIMITS = Object.freeze({ chunk: 32000, base64: 60000, tar: 8 * 1024 * 1024, file: 2 * 1024 * 1024, entries: 2048, path: 200 })
 const decoder = new TextDecoder('utf-8', { fatal: true })
 
 function demand(condition, reason) {
@@ -46,7 +46,7 @@ function entryPath(raw, directory) {
  * @returns {{ entries: object[], tar: Buffer, sha256: string, compressedBytes: number, fileCount: number }} Validated archive and bounded payload views.
  */
 export function inspectGatewayBundle(base64) {
-  demand(typeof base64 === 'string' && base64.length > 0 && base64.length <= LIMITS.base64, 'gateway_bundle is required and must fit the Windows environment limit (32000 base64 characters)')
+  demand(typeof base64 === 'string' && base64.length > 0 && base64.length <= LIMITS.base64, 'gateway_bundle is required and must fit the combined limit (60000 base64 characters)')
   demand(base64.length % 4 === 0 && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64), 'gateway_bundle must be canonical base64')
   const compressed = Buffer.from(base64, 'base64')
   demand(compressed.toString('base64') === base64, 'gateway_bundle has noncanonical base64 padding')
@@ -109,18 +109,25 @@ export function inspectGatewayBundle(base64) {
   return { entries, tar, fileCount, compressedBytes: compressed.length, sha256: createHash('sha256').update(compressed).digest('hex') }
 }
 
-/** Validate the workflow's three inputs; defaults match workflow_dispatch.
+/** Validate the workflow inputs; defaults match workflow_dispatch.
  * @param {object} inputs Dispatch inputs or values read from the environment.
  * @returns {{ runId: string, expectedSha256: string, bundle: object }} Normalized non-shell values and checked source archive.
  */
 export function validateInputs(inputs) {
   demand(inputs !== null && typeof inputs === 'object' && !Array.isArray(inputs), 'Dispatch inputs must be an object')
-  demand(Object.keys(inputs).every(key => ['run_id', 'expected_sha256', 'gateway_bundle'].includes(key)), 'Unknown dispatch input')
+  demand(Object.keys(inputs).every(key => ['run_id', 'expected_sha256', 'gateway_bundle', 'gateway_bundle_cont', 'sso_mode'].includes(key)), 'Unknown dispatch input')
   const runId = inputs.run_id === undefined ? DEFAULT_RUN_ID : inputs.run_id
   const expectedSha256 = inputs.expected_sha256 === undefined ? DEFAULT_SHA256 : inputs.expected_sha256
   demand(typeof runId === 'string' && /^[1-9][0-9]{0,19}$/.test(runId), 'run_id must be a positive decimal string')
   demand(typeof expectedSha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(expectedSha256), 'expected_sha256 must be a SHA-256 hex string')
-  return { runId, expectedSha256: expectedSha256.toLowerCase(), bundle: inspectGatewayBundle(inputs.gateway_bundle) }
+  const first = inputs.gateway_bundle
+  const continuation = inputs.gateway_bundle_cont === undefined ? '' : inputs.gateway_bundle_cont
+  demand(typeof first === 'string' && first.length > 0 && first.length <= LIMITS.chunk, 'gateway_bundle is required and each source piece must be at most 32000 characters')
+  demand(typeof continuation === 'string' && continuation.length <= LIMITS.chunk, 'gateway_bundle_cont must be at most 32000 characters')
+  demand(first.length + continuation.length <= LIMITS.base64, 'Combined gateway_bundle exceeds 60000 characters')
+  const ssoMode = inputs.sso_mode === undefined ? 'desktop_direct_demo' : inputs.sso_mode
+  demand(['desktop_direct_demo', 'server_delegated'].includes(ssoMode), 'sso_mode must explicitly select desktop_direct_demo or server_delegated')
+  return { runId, expectedSha256: expectedSha256.toLowerCase(), ssoMode, bundle: inspectGatewayBundle(first + continuation) }
 }
 
 /** Check a GitHub dispatch JSON body ({ref, inputs}) or a bare inputs object.
@@ -167,6 +174,7 @@ export async function extractGatewayBundle(bundle, validationRoot, gatewayRoot) 
 
 function summary(result) {
   return { run_id: result.runId, expected_sha256: result.expectedSha256, gateway_bundle_sha256: result.bundle.sha256,
+    sso_mode: result.ssoMode,
     gateway_compressed_bytes: result.bundle.compressedBytes, gateway_tar_bytes: result.bundle.tar.length,
     gateway_files: result.bundle.fileCount, gateway_entries: result.bundle.entries.length, source_format: 'restricted-ustar', windows_execution: 'pending' }
 }
@@ -184,7 +192,7 @@ async function main(args) {
     return
   }
   demand(args.length === 0, 'Usage: node input.mjs [--json dispatch.json]')
-  let inputs = { run_id: process.env.RUN_ID, expected_sha256: process.env.EXPECTED_SHA256, gateway_bundle: process.env.GATEWAY_BUNDLE }
+  let inputs = { run_id: process.env.RUN_ID, expected_sha256: process.env.EXPECTED_SHA256, gateway_bundle: process.env.GATEWAY_BUNDLE, gateway_bundle_cont: process.env.GATEWAY_BUNDLE_CONT, sso_mode: process.env.SSO_MODE }
   if (process.env.GITHUB_EVENT_PATH) {
     try {
       inputs = JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH, 'utf8')).inputs
@@ -194,6 +202,7 @@ async function main(args) {
   }
   const result = validateInputs(inputs)
   delete process.env.GATEWAY_BUNDLE
+  delete process.env.GATEWAY_BUNDLE_CONT
   demand(process.env.VALIDATION_ROOT && process.env.GATEWAY_ROOT && process.env.RUNNER_TEMP, 'VALIDATION_ROOT, GATEWAY_ROOT and RUNNER_TEMP are required')
   const temp = await realpath(process.env.RUNNER_TEMP)
   const root = resolve(process.env.VALIDATION_ROOT)
@@ -202,7 +211,7 @@ async function main(args) {
   demand(rootInfo.isDirectory() && !rootInfo.isSymbolicLink() && await realpath(dirname(root)) === temp, 'VALIDATION_ROOT must be a real immediate child directory of RUNNER_TEMP')
   await extractGatewayBundle(result.bundle, root, process.env.GATEWAY_ROOT)
   await writeFile(join(root, 'evidence', 'input.json'), `${JSON.stringify(summary(result), null, 2)}\n`, { flag: 'wx' })
-  if (process.env.GITHUB_OUTPUT) await writeFile(process.env.GITHUB_OUTPUT, `run_id=${result.runId}\n`, { flag: 'a' })
+  if (process.env.GITHUB_OUTPUT) await writeFile(process.env.GITHUB_OUTPUT, `run_id=${result.runId}\nsso_mode=${result.ssoMode}\n`, { flag: 'a' })
   console.log('Dispatch inputs checked; gateway source extracted only into the temporary gateway directory.')
 }
 

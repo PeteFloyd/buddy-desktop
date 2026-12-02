@@ -14,9 +14,22 @@ on:
         required: true
         default: '16ec418efacff73e6a32bd049d051a53f5bcd0fe4213de12c45b5a148f6b79e1'
       gateway_bundle:
-        description: 'Canonical base64 of gzip ustar containing real src/ (max 32000 characters; never logged)'
+        description: 'First piece of canonical base64 gzip ustar containing complete real src/ (max 32000 characters; never logged)'
         type: string
         required: true
+      gateway_bundle_cont:
+        description: 'Optional continuation of the same archive (max 32000; combined max 60000 characters; never logged)'
+        type: string
+        required: false
+        default: ''
+      sso_mode:
+        description: 'Explicit SSO contract; use server_delegated only for the older .2 checkpoint'
+        type: choice
+        required: true
+        default: desktop_direct_demo
+        options:
+          - desktop_direct_demo
+          - server_delegated
 
 permissions:
   contents: read
@@ -60,6 +73,8 @@ jobs:
           path: ${{ env.VALIDATION_ROOT }}/artifact
       - name: Validate the installed Windows product and its lifecycle
         timeout-minutes: 52
+        env:
+          SSO_MODE: ${{ steps.input.outputs.sso_mode }}
         run: pwsh -NoProfile -STA -File ./scripts/buddy-windows-validation/run.ps1
       - name: Upload only sanitized validation evidence
         if: always()

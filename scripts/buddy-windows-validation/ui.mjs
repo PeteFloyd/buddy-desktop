@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { mkdir, readFile, writeFile, appendFile, readdir } from 'node:fs/promises'
+import { mkdir, readFile, writeFile, appendFile, readdir, copyFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,6 +17,8 @@ const root = process.env.VALIDATION_ROOT
 const evidence = join(root, 'evidence')
 const executable = process.env.PRODUCT_EXE
 const home = process.env.SHANQIAO_HOME
+const ssoMode = process.env.SSO_MODE ?? 'desktop_direct_demo'
+assert.ok(['server_delegated', 'desktop_direct_demo'].includes(ssoMode), 'SSO validation mode must be explicit')
 const script = dirname(fileURLToPath(import.meta.url))
 const require = createRequire(join(process.env.PLAYWRIGHT_ROOT, 'package.json'))
 const { chromium } = require('playwright')
@@ -24,9 +26,10 @@ await mkdir(evidence, { recursive: true })
 await writeFile(join(root, 'firewall-rule.txt'), `BuddyValidation-${process.pid}`)
 const report = {
   status: 'running',
+  ssoMode,
   entry: 'Installed Chinese EXE; unmodified Electron main and desktop profile; Playwright CDP renderer',
   substitutes: ['Company IdP HTTP server', 'HQ HTTP server', 'OpenAI-compatible model HTTP server'],
-  gaps: ['真实公司SSO/HQ/模型由负责人另验', '同一EXE覆盖安装不等于跨版本升级，另见生命周期工作流', '本工作流只验证旧配置/项目标记，真实旧DSH共存另见生命周期工作流', 'Midscene/Stagehand未配置，本轮使用Playwright和Windows UIAutomation'],
+  gaps: ['真实公司SSO/HQ/模型由负责人另验', ...(ssoMode === 'desktop_direct_demo' ? ['本机直连为显式内测模式，网关暂信客户端身份，未验证公司签名'] : []), '同一EXE覆盖安装不等于跨版本升级，另见生命周期工作流', '本工作流只验证旧配置/项目标记，真实旧DSH共存另见生命周期工作流', 'Midscene/Stagehand未配置，本轮使用Playwright和Windows UIAutomation'],
   cases: [],
 }
 let gateway, child, browser, page, launchNumber = 0
@@ -278,8 +281,28 @@ async function networkProbe(address, expected, label) {
   const output = await command(executable, [join(script, 'network-probe.mjs'), address, expected], 15_000, { ...env, ELECTRON_RUN_AS_NODE: '1' })
   await writeFile(join(evidence, `${label}.json`), output)
 }
+async function installSsoConfig() {
+  const config = gateway.desktopSsoConfig
+  if (ssoMode !== 'desktop_direct_demo') {
+    assert.equal(config, undefined, 'Legacy checkpoint unexpectedly received direct configuration')
+    assert.equal(existsSync(join(process.env.APPDATA, '山桥AI平台', 'sso-client.env')), false, 'Legacy checkpoint must not inherit direct configuration')
+    return
+  }
+  assert.ok(config, 'Direct validation requires synthetic main-only configuration')
+  const companion = join(root, 'private', 'sso-demo-companion')
+  await mkdir(companion, { recursive: true })
+  const content = Object.entries(config).map(([key, value]) => `${key}=${value}\r\n`).join('')
+  await writeFile(join(companion, 'sso-client.env'), content, { flag: 'wx', mode: 0o600 })
+  await copyFile(join(script, 'install-sso-client.ps1'), join(companion, 'install-sso-client.ps1'))
+  await command('pwsh', ['-NoProfile', '-File', join(companion, 'install-sso-client.ps1')])
+  const actual = await readFile(join(process.env.APPDATA, '山桥AI平台', 'sso-client.env'), 'utf8')
+  assert.ok(actual === content, 'One-click SSO import did not preserve the synthetic configuration')
+  const permissions = JSON.parse(await command('pwsh', ['-NoProfile', '-File', join(script, 'verify-sso-config.ps1')]))
+  await writeFile(join(evidence, 'sso-config-import.json'), JSON.stringify(permissions, null, 2))
+}
 try {
-  gateway = await startGateway({ root, evidence })
+  gateway = await startGateway({ root, evidence, ssoMode })
+  await installSsoConfig()
   processWatch = command('pwsh', ['-NoProfile', '-File', join(script, 'native.ps1'), '-Action', 'watch', '-Executable', executable, '-Output', processHistory], 48 * 60_000)
     .then(() => ({ ok: true }), error => ({ error: redact(error.message) }))
   await poll(() => existsSync(processHistory))
@@ -315,9 +338,12 @@ try {
   await scenario('installed-cli-arguments-cwd-and-exit', () => probeInstalledCli(executable, root, evidence), ['password-restart-persistence'])
   await scenario('password-signout', signOut, ['password-restart-persistence'])
   await scenario('sso-browser-cancel-retry', async () => {
-    const forbiddenValues = gateway.users.flatMap(user => [user.username, user.displayName, user.password])
+    const forbiddenValues = [...gateway.users.flatMap(user => [user.username, user.displayName, user.password]),
+      ...(gateway.desktopSsoConfig ? [gateway.desktopSsoConfig.SSO_CLIENT_SECRET, 'validation-direct-user-1', 'validation-direct-staff-1', '成品验收直连用户1'] : [])]
     const readLog = () => readSsoLogs(ssoLogDirectory, { allowMissing: true, forbiddenValues })
     const baseline = (await readLog()).events.map(row => row.traceId)
+    const beforeRequests = gateway.control.snapshot().events
+    if (ssoMode === 'desktop_direct_demo') assert.equal(gateway.control.directAccount().exists, false, 'Direct identity was pre-created instead of testing automatic creation')
     const fresh = snapshot => snapshot.events.filter(row => !baseline.includes(row.traceId))
     gateway.control.idp('cancel')
     await page.locator('#sso-login-button').click()
@@ -329,7 +355,8 @@ try {
       return fresh(snapshot).some(row => row.stage === 'attempt' && row.status === 'cancelled')
         && fresh(snapshot).some(row => row.stage === 'browser_open' && row.status === 'succeeded') ? snapshot : false
     }, 15_000)
-    verifySsoAttempts(cancelledLog.events, baseline, ['cancelled'])
+    verifySsoAttempts(cancelledLog.events, baseline, ['cancelled'], ssoMode)
+    if (ssoMode === 'desktop_direct_demo') assert.equal(gateway.control.directAccount().exists, false, 'Cancelled direct SSO created an account')
     gateway.control.idp('success')
     await page.locator('#sso-login-button').click()
     page = await findPage('[data-signed-out="false"]')
@@ -341,7 +368,24 @@ try {
     assert.ok(completedLog.segments.includes('sso.log'), 'The installed app did not create the fixed sso.log')
     const logSummary = { path: '%APPDATA%\\山桥AI平台\\logs\\sso.log', segments: completedLog.segments,
       bytes: completedLog.bytes, lines: completedLog.events.length, safeVocabulary: true,
-      ...verifySsoAttempts(completedLog.events, baseline, ['cancelled', 'succeeded']) }
+      ...verifySsoAttempts(completedLog.events, baseline, ['cancelled', 'succeeded'], ssoMode) }
+    const afterRequests = gateway.control.snapshot().events
+    const delta = Object.fromEntries(Object.keys(afterRequests).map(key => [key, afterRequests[key] - beforeRequests[key]]))
+    assert.equal(delta.entry, 2, 'Cancellation and retry must each contact the company entry')
+    assert.equal(delta.authorize, 2, 'Both attempts must use the real system-browser IdP page')
+    assert.equal(delta.token, 1, 'Only successful retry may exchange its code')
+    assert.equal(delta.userInfo, 1, 'Only successful retry may fetch employee information')
+    if (ssoMode === 'desktop_direct_demo') {
+      assert.equal(delta.gatewayCompanyFetch, 0, 'Direct SSO gateway contacted the company service')
+      assert.equal(delta.directStart, 2, 'Desktop did not register both direct attempts')
+      assert.equal(delta.directComplete, 1, 'Desktop did not finish exactly one direct attempt')
+      assert.equal(delta.delegatedStart + delta.delegatedComplete, 0, 'Direct SSO silently used delegated routes')
+      // The product creates this independent account. HQ access is an explicit test fixture added afterwards.
+      logSummary.accountFixture = gateway.control.directAccount({ bindPolicy: true })
+      assert.equal(logSummary.accountFixture.distinctFromPasswordAccounts, true)
+      assert.equal(logSummary.accountFixture.count, gateway.users.length + 1)
+    } else assert.equal(delta.gatewayCompanyFetch, 4, 'Legacy SSO did not use its expected gateway company requests')
+    logSummary.requestCounts = delta
     await writeFile(join(evidence, 'sso-log-summary.json'), JSON.stringify(logSummary, null, 2))
     // A workspace appearing is insufficient: its freshly issued session must remain valid.
     await stop(); await start()
