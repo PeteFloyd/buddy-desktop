@@ -2,7 +2,9 @@ Shanqiao AI Platform
 Shanqiao AI Platform
 Single sign-on
 Welcome back
-Sign in to continue your work
+Bring company knowledge
+to every part of your work.
+Company accounts only
 Enter your email or account [text]
 Enter your password [password]
 Sign in

@@ -10,6 +10,8 @@ const electron = vi.hoisted(() => ({
 }))
 vi.mock('electron', () => ({
   app: { getAppPath: () => electron.root },
+  screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1920, height: 1080 } }) },
+  nativeTheme: { shouldUseDarkColors: false, on: vi.fn(), off: vi.fn() },
   BrowserWindow: vi.fn(function (options: unknown) { return electron.create(options) }),
   ipcMain: {
     handle: (name: string, handler: (event: unknown, value?: unknown, attributes?: unknown) => Promise<unknown>) => {
@@ -42,6 +44,7 @@ function createWindow() {
     loadFile: vi.fn<(path: string) => Promise<undefined>>().mockResolvedValue(undefined),
     isDestroyed: vi.fn().mockReturnValue(false),
     destroy: vi.fn(),
+    setTitleBarOverlay: vi.fn(),
     show: vi.fn(),
     once: vi.fn<(name: string, callback: () => void) => void>(),
   }
@@ -56,11 +59,11 @@ const operations = {
 }
 
 describe('desktop welcome window', () => {
-  it.each(['darwin', 'win32', 'linux'] as const)('keeps the %s preview fixed-size and sandboxed', (platform) => {
+  it.each(['darwin', 'win32', 'linux'] as const)('keeps the %s preview screen-bounded and sandboxed', (platform) => {
     const options = welcomeWindowOptions(platform, resolveDesktopLocale('zh-CN'))
     expect(options).toMatchObject({
-      width: 600, height: 700, useContentSize: true, center: true, show: false,
-      resizable: false, maximizable: false, fullscreenable: false,
+      width: 960, height: 640, minWidth: 640, minHeight: 560, useContentSize: true, center: true, show: false,
+      resizable: true, maximizable: false, fullscreenable: false,
       webPreferences: {
         nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true,
         additionalArguments: ['--dsh-welcome-locale=zh-CN'],
@@ -79,6 +82,11 @@ describe('desktop welcome window', () => {
       expect(options.vibrancy).toBeUndefined()
       expect(options.backgroundMaterial).toBeUndefined()
     }
+  })
+
+  it('fits a small display while keeping a resizable narrow layout', () => {
+    const options = welcomeWindowOptions('win32', resolveDesktopLocale('zh-CN'), { width: 640, height: 560 })
+    expect(options).toMatchObject({ width: 640, height: 560, minWidth: 640, minHeight: 560, resizable: true })
   })
 
   it('waits for its local document and blocks renderer navigation', async () => {

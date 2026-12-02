@@ -33,6 +33,7 @@ for p in \
   apps/desktop/tests/welcome-window.spec.ts \
   apps/desktop/tests/welcome-host.spec.ts \
   apps/desktop/tests/installer-locales.spec.ts \
+  apps/desktop/tests/tray-icon.spec.ts \
   apps/desktop/tests/product-identity.spec.ts \
   apps/desktop/tests/data-root.spec.ts \
   apps/desktop/tests/installer-packaging.spec.ts \

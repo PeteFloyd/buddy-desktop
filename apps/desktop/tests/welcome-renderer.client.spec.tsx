@@ -47,10 +47,11 @@ function mount(language = 'zh-CN', takeNotice = vi.fn<() => Promise<WelcomeNotic
       document.querySelector('.brand-name')!.textContent,
       (document.getElementById('auth-method-switch') as HTMLButtonElement).textContent,
       document.getElementById('welcome-heading')!.textContent,
-      document.querySelector('.auth-heading p')!.textContent,
+      document.querySelector('.brand-statement p')!.textContent,
+      document.querySelector('.auth-foot')!.textContent,
       ...(form?.id === 'password-form'
         ? [`${account().placeholder} [text]`, `${password().placeholder} [password]`]
-        : [document.querySelector('.sso-intro')!.textContent]),
+        : []),
       ...[...(form?.querySelectorAll('button') ?? [])]
         .filter(item => item.closest('[hidden]') === null)
         .map(item => `${item.textContent || item.getAttribute('aria-label')}${item.disabled ? ' [disabled]' : ''}`),

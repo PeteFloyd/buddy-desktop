@@ -186,56 +186,70 @@ export function Welcome({ api }: { api: WelcomeApi }) {
 
   return <>
     {expiryNotice && <Toast text={m.welcomeSessionExpired} onDone={() => { setExpiryNotice(false) }} />}
-    <div className="titlebar" aria-hidden="true" />
+    <div className="titlebar" data-platform={navigator.platform.toLowerCase().includes('mac') ? 'darwin' : 'other'}>
+      <span className="titlebar-brand">{m.welcomeBrand}</span>
+      <span className="titlebar-note">{m.welcomeSecureLogin}</span>
+    </div>
     <main className="welcome" aria-labelledby="welcome-heading">
-      <button id="auth-method-switch" className="method-switch" type="button" disabled={busy}
-        onClick={switchMethod}>
-        {method === 'sso' ? m.welcomeSwitchToPassword : m.welcomeSwitchToSso}
-      </button>
-      <span className="brand-name">{m.welcomeBrand}</span>
-      <div className="auth-heading">
-        <h1 id="welcome-heading">{method === 'sso' ? m.welcomeSsoHeading : m.welcomePasswordHeading}</h1>
-        <p>{method === 'sso' ? m.welcomeSsoSubtitle : m.welcomePasswordSubtitle}</p>
-      </div>
-      {method === 'sso'
-        ? <form id="sso-form" className="auth-form" aria-busy={busy} onSubmit={(event) => { event.preventDefault(); void startSso() }}>
-          <p className="sso-intro">{m.welcomeSsoIntro}</p>
-          <p id="sso-feedback" className="form-feedback" role="alert" hidden={ssoError === undefined}>{ssoError?.text ?? ''}</p>
-          {ssoAttempt !== undefined
-            ? <button id="sso-cancel" className="secondary" type="button" onClick={() => { void cancelSso() }}>
-              {m.cancel}
-            </button>
-            : null}
-          <button id="sso-login-button" ref={ssoButton} className="primary" type="submit" disabled={busy}>
-            {busy ? <StateDot state="ongoing" size={16} className="welcome-loading" /> : null}
-            <span>{busy ? m.welcomeSsoBusy : m.welcomeSsoButton}</span>
-          </button>
-        </form>
-        : <form id="password-form" className="auth-form" noValidate onSubmit={(event) => { void submit(event) }} aria-busy={busy}>
-          <div className="form-field">
-            <label htmlFor="account-input">{m.welcomeAccountLabel}</label>
-            <input ref={usernameInput} id="account-input" name="account" type="text" autoComplete="username"
-              autoCapitalize="off" spellCheck={false} required disabled={busy}
-              placeholder={m.welcomeAccountPlaceholder} value={username} onChange={(event) => {
-                setUsername(event.target.value)
-                setError('')
-              }} />
+      <aside className="brand-panel">
+        <img className="bridge-art" src="assets/welcome-brand.svg" alt="" aria-hidden="true" />
+        <span className="brand-name">{m.welcomeBrand}</span>
+        <div className="brand-statement">
+          <p>{m.welcomeBrandStatement}</p>
+          <small>{m.welcomeBrandSubtitle}</small>
+        </div>
+        <span className="brand-foot">{m.welcomeInternalUse}</span>
+      </aside>
+      <section className="auth-panel" data-method={method}>
+        <button id="auth-method-switch" className="method-switch" type="button" disabled={busy} onClick={switchMethod}>
+          {method === 'sso' ? m.welcomeSwitchToPassword : m.welcomeSwitchToSso}
+        </button>
+        <div className="auth-frame">
+          <div className="auth-heading">
+            <h1 id="welcome-heading">{method === 'sso' ? m.welcomeSsoHeading : m.welcomePasswordHeading}</h1>
           </div>
-          <div className="form-field">
-            <label htmlFor="password-input">{m.welcomePasswordLabel}</label>
-            <input ref={passwordInput} id="password-input" name="password" type="password" autoComplete="current-password"
-              required disabled={busy} aria-describedby="form-feedback" aria-invalid={error !== ''}
-              placeholder={m.welcomePasswordPlaceholder} value={password} onChange={(event) => {
-                setPassword(event.target.value)
-                setError('')
-              }} />
-          </div>
-          <p id="form-feedback" className="form-feedback" role="alert" hidden={errorText === ''}>{errorText}</p>
-          <button id="login-button" className="primary" type="submit" disabled={busy}>
-            {busy ? <StateDot state="ongoing" size={16} className="welcome-loading" /> : null}
-            <span>{busy ? m.welcomeSigningIn : m.welcomeSignIn}</span>
-          </button>
-        </form>}
+          {method === 'sso'
+            ? <form id="sso-form" className="auth-form" aria-busy={busy} onSubmit={(event) => { event.preventDefault(); void startSso() }}>
+              <p id="sso-feedback" className="form-feedback" role="alert" hidden={ssoError === undefined}>{ssoError?.text ?? ''}</p>
+              <button id="sso-login-button" ref={ssoButton} className="primary" type="submit" disabled={busy}>
+                {busy ? <StateDot state="ongoing" size={16} className="welcome-loading" /> : null}
+                <span>{busy ? m.welcomeSsoBusy : m.welcomeSsoButton}</span>
+              </button>
+              {ssoAttempt !== undefined && <p className="auth-progress" role="status">{m.welcomeSsoProgress}</p>}
+              {ssoAttempt !== undefined
+                ? <button id="sso-cancel" className="secondary" type="button" onClick={() => { void cancelSso() }}>
+                  {m.cancel}
+                </button>
+                : null}
+            </form>
+            : <form id="password-form" className="auth-form" noValidate onSubmit={(event) => { void submit(event) }} aria-busy={busy}>
+              <div className="form-field">
+                <label htmlFor="account-input">{m.welcomeAccountLabel}</label>
+                <input ref={usernameInput} id="account-input" name="account" type="text" autoComplete="username"
+                  autoCapitalize="off" spellCheck={false} required disabled={busy}
+                  placeholder={m.welcomeAccountPlaceholder} value={username} onChange={(event) => {
+                    setUsername(event.target.value)
+                    setError('')
+                  }} />
+              </div>
+              <div className="form-field">
+                <label htmlFor="password-input">{m.welcomePasswordLabel}</label>
+                <input ref={passwordInput} id="password-input" name="password" type="password" autoComplete="current-password"
+                  required disabled={busy} aria-describedby="form-feedback" aria-invalid={error !== ''}
+                  placeholder={m.welcomePasswordPlaceholder} value={password} onChange={(event) => {
+                    setPassword(event.target.value)
+                    setError('')
+                  }} />
+              </div>
+              <p id="form-feedback" className="form-feedback" role="alert" hidden={errorText === ''}>{errorText}</p>
+              <button id="login-button" className="primary" type="submit" disabled={busy}>
+                {busy ? <StateDot state="ongoing" size={16} className="welcome-loading" /> : null}
+                <span>{busy ? m.welcomeSigningIn : m.welcomeSignIn}</span>
+              </button>
+            </form>}
+        </div>
+        <p className="auth-foot">{m.welcomeInternalAccounts}</p>
+      </section>
     </main>
   </>
 }

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { packIco, TRAY_ICON_PATHS, TRAY_ICON_SIZES, unpackIco, type IcoEntry } from '../scripts/render-tray-icon.ts'
+import { renderTrayIconEntries, packIco, TRAY_ICON_PATHS, TRAY_ICON_SIZES, unpackIco, type IcoEntry } from '../scripts/render-tray-icon.ts'
 
 /** Smallest valid-looking PNG stream: signature plus an IHDR chunk declaring the given edge. */
 function pngStub(width: number, height = width): Buffer {
@@ -40,4 +40,12 @@ describe('tray icon packaging', () => {
     expect(entries.map(entry => entry.size)).toEqual([...TRAY_ICON_SIZES])
     for (const entry of entries) expect(entry.png.length).toBeGreaterThan(100)
   })
+})
+
+
+it('renders the approved 512-unit application source without whale-specific transforms', async () => {
+  const entries = await renderTrayIconEntries(readFileSync(TRAY_ICON_PATHS.source), [16, 64])
+  expect(entries.map(entry => entry.size)).toEqual([16, 64])
+  expect(unpackIco(packIco(entries)).map(entry => entry.size)).toEqual([16, 64])
+  await expect(renderTrayIconEntries(Buffer.from('<svg viewBox="0 0 1024 1024"/>'))).rejects.toThrow('512-unit viewBox')
 })

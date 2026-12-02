@@ -2,23 +2,28 @@
 
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { app, BrowserWindow, ipcMain, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, ipcMain, screen, nativeTheme, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent } from 'electron'
 import type { DesktopLocale } from './locale.ts'
 import { WELCOME_IPC, type WelcomeHostOperations, type WelcomeSsoOperations } from './welcome-api.ts'
 
 /**
- * Resolve the fixed-size welcome window's native material and controls.
+ * Resolve the screen-bounded welcome window's native material and controls.
  * @param platform - operating system hosting Electron.
  * @param locale - shell-owned localized copy.
+ * @param workArea - Available display dimensions used to bound the window.
  * @returns sandboxed window options with a locale-only preload.
  */
-export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopLocale): BrowserWindowConstructorOptions {
+export function welcomeWindowOptions(
+  platform: NodeJS.Platform, locale: DesktopLocale, workArea = { width: 960, height: 640 },
+): BrowserWindowConstructorOptions {
   return {
-    width: 600,
-    height: 700,
+    width: Math.min(960, workArea.width),
+    height: Math.min(640, workArea.height),
+    minWidth: Math.min(640, workArea.width),
+    minHeight: Math.min(560, workArea.height),
     useContentSize: true,
     center: true,
-    resizable: false,
+    resizable: true,
     maximizable: false,
     fullscreenable: false,
     show: false,
@@ -32,7 +37,7 @@ export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopL
     } as const : {}),
     ...(platform === 'win32' ? {
       titleBarStyle: 'hidden',
-      titleBarOverlay: { color: '#00000000', symbolColor: '#0F1115', height: 42 },
+      titleBarOverlay: { color: '#00000000', symbolColor: nativeTheme.shouldUseDarkColors ? '#F2F5F7' : '#0F1115', height: 42 },
       backgroundMaterial: 'acrylic',
     } as const : {}),
     webPreferences: {
@@ -61,14 +66,21 @@ export async function openWelcomeWindow(
   operations: WelcomeHostOperations,
   sso: WelcomeSsoOperations,
 ): Promise<BrowserWindow> {
-  const options = welcomeWindowOptions(process.platform, locale)
+  const options = welcomeWindowOptions(process.platform, locale, screen.getPrimaryDisplay().workAreaSize)
   const window = new BrowserWindow(options)
+  const syncOverlay = (): void => {
+    if (process.platform === 'win32' && !window.isDestroyed()) {
+      window.setTitleBarOverlay({ color: '#00000000', symbolColor: nativeTheme.shouldUseDarkColors ? '#F2F5F7' : '#0F1115', height: 42 })
+    }
+  }
+  nativeTheme.on('updated', syncOverlay)
   disposeActiveHandlers?.()
   let active = true
   const disposeHandlers = (): void => {
     if (!active) return
     active = false
     stopSso()
+    nativeTheme.off('updated', syncOverlay)
     for (const channel of [
       WELCOME_IPC.analyticsEnabled, WELCOME_IPC.analytics, WELCOME_IPC.takeNotice, WELCOME_IPC.signIn,
       WELCOME_IPC.startSso, WELCOME_IPC.cancelSso,

@@ -2,6 +2,7 @@ Shanqiao AI Platform
 Shanqiao AI Platform
 Account and password
 Company single sign-on
-Sign in with the company unified identity to open your workspace
-The system browser opens the company authentication page, then returns to this window.
+Bring company knowledge
+to every part of your work.
+Company accounts only
 Sign in
