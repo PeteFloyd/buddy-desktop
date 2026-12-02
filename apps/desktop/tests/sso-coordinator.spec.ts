@@ -476,3 +476,15 @@ it('keeps cancelled and successful retries on distinct traces and ignores a canc
   expect(events.filter(event => event.traceId === firstTrace)).not.toContainEqual(expect.objectContaining({ stage: 'backend_complete', status: 'succeeded' }))
   expect(events.filter(event => event.traceId === secondTrace)).toContainEqual(expect.objectContaining({ stage: 'account_session', status: 'succeeded' }))
 })
+
+it('does not erase ambiguous provider errors before direct callback validation', async () => {
+  const port = await freePort(), h = harness(port)
+  const coordinator = createSsoCoordinator({ ...h.deps, exchangeMode: 'desktop-direct' })
+  running.push(() => coordinator.dispose()); h.attempts.push(attempt('direct-state'))
+  await coordinator.begin()
+  expect(await callback(port, 'code=valid-looking&state=direct-state&error=access_denied')).toBe(400)
+  expect(await callback(port, 'state=direct-state&error=denied&error=again')).toBe(400)
+  expect(h.completed).toHaveLength(0)
+  expect(await callback(port, 'code=valid-looking&state=direct-state')).toBe(200)
+  await vi.waitFor(() => expect(h.results).toHaveLength(1))
+})

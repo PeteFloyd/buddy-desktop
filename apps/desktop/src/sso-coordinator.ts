@@ -180,7 +180,10 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
       }
       record(operation, { stage: 'callback_received', status: 'started' })
       const parsed = parseSsoCallback(target.searchParams.toString())
-      if (parsed === undefined || parsed.state !== state) {
+      const errors = target.searchParams.getAll('error')
+      const ambiguousError = deps.exchangeMode === 'desktop-direct'
+        && (errors.length > 1 || (errors.length === 1 && target.searchParams.has('code')))
+      if (parsed === undefined || parsed.state !== state || ambiguousError) {
         record(operation, { stage: 'callback_validated', status: 'failed', errorCode: 'callback_invalid' })
         res.writeHead(400).end('invalid callback')
         return
