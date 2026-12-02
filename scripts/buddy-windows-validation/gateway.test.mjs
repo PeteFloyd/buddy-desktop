@@ -147,6 +147,8 @@ test('original gateway and controlled external protocols (not Electron acceptanc
     const started = await request('/api/auth/sso/start', { body: {} });
     assert.equal(started.status, 200);
     const attempt = started.body;
+    assert.equal(control.snapshot().events.entry, 1, 'SSO must consult the CooHub first redirect');
+    assert.notEqual(new URL(attempt.authorizeUrl).searchParams.get('state'), 'entry-fixed-state');
     const page = await fetch(attempt.authorizeUrl, { signal: AbortSignal.timeout(5_000) });
     assert.equal(page.status, 200);
     const callback = redirectFromHtml(await page.text());

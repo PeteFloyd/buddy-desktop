@@ -125,7 +125,7 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
   let store;
   let gateway;
   let upstream;
-  const events = { authorize: 0, token: 0, userInfo: 0, hqSearch: 0, hqRead: 0 };
+  const events = { entry: 0, authorize: 0, token: 0, userInfo: 0, hqSearch: 0, hqRead: 0 };
   const model = createModelController({ record, redact, model: MODEL });
   let users;
   const policyDocuments = structuredClone(POLICY_DOCUMENTS);
@@ -146,6 +146,15 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
   }
   async function handleUpstream(req, res) {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (url.pathname === '/coohub-entry' && req.method === 'GET') {
+      const authorize = new URL('/idp/oauth2/authorize', `http://${req.headers.host}`);
+      authorize.search = new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: CALLBACK, state: 'entry-fixed-state' }).toString();
+      events.entry++;
+      record('coohub-entry', { gatewayRead: true, mode: idpMode });
+      res.writeHead(302, { location: authorize.href });
+      res.end();
+      return;
+    }
     if (url.pathname === '/idp/oauth2/authorize' && req.method === 'GET') {
       const state = url.searchParams.get('state');
       if (url.searchParams.get('client_id') !== clientId || url.searchParams.get('response_type') !== 'code'
@@ -260,6 +269,7 @@ export async function startGateway({ root = process.env.VALIDATION_ROOT, evidenc
     const env = {
       UPSTREAM_BASE_URL: `${upstreamOrigin}/v1`, UPSTREAM_API_KEY: upstreamKey,
       SSO_CLIENT_ID: clientId, SSO_CLIENT_SECRET: clientSecret, SSO_REDIRECT_URI: CALLBACK,
+      SSO_ENTRY_URL: `${upstreamOrigin}/coohub-entry`,
       SSO_AUTHORIZE_URL: `${upstreamOrigin}/idp/oauth2/authorize`, SSO_TOKEN_URL: `${upstreamOrigin}/idp/oauth2/getToken`,
       SSO_USERINFO_URL: `${upstreamOrigin}/idp/oauth2/getUserInfo`, POLICY_HQ_BASE_URL: upstreamOrigin, POLICY_KB_ID: KB,
     };
