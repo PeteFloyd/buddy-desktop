@@ -98,10 +98,13 @@ test('internal installation requires explicit source and kit identities and cann
   const result = validateInputs(input)
   assert.equal(result.installationMode, 'installer_internal')
   assert.equal(result.sourceSha, input.source_sha)
+  assert.equal(validateInputs({ ...input, validation_scope: 'diagnose' }).validationScope, 'diagnose')
   for (const change of [{ source_sha: undefined }, { source_sha: ['a'.repeat(40)] }, { manifest_sha256: null },
     { sso_mode: 'server_delegated' }, { installation_mode: 'companion' }, { installation_mode: null }]) {
     assert.throws(() => validateInputs({ ...input, ...change }), /Internal installer|Kit identities|installation_mode/)
   }
+  assert.throws(() => validateInputs({ gateway_bundle: validBundle, validation_scope: 'diagnose' }), /Diagnostic scope/)
+  assert.throws(() => validateInputs({ ...input, validation_scope: 'automatic' }), /validation_scope/)
 })
 
 test('rejects noncanonical base64, invalid gzip and oversized compressed input', () => {

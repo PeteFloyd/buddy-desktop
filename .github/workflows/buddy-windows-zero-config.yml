@@ -39,6 +39,13 @@ on:
         default: installer_internal
         options:
           - installer_internal
+      validation_scope:
+        description: 'Full acceptance, or a short synthetic installer diagnostic with instrumented helpers'
+        type: choice
+        default: full
+        options:
+          - full
+          - diagnose
 
 permissions:
   contents: read
@@ -104,6 +111,7 @@ jobs:
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
       SSO_MODE: desktop_direct_demo
       INSTALLATION_MODE: installer_internal
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -127,8 +135,13 @@ jobs:
           name: buddy-synthetic-internal-${{ github.run_id }}
           path: ${{ env.VALIDATION_ROOT }}/artifact
       - name: Install the actual synthetic single EXE and run the existing business scenarios
+        if: inputs.validation_scope != 'diagnose'
         timeout-minutes: 52
         run: pwsh -NoProfile -STA -File ./scripts/buddy-windows-validation/run.ps1
+      - name: Diagnose the instrumented synthetic installer without replaying business scenarios
+        if: inputs.validation_scope == 'diagnose'
+        timeout-minutes: 15
+        run: pwsh -NoProfile -STA -File ./scripts/buddy-windows-validation/diagnose-installer.ps1
       - name: Upload only sanitized Windows evidence
         if: always()
         uses: actions/upload-artifact@v4

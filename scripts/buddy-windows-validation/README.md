@@ -28,4 +28,8 @@ Windows 的 internal 模式从无 `sso-client.env`、无产品 EXE 开始，实�
 
 原生扩展同时实际取消首次向导，确认不创建配置；业务场景后在有效旧配置加合成注释和显式额外读取权限，用同 EXE 覆盖安装确认字节、账号/索引数据保留且 ACL 收紧。持有配置独占句柄时静默安装须退出 2、不覆盖旧字节，释放后可以重试。此失败场景只证明静默失败，不宣称已验 GUI 错误完成页；覆盖仍明确为同版本，真实跨版本/手动打开由现独立 lifecycle 流程或负责人亲验。UIA 完成页控件无法观察时整个场景失败，不降级静默安装冒充立即启动。
 
+安装配置与用户资料使用不同的生命周期判据：`sso-client.env` 属 Electron AppData 登录配置，覆盖升级必须逐字节保留；原卸载契约会删除本产品 AppData，所以卸载后明确要求它已删除。`SHANQIAO_HOME` 内账号、会话、知识库索引和原始资料继续保留原快照检查。首跑 46835786501 的 167 项覆盖保留全部通过、卸载仅该 env 缺失；旧统一快照错误地要求卸载也保留它，此处纠正分类并保留首跑结果，不减少真实用户资料校验。
+
+定位安装器错误可派发同工作流 `validation_scope=diagnose`（默认仍 `full`）。诊断复制并验证原 kit，只在三个 helper 增加阶段标记，另记诊断 manifest；原 app payload/source/manifest 保持可追溯，诊断成品绝不作为完整验收。Windows 仅执行新装、有效旧配置正常覆盖、锁占失败、释放后的覆盖，阶段日志按固定枚举和带符号 32 位原因码白名单生成 JSON，raw 日志/路径/异常原文不上传；不重跑 Electron、IdP、模型或个人资料下载。修复后完整模式继续使用未经插桩的 kit 和原 22 场景。
+
 本地可运行 `node --test scripts/buddy-windows-validation/input.test.mjs scripts/buddy-windows-validation/synthetic-sso.test.mjs scripts/buddy-windows-validation/sso-log.test.mjs`，缺配置、坏来源/成品与严格模型负例均应被拒绝。`prepare-synthetic.mjs --event <GitHub-event-json> --kit <real-kit> --public <one-public-exe-directory> --output <new-private-directory> --sevenZip <full-7z>` 可在 Linux 复现合成重放；事件 `inputs` 使用上述值。实际 Windows 和完整产品仅以对应新 Run 的 artifact 为准，#20 的小合成 app kit 只可作重编编排冒烟。

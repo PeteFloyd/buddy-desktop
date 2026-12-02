@@ -28,6 +28,10 @@ test('synthetic artifact verification binds source, manifest, public EXE, config
     const metadata = { format: 1, syntheticOnly: true, source: input.source_sha, manifestSha256: input.manifest_sha256,
       publicInstallerSha256: input.expected_sha256, configurationSha256: digest(syntheticContents()), installerSha256: digest(bytes), appPayloadSha256: 'd'.repeat(64) }
     assert.equal((await verifySyntheticInstaller(installer, metadata, input)).syntheticOnly, true)
+    const diagnostic = { ...metadata, validationScope: 'diagnose', diagnosticManifestSha256: 'e'.repeat(64) }
+    await assert.rejects(verifySyntheticInstaller(installer, diagnostic, input), /scope differs/)
+    await assert.rejects(verifySyntheticInstaller(installer, metadata, { ...input, validation_scope: 'diagnose' }), /scope differs/)
+    assert.equal((await verifySyntheticInstaller(installer, diagnostic, { ...input, validation_scope: 'diagnose' })).validationScope, 'diagnose')
     for (const changed of [{ syntheticOnly: false }, { source: 'e'.repeat(40) }, { manifestSha256: 'e'.repeat(64) },
       { publicInstallerSha256: 'e'.repeat(64) }, { configurationSha256: 'e'.repeat(64) }, { appPayloadSha256: '' }, { installerSha256: 'e'.repeat(64) }]) {
       await assert.rejects(verifySyntheticInstaller(installer, { ...metadata, ...changed }, input))

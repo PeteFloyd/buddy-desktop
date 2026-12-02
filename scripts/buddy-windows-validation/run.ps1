@@ -29,6 +29,7 @@ $processes = [Collections.Generic.List[object]]::new()
 $legacyFiles = [Collections.Generic.List[string]]::new()
 $legacySnapshot = @()
 $preserveSnapshot = @()
+$configurationSnapshot = @()
 $installedIntegration = $null
 $installer = $null
 $firstVersion = $null
@@ -433,7 +434,10 @@ public static class ValidationKnownFolders {
                 $acl = Get-Acl -LiteralPath $ssoConfig
                 $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'), 'Read', 'Allow'))
                 Set-Acl -LiteralPath $ssoConfig -AclObject $acl
-                $files.Add($ssoConfig)
+                # AppData credentials survive overwrite, while normal uninstall removes
+                # that application-owned directory. SHANQIAO_HOME remains durable data.
+                $script:configurationSnapshot = @(Snapshot-Files @($ssoConfig))
+                Write-Evidence 'configuration-before-overwrite.json' $configurationSnapshot
             }
             $manifest = Join-Path $root 'preserve-files.json'
             if (Test-Path -LiteralPath $manifest) {
@@ -459,8 +463,11 @@ public static class ValidationKnownFolders {
                     $locked = [IO.File]::Open($ssoConfig, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
                     try { Invoke-BoundedProcess 'locked-config-install' $installer @() 480 ('/S /D=' + $install) @(2) }
                     finally { $locked.Dispose() }
+                    # Prove this fixture released its exclusive handle before the repair attempt.
+                    $reopened = [IO.File]::Open($ssoConfig, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+                    $reopened.Dispose()
                     if ((Get-FileHash -LiteralPath $ssoConfig).Hash -ne $before) { throw 'Failed installation overwrote existing configuration bytes.' }
-                    Write-Evidence 'locked-config-install.json' @{ scope = 'Silent installation failure; no GUI failure-page claim'; expected_exit_code = 2; configuration_unchanged = $true; immediate_launch = $false }
+                    Write-Evidence 'locked-config-install.json' @{ scope = 'Silent installation failure; no GUI failure-page claim'; expected_exit_code = 2; configuration_unchanged = $true; exclusive_reopen_after_dispose = $true; immediate_launch = $false }
                 }
             }
             Invoke-Stage 'same-version-overwrite-not-cross-version-upgrade' {
@@ -480,7 +487,10 @@ public static class ValidationKnownFolders {
                     Write-Evidence 'single-exe-overwrite-config.json' ($aclCheck | ConvertFrom-Json)
                 }
             }
-            Invoke-Stage 'data-after-overwrite' { Assert-Snapshot 'preserved-after-overwrite' $preserveSnapshot }
+            Invoke-Stage 'data-after-overwrite' {
+                Assert-Snapshot 'preserved-after-overwrite' $preserveSnapshot
+                if ($internalInstaller) { Assert-Snapshot 'configuration-after-overwrite' $configurationSnapshot }
+            }
         }
         if ($installAttempted) {
             Invoke-Stage 'uninstall' {
@@ -503,6 +513,12 @@ public static class ValidationKnownFolders {
             }
         }
         Invoke-Stage 'data-after-uninstall' { Assert-Snapshot 'preserved-after-uninstall' $preserveSnapshot }
+        if ($internalInstaller) {
+            Invoke-Stage 'single-exe-configuration-removed-with-application-data' {
+                if (Test-Path -LiteralPath $ssoConfig) { throw 'Uninstall left the application-owned SSO configuration behind.' }
+                Write-Evidence 'configuration-after-uninstall.json' @{ scope = 'Application-owned AppData credentials are removed; SHANQIAO_HOME, accounts and knowledge data have separate preservation checks'; configuration_removed = $true }
+            }
+        }
         Invoke-Stage 'legacy-isolation-after-uninstall' { Assert-Snapshot 'legacy-after-uninstall' $legacySnapshot }
     }
     Invoke-Stage 'final-process-cleanup' { Stop-ProductProcesses }

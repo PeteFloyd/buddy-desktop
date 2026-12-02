@@ -37,10 +37,14 @@ export async function verifySyntheticInstaller(installer, metadata, input) {
   assert.equal(metadata.source, input.source_sha, 'Synthetic installer source differs from dispatch')
   assert.equal(metadata.manifestSha256, input.manifest_sha256, 'Synthetic installer manifest differs from dispatch')
   assert.equal(metadata.publicInstallerSha256, input.expected_sha256, 'Public installer differs from dispatch')
+  assert.equal(metadata.validationScope ?? 'full', input.validation_scope ?? 'full', 'Synthetic validation scope differs from dispatch')
+  if ((input.validation_scope ?? 'full') === 'diagnose') assert.match(metadata.diagnosticManifestSha256 ?? '', /^[a-f0-9]{64}$/, 'Diagnostic overlay identity is missing')
+  else assert.equal(metadata.diagnosticManifestSha256, undefined, 'A diagnostic installer cannot satisfy full acceptance')
   assert.equal(metadata.configurationSha256, digest(syntheticContents()), 'Synthetic payload does not use the public test configuration')
   assert.match(metadata.appPayloadSha256, /^[a-f0-9]{64}$/, 'Missing application payload identity')
   assert.match(metadata.installerSha256, /^[a-f0-9]{64}$/, 'Missing synthetic installer identity')
   assert.equal(await fileDigest(installer), metadata.installerSha256, 'Synthetic installer bytes differ from prepared identity')
   return { source: metadata.source, manifestSha256: metadata.manifestSha256, installerSha256: metadata.installerSha256,
-    publicInstallerSha256: metadata.publicInstallerSha256, appPayloadSha256: metadata.appPayloadSha256, syntheticOnly: true }
+    publicInstallerSha256: metadata.publicInstallerSha256, appPayloadSha256: metadata.appPayloadSha256, syntheticOnly: true,
+    validationScope: metadata.validationScope ?? 'full', ...(metadata.diagnosticManifestSha256 ? { diagnosticManifestSha256: metadata.diagnosticManifestSha256 } : {}) }
 }

@@ -115,7 +115,7 @@ export function inspectGatewayBundle(base64) {
  */
 export function validateInputs(inputs) {
   demand(inputs !== null && typeof inputs === 'object' && !Array.isArray(inputs), 'Dispatch inputs must be an object')
-  demand(Object.keys(inputs).every(key => ['run_id', 'expected_sha256', 'gateway_bundle', 'gateway_bundle_cont', 'sso_mode', 'installation_mode', 'source_sha', 'manifest_sha256'].includes(key)), 'Unknown dispatch input')
+  demand(Object.keys(inputs).every(key => ['run_id', 'expected_sha256', 'gateway_bundle', 'gateway_bundle_cont', 'sso_mode', 'installation_mode', 'source_sha', 'manifest_sha256', 'validation_scope'].includes(key)), 'Unknown dispatch input')
   const runId = inputs.run_id === undefined ? DEFAULT_RUN_ID : inputs.run_id
   const expectedSha256 = inputs.expected_sha256 === undefined ? DEFAULT_SHA256 : inputs.expected_sha256
   demand(typeof runId === 'string' && /^[1-9][0-9]{0,19}$/.test(runId), 'run_id must be a positive decimal string')
@@ -133,7 +133,10 @@ export function validateInputs(inputs) {
     demand(ssoMode === 'desktop_direct_demo' && typeof inputs.source_sha === 'string' && /^[a-f0-9]{40}$/.test(inputs.source_sha)
       && typeof inputs.manifest_sha256 === 'string' && /^[a-f0-9]{64}$/.test(inputs.manifest_sha256), 'Internal installer requires direct mode, exact source_sha and manifest_sha256')
   } else demand(inputs.source_sha === undefined && inputs.manifest_sha256 === undefined, 'Kit identities are only accepted in installer_internal mode')
-  return { runId, expectedSha256: expectedSha256.toLowerCase(), ssoMode, installationMode, sourceSha: inputs.source_sha, manifestSha256: inputs.manifest_sha256, bundle: inspectGatewayBundle(first + continuation) }
+  const validationScope = inputs.validation_scope === undefined ? 'full' : inputs.validation_scope
+  demand(['full', 'diagnose'].includes(validationScope), 'validation_scope must select full or diagnose')
+  demand(validationScope !== 'diagnose' || installationMode === 'installer_internal', 'Diagnostic scope requires the synthetic internal installer')
+  return { runId, expectedSha256: expectedSha256.toLowerCase(), ssoMode, installationMode, validationScope, sourceSha: inputs.source_sha, manifestSha256: inputs.manifest_sha256, bundle: inspectGatewayBundle(first + continuation) }
 }
 
 /** Check a GitHub dispatch JSON body ({ref, inputs}) or a bare inputs object.
@@ -182,6 +185,7 @@ function summary(result) {
   return { run_id: result.runId, expected_sha256: result.expectedSha256, gateway_bundle_sha256: result.bundle.sha256,
     sso_mode: result.ssoMode,
     installation_mode: result.installationMode, source_sha: result.sourceSha, manifest_sha256: result.manifestSha256,
+    validation_scope: result.validationScope,
     gateway_compressed_bytes: result.bundle.compressedBytes, gateway_tar_bytes: result.bundle.tar.length,
     gateway_files: result.bundle.fileCount, gateway_entries: result.bundle.entries.length, source_format: 'restricted-ustar', windows_execution: 'pending' }
 }
