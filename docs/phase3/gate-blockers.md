@@ -1,28 +1,11 @@
-# Phase 3 门禁阻塞现场（OMP 施工）
+# Phase 3 门禁说明（OMP 施工）
 
-记录时间：2026-12-03。分支 `work/phase3-home-plugins-sso`。
+分支 `work/phase3-home-plugins-sso`。以下两条在干净 HEAD（`76842150d2`）同样失败，
+属于基线既有问题，**非本期引入**；本期新增/改动的包（`ui-brand-shanqiao`、
+`skill-plaza`、`knowledge-local`、`ui-conversation`、`ui-tool/local-citation-row`）
+零新增违规。指挥官已确认严禁越界修改下面两个文件。
 
-## 1. 需要扩大白名单：`packages/experimental/liveshare/src/endpoint-classification.ts`
-
-**现象**（`tsc -b tsconfig.client.json`，回退该文件后复现）：
-
-```
-packages/experimental/liveshare/src/client/endpoint-classification.ts(26,27): error TS1360:
-  缺少 "skillPlaza/listSkills"、"skillPlaza/setSkillEnabled"、
-  "knowledgeLocal/addDocumentByPath"、"knowledgeLocal/addDocumentUpload" 及其余 4 个
-packages/experimental/liveshare/src/client/endpoint-classification.ts(38,50): error TS2344:
-  Type '"skillPlaza/listSkills"' is not assignable to type 'never'.
-```
-
-**原因**：该文件是「生成式 Remote 端点必须逐条分类」的编译期完备性门禁。`#26`/`#27` 新增 8 个
-Remote 端点，必须在表中登记分类，否则客户端聚合编译失败。该文件不在本期白名单内。
-
-**待指挥官裁决的最小补丁**：`docs/phase3/endpoint-classification.pending.patch`（8 行，
-全部 `owner-only`：个人知识库与技能启停都属于该员工本人，共享查看者不得读取）。
-应用方式 `git apply docs/phase3/endpoint-classification.pending.patch`。
-已实测：应用后 `tsc -b tsconfig.client.json` 退出 0。
-
-## 2. `verify-client-ui-i18n` 失败（基线既有，非本期引入）
+## 1. `verify-client-ui-i18n`（基线）
 
 ```
 packages/client/ui-tool/.../local-citation-row.tsx:136  "第 页" / "第 – 页"
@@ -30,18 +13,19 @@ packages/client/ui-tool/.../policy-citation-row.tsx:116/125/128  "无法打开�
 packages/client/ui-tool/.../policy-citation-row.tsx:160  "页码未提供" / "第 页"
 ```
 
-`policy-citation-row.tsx` 不在白名单（仅 `local-citation-row.tsx` 可改），且干净 HEAD 同样失败。
-`local-citation-row.tsx` 的 `pageLabel` 属二期遗留；本期只新增 `.xlsx` 映射，未新增文案。
+`policy-citation-row.tsx` 不在白名单。`local-citation-row.tsx` 的 `pageLabel`
+是二期遗留文案；本期只新增 `.xlsx` 派生路径到原文的映射，未新增文案。
 
-## 3. `verify-client-packages` 失败（基线既有）
+## 2. `verify-client-packages`（基线）
 
 ```
-packages/client/ui-settings-account/package.json: declares an unused ./assets/* export
+packages/client/ui-settings-account/package.json:
+  @deepseek-ai/dsh-client-ui-settings-account declares an unused ./assets/* export
 ```
 
-该包不在白名单；干净 HEAD（`git stash -u` 后）同样失败。
+该包不在白名单；干净 HEAD 复现。
 
-## 4. `tsc -b tsconfig.host.json` 整仓聚合
+## 3. 已解除：`packages/experimental/liveshare/src/endpoint-classification.ts`
 
-默认堆（4 GiB）在 165 s 处 OOM（`FATAL ERROR: Ineffective mark-compacts near heap limit`），
-与本期改动无关；已用 `NODE_OPTIONS=--max-old-space-size=8192` 重跑。
+指挥官批准扩白名单后已登记 `#26`/`#27` 的 8 个 Remote 端点（全部 `owner-only`），
+`tsc -b tsconfig.client.json` 退出 0；临时补丁文件已删除。
