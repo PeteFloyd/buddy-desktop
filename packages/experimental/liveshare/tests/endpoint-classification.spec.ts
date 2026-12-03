@@ -45,3 +45,16 @@ it('keeps desktop direct sign-in endpoints unavailable to share viewers', () => 
   expect(VIEWER_ENDPOINT_CLASSES['buddyAccount/startDesktopSso']).toBe('owner-only')
   expect(VIEWER_ENDPOINT_CLASSES['buddyAccount/completeDesktopSso']).toBe('owner-only')
 })
+
+it('keeps Shanqiao’s personal surfaces owner-only', () => {
+  // An employee's own libraries and built-in skill switches are never a share
+  // viewer's to read, whatever the viewer holds.
+  for (const endpoint of [
+    'knowledgeLocal/getSnapshot', 'knowledgeLocal/createLibrary',
+    'knowledgeLocal/deleteLibrary', 'knowledgeLocal/deleteDocument',
+    'knowledgeLocal/addDocumentByPath', 'knowledgeLocal/addDocumentUpload',
+    'skillPlaza/listSkills', 'skillPlaza/setSkillEnabled',
+  ]) {
+    expect(VIEWER_ENDPOINT_CLASSES[endpoint as keyof typeof VIEWER_ENDPOINT_CLASSES]).toBe('owner-only')
+  }
+})
