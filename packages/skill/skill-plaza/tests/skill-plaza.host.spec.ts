@@ -238,6 +238,13 @@ describe('Skill Plaza Host', () => {
   })
 })
 
+/** The mounted plaza service; the test owns the plugin, so it is always present. */
+function plazaOf(ctx: Context): SkillPlazaService {
+  const plaza = ctx.get('skillPlaza')
+  if (plaza === undefined) throw new Error('skill plaza is not mounted')
+  return plaza
+}
+
 describe('review fixes (#F13)', () => {
   it('closes its preferences domain so a disable and re-enable works', async () => {
     const root = await mkdtemp(join(tmpdir(), 'skill-plaza-domain-'))
@@ -254,7 +261,7 @@ describe('review fixes (#F13)', () => {
     const first = await ctx.plugin(SkillPlazaService, join(import.meta.dirname, '../assets')).await()
     account.signIn('employee-a')
     await new Promise(resolve => setTimeout(resolve, 20))
-    expect(await ctx.get('skillPlaza').setSkillEnabled('meeting-notes', false))
+    expect(await plazaOf(ctx).setSkillEnabled('meeting-notes', false))
       .toMatchObject({ ok: true, item: { enabled: false } })
     await first.dispose()
 
@@ -263,7 +270,7 @@ describe('review fixes (#F13)', () => {
     const second = await ctx.plugin(SkillPlazaService, join(import.meta.dirname, '../assets')).await()
     account.signIn('employee-a')
     await new Promise(resolve => setTimeout(resolve, 20))
-    const catalog = await ctx.get('skillPlaza').listSkills()
+    const catalog = await plazaOf(ctx).listSkills()
     expect(catalog.items.find(item => item.id === 'meeting-notes')?.enabled).toBe(false)
     await second.dispose()
   })
