@@ -20,6 +20,11 @@ import ExcelJS from 'exceljs'
 import KnowledgeLocal, {
   FIRST_USE_TOOL, SERVER_NAME, accountKey, accountLayout, docTypeOf, extractWorkbook, safeFileName,
 } from '../src/index.ts'
+import { accountPaths, knowledgeServerEntry as serverEntryOf } from '../src/index.ts'
+
+/** Both helpers take a partial profile config, which is the point of F1. */
+const accountPathsFor = accountPaths
+const knowledgeServerEntryFor = serverEntryOf
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -77,7 +82,13 @@ interface Bench {
   settle(check: () => Promise<boolean>): Promise<void>
 }
 
-async function bench(options: { realServer?: boolean; holdMount?: boolean; installServer?: boolean } = {}): Promise<Bench> {
+async function bench(options: {
+  realServer?: boolean
+  holdMount?: boolean
+  installServer?: boolean
+  refuseDelete?: boolean
+  packageRoot?: string
+} = {}): Promise<Bench> {
   const home = await mkdtemp(join(tmpdir(), 'knowledge-local-'))
   cleanups.push(async () => { await rm(home, { recursive: true, force: true }) })
   process.env.DSH_HOME = join(home, 'home')
@@ -101,16 +112,22 @@ async function bench(options: { realServer?: boolean; holdMount?: boolean; insta
       output: { schema: { type: 'object', properties: { filePath: { type: 'string' } }, additionalProperties: false }, render: () => [] },
       execute: async (args: unknown) => {
         calls.push({ name, args: args as Record<string, unknown> })
+        // The pinned server rejects a delete while another write owns its lock.
+        if (name === 'delete_file' && options.refuseDelete === true) {
+          throw new Error('Another write operation is already running')
+        }
         return { filePath: String((args as { filePath?: string }).filePath ?? '') }
       },
     }))
   }
   await ctx.plugin(KnowledgeLocal, {
-    documentsRoot: '', packageRoot: join(home, 'package'), databaseRoot: '', modelCache: join(home, 'models'),
+    documentsRoot: '', packageRoot: options.packageRoot ?? join(home, 'package'),
+    databaseRoot: '', modelCache: join(home, 'models'),
     nodeExecutable: process.execPath,
     extraEnv: {
       CALLS_DIR: join(home, 'calls'),
       ...(options.holdMount === true ? { BARRIER_DIR: join(home, 'barrier') } : {}),
+      ...(options.refuseDelete === true ? { REFUSE_DELETE: '1' } : {}),
     },
   })
   const service = ctx.get('knowledgeLocal') as KnowledgeLocal
@@ -370,4 +387,172 @@ describe('Personal Knowledge Base Host', () => {
     expect(prompt).toContain('技术工艺库')
     expect(prompt).toContain(join(layout.librariesRoot, created.library.id))
   })
+})
+
+describe('review fixes (#F1 #F5 #F11 #F12)', () => {
+  it('accepts the partial configuration the desktop profile passes', () => {
+    // The real profile row supplies only these two fields.
+    const partial = { documentsRoot: '', nodeExecutable: '/usr/bin/node' }
+    const paths = accountPathsFor(partial, 'employee-a')
+    expect(paths.packageRoot).toContain('knowledge-local')
+    expect(paths.entry.endsWith(join('node_modules', 'mcp-local-rag', 'dist', 'index.js'))).toBe(true)
+    // The server entry derived from it is usable too.
+    expect(knowledgeServerEntryFor(partial, paths).command).toBe('/usr/bin/node')
+  })
+
+  it('keeps a middle empty spreadsheet cell in its own column', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'xlsx-gap-'))
+    cleanups.push(async () => { await rm(dir, { recursive: true, force: true }) })
+    const path = join(dir, 'gap.xlsx')
+    const book = new ExcelJS.Workbook()
+    const sheet = book.addWorksheet('参数表')
+    sheet.addRow(['牌号', '电流', '电压'])
+    sheet.addRow(['Q345', null, 24])
+    await book.xlsx.writeFile(path)
+    const extraction = await extractWorkbook(await readFile(path))
+    expect(extraction.markdown).toContain('Q345\t\t24')
+  })
+
+  it('treats a case-only difference as the same file name', async () => {
+    const b = await bench()
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const created = await b.service.createLibrary({ name: '大小写库' })
+    if (!created.ok) throw new Error('missing library')
+    const first = await b.service.addDocumentUpload({
+      libraryId: created.library.id, fileName: 'Report.txt',
+      contentBase64: Buffer.from('first').toString('base64'),
+    })
+    expect(first.ok).toBe(true)
+    const second = await b.service.addDocumentUpload({
+      libraryId: created.library.id, fileName: 'report.txt',
+      contentBase64: Buffer.from('second').toString('base64'),
+    })
+    expect(second.ok).toBe(true)
+    if (!first.ok || !second.ok) throw new Error('both uploads must land')
+    // Distinct stored names and distinct bytes.
+    expect(second.document.fileName).not.toBe(first.document.fileName)
+    expect(await readFile(first.document.filePath, 'utf8')).toBe('first')
+    expect(await readFile(second.document.filePath, 'utf8')).toBe('second')
+  })
+})
+
+describe('review fixes (#F4 #F6 #F7 #F8 #F9 #F11 #F14)', () => {
+  it('retries pending documents inside the account write queue', async () => {
+    const b = await bench()
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const first = await b.service.createLibrary({ name: 'A库' })
+    if (!first.ok) throw new Error('missing library')
+    const added = await b.service.addDocumentUpload({
+      libraryId: first.library.id, fileName: 'note.md',
+      contentBase64: Buffer.from('# 说明\n待重试').toString('base64'),
+    })
+    if (!added.ok) throw new Error('document was not added')
+
+    // Queue a create behind the retry: both must land, in either order, with
+    // no record lost to a stale manifest snapshot.
+    const [retried, created] = await Promise.all([
+      b.ctx.tools.execute({
+        calls: [{ type: 'tool-call', id: 'first-use' as never, name: FIRST_USE_TOOL, arguments: '{}' }],
+        signal: new AbortController().signal,
+      }),
+      b.service.createLibrary({ name: 'B库' }),
+    ])
+    expect(retried.results[0]?.result?.isError).not.toBe(true)
+    expect(created).toMatchObject({ ok: true })
+    const names = (await b.service.getSnapshot()).libraries.map(library => library.name).sort()
+    expect(names).toEqual(['A库', 'B库'])
+  })
+
+  it('switches owners without waiting for the previous server to close', async () => {
+    const b = await bench()
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    await b.service.createLibrary({ name: 'A库' })
+    b.account.signIn('employee-b')
+    // B never inherits A's rows, and the switch does not wait on A's teardown.
+    await b.settle(async () => {
+      const snapshot = await b.service.getSnapshot()
+      return snapshot.signedIn && snapshot.libraries.length === 0
+    })
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).libraries.length === 1)
+    expect((await b.service.getSnapshot()).libraries[0]?.name).toBe('A库')
+  })
+
+  it('withdraws the library guidance with the account', async () => {
+    const b = await bench()
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    await b.service.createLibrary({ name: 'A机密工艺库' })
+    await b.settle(async () => {
+      const assembly = await b.ctx.systemPrompt.assemble({})
+      return assembly.sections.some(section => section.text.includes('A机密工艺库'))
+    })
+    b.account.signOut()
+    await b.settle(async () => {
+      const assembly = await b.ctx.systemPrompt.assemble({})
+      return !assembly.sections.some(section => section.text.includes('A机密工艺库'))
+    })
+  })
+
+  it('keeps the record and file when the index refuses a delete', async () => {
+    const b = await bench({ realServer: true, refuseDelete: true })
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const created = await b.service.createLibrary({ name: '拒删库' })
+    if (!created.ok) throw new Error('missing library')
+    const added = await b.service.addDocumentUpload({
+      libraryId: created.library.id, fileName: 'keep.md',
+      contentBase64: Buffer.from('# 保留').toString('base64'),
+    })
+    if (!added.ok) throw new Error('document was not added')
+    const removed = await b.service.deleteDocument(added.document.id)
+    expect(removed).toMatchObject({ ok: false, code: 'IO_ERROR' })
+    // Nothing was destroyed: the record and its original still exist.
+    expect((await b.service.getSnapshot()).documents).toHaveLength(1)
+    expect((await readFile(added.document.filePath, 'utf8')).length).toBeGreaterThan(0)
+  })
+})
+
+describe('review fixes (#F14)', () => {
+  it('runs one preparation for one shared install tree', async () => {
+    const tree = await mkdtemp(join(tmpdir(), 'knowledge-tree-'))
+    cleanups.push(async () => { await rm(tree, { recursive: true, force: true }) })
+    const runs = join(tree, 'runs.log')
+    const pnpm = join(tree, 'pnpm.mjs')
+    // A pnpm stand-in that records each install and creates the pinned entry.
+    const entryDir = join(tree, 'package', 'node_modules', 'mcp-local-rag', 'dist')
+    await mkdir(entryDir, { recursive: true })
+    await writeFile(pnpm, [
+      "import { appendFileSync, writeFileSync, mkdirSync } from 'node:fs'",
+      `appendFileSync(${JSON.stringify(runs)}, 'run\\n')`,
+      `mkdirSync(${JSON.stringify(entryDir)}, { recursive: true })`,
+      `writeFileSync(${JSON.stringify(join(entryDir, 'index.js'))}, '// fixture entry\\n')`,
+      `writeFileSync(${JSON.stringify(join(tree, 'package', 'node_modules', 'mcp-local-rag', 'package.json'))}, JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))`,
+      'await new Promise(resolve => setTimeout(resolve, 50))',
+    ].join('\n'))
+    process.env.DSH_DESKTOP_NODE_EXECUTABLE = process.execPath
+    process.env.DSH_DESKTOP_PNPM_ENTRY = pnpm
+
+    const b = await bench({ packageRoot: join(tree, 'package') })
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    // The shared tree is prepared once even when two first uses ask at once.
+    const [one, two] = await Promise.all([
+      b.ctx.tools.execute({
+        calls: [{ type: 'tool-call', id: 'first-a' as never, name: FIRST_USE_TOOL, arguments: '{}' }],
+        signal: new AbortController().signal,
+      }),
+      b.ctx.tools.execute({
+        calls: [{ type: 'tool-call', id: 'first-b' as never, name: FIRST_USE_TOOL, arguments: '{}' }],
+        signal: new AbortController().signal,
+      }),
+    ])
+    expect(one.results[0]?.result?.isError).not.toBe(true)
+    expect(two.results[0]?.result?.isError).not.toBe(true)
+    const log = await readFile(runs, 'utf8').catch(() => '')
+    expect(log.trim().split('\n').filter(Boolean)).toHaveLength(1)
+  }, 20_000)
 })

@@ -70,6 +70,14 @@ function answer(message) {
       const name = message.params?.name ?? ''
       const args = message.params?.arguments ?? {}
       record(name, args)
+      // The pinned server refuses a delete while another write owns its lock.
+      if (name === 'delete_file' && process.env.REFUSE_DELETE === '1') {
+        reply(message.id, {
+          content: [{ type: 'text', text: 'Another write operation is already running. Try again later.' }],
+          isError: true,
+        })
+        return
+      }
       reply(message.id, toolResult({ filePath: String(args.filePath ?? ''), chunkCount: 1 }))
       return
     }

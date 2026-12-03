@@ -1,5 +1,5 @@
 /** Personal Knowledge Base page: libraries, real local files, and index status. */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { ChangeEvent, ReactNode } from 'react'
 import { Button, Input, Modal, Pill, Toast } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
@@ -11,9 +11,12 @@ import type {
   KnowledgeDeleteResult, KnowledgeDocumentRecord, KnowledgeDocumentResult, KnowledgeDocType,
   KnowledgeLibraryRecord, KnowledgeLibraryResult, KnowledgeWorkspaceSnapshot,
 } from '../types.ts'
+import type { AccountKeySource } from './account-source.ts'
 
 /** What the mount hands the page; tests supply the same face directly. */
 export interface KnowledgePageInjected {
+  /** Account identity; a change clears the page and reloads it. */
+  readonly accounts: AccountKeySource
   readonly load: () => Promise<RemoteResult<KnowledgeWorkspaceSnapshot>>
   readonly createLibrary: (name: string, description: string) => Promise<RemoteResult<KnowledgeLibraryResult>>
   readonly deleteLibrary: (id: string) => Promise<RemoteResult<KnowledgeDeleteResult>>
@@ -27,6 +30,11 @@ export interface KnowledgePageInjected {
 export type KnowledgePageProps = PropsLocale<'knowledgeLocal'> & InjectFace<KnowledgePageInjected>
 
 const TYPES: readonly KnowledgeDocType[] = ['PDF', 'DOCX', 'XLSX', 'MD', 'TXT']
+
+/** Subscribe to the account identity so a change re-renders the page. */
+function useAccount(accounts: AccountKeySource): string {
+  return useSyncExternalStore(accounts.subscribe, () => accounts.getSnapshot().key)
+}
 
 function interpolate(text: string, values: Readonly<Record<string, string | number>>): string {
   return text.replace(/\{(\w+)\}/gu, (match, key: string) => String(values[key] ?? match))
@@ -65,7 +73,8 @@ function readBase64(file: File): Promise<string> {
  * @returns the full-page library manager.
  */
 export function KnowledgePage(props: KnowledgePageProps): ReactNode {
-  const { t } = props
+  const { t, accounts } = props
+  const account = useAccount(accounts)
   const [snapshot, setSnapshot] = useState<KnowledgeWorkspaceSnapshot | undefined>(undefined)
   const [failure, setFailure] = useState(false)
   const [libraryId, setLibraryId] = useState<string | undefined>(undefined)
@@ -83,17 +92,35 @@ export function KnowledgePage(props: KnowledgePageProps): ReactNode {
   const [toast, setToast] = useState<string | undefined>(undefined)
 
   const load = async (): Promise<void> => {
+    const accepted = accounts.getSnapshot().key
     setFailure(false)
     try {
       const result = await props.load()
+      // An answer for the previous account must not refill the page.
+      if (accounts.getSnapshot().key !== accepted) return
       if (result.ok) setSnapshot(result.value)
       else setFailure(true)
     } catch {
-      setFailure(true)
+      if (accounts.getSnapshot().key === accepted) setFailure(true)
     }
   }
 
-  useEffect(() => { void load() }, [])
+  // A new identity starts from scratch: no rows, filters, dialogs, or toast
+  // from the previous employee survive the switch.
+  useEffect(() => {
+    setSnapshot(undefined)
+    setFailure(false)
+    setLibraryId(undefined)
+    setQuery('')
+    setType('all')
+    setDetail(undefined)
+    setConfirm(undefined)
+    setCreateOpen(false)
+    setAddOpen(false)
+    setBusy(false)
+    setToast(undefined)
+    void load()
+  }, [account])
 
   const libraries = snapshot?.libraries ?? []
   const documents = snapshot?.documents ?? []
@@ -175,16 +202,39 @@ export function KnowledgePage(props: KnowledgePageProps): ReactNode {
       <div className={css.controls}>
         <div className={css.filters} role="group" aria-label={t('librariesHeading')}>
           <Pill active={libraryId === undefined} onClick={() => { setLibraryId(undefined) }}>{t('allLibraries')}</Pill>
-          {libraries.map(library => (
-            <Pill key={library.id} active={library.id === libraryId} onClick={() => { setLibraryId(library.id) }}>
-              {library.name}
-            </Pill>
-          ))}
-          <Button variant="outline" size="sm" disabled={!snapshot.signedIn} onClick={() => { setCreateOpen(true) }}>
-            {t('createLibrary')}
-          </Button>
         </div>
+        <Button variant="outline" size="sm" disabled={!snapshot.signedIn} onClick={() => { setCreateOpen(true) }}>
+          {t('createLibrary')}
+        </Button>
       </div>
+
+      {libraries.length > 0 && (
+        <ul className={css.libraryGrid} aria-label={t('librariesHeading')}>
+          {libraries.map(library => (
+            <li key={library.id}>
+              <button
+                type="button"
+                className={library.id === libraryId ? `${css.libraryCard} ${css.libraryCardActive}` : css.libraryCard}
+                aria-pressed={library.id === libraryId}
+                onClick={() => { setLibraryId(library.id) }}
+              >
+                <span className={css.libraryTop}>
+                  <span className={css.libraryIcon} aria-hidden="true">📚</span>
+                  <span className={css.libraryName}>{library.name}</span>
+                </span>
+                <span className={css.libraryDescription}>
+                  {library.description === '' ? t('libraryNoDescription') : library.description}
+                </span>
+                <span className={css.libraryMeta}>
+                  {interpolate(t('libraryDocuments'), { count: library.documentCount })}
+                  {' · '}
+                  {interpolate(t('libraryUpdated'), { time: library.updatedAt.slice(0, 10) })}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <div className={css.controls}>
         <Input

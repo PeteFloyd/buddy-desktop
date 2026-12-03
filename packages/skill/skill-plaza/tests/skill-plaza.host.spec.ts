@@ -237,3 +237,34 @@ describe('Skill Plaza Host', () => {
     expect(key).not.toBe(skillAccountKey('employee-b'))
   })
 })
+
+describe('review fixes (#F13)', () => {
+  it('closes its preferences domain so a disable and re-enable works', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'skill-plaza-domain-'))
+    cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await ctx.plugin(Storage)
+    await ctx.plugin(StorageJson, { root: join(root, 'storage') })
+    await ctx.plugin(StorageDomain, { backend: 'json' })
+    await ctx.plugin(SkillRegistry)
+    const account = fakeAccount()
+    await ctx.plugin(account.Account)
+
+    const first = await ctx.plugin(SkillPlazaService, join(import.meta.dirname, '../assets')).await()
+    account.signIn('employee-a')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(await ctx.get('skillPlaza').setSkillEnabled('meeting-notes', false))
+      .toMatchObject({ ok: true, item: { enabled: false } })
+    await first.dispose()
+
+    // Re-enabling in the same process must open the domain again and keep the
+    // stored switch, instead of failing with `already-open`.
+    const second = await ctx.plugin(SkillPlazaService, join(import.meta.dirname, '../assets')).await()
+    account.signIn('employee-a')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const catalog = await ctx.get('skillPlaza').listSkills()
+    expect(catalog.items.find(item => item.id === 'meeting-notes')?.enabled).toBe(false)
+    await second.dispose()
+  })
+})

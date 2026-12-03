@@ -9,6 +9,7 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import { SkillPlazaPage, type SkillPlazaPageInjected } from './SkillPlazaPage.tsx'
 import { SkillPlazaIcon } from './PanelIcon.tsx'
+import { accountKeySource } from './account-source.ts'
 import { de, en, es, fr, ja, pt, ru, zh, type SkillPlazaKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -22,7 +23,7 @@ export const PANEL_ID = 'skill-plaza' as MainPanelId
 const NS = 'skillPlaza'
 
 /** Required services: slots, copy, the Remote assembly, and panel navigation. */
-export const inject = ['slots', 'locale', 'remote', 'remote.skillPlaza', 'layout']
+export const inject = ['slots', 'locale', 'remote', 'remote.skillPlaza', 'layout', 'remoteAccess', 'remote.buddyAccount']
 
 
 /**
@@ -32,8 +33,13 @@ export const inject = ['slots', 'locale', 'remote', 'remote.skillPlaza', 'layout
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'skill-plaza: dictionaries')
   const t = ctx.locale.bind(NS)
+  // The main window keeps one document across sign-out and the next sign-in, so
+  // the page cannot rely on a remount to drop the previous employee's rows.
+  const accounts = accountKeySource(ctx)
+  ctx.effect(() => accounts.start(), 'skill-plaza: account stream')
   ctx.remoteAccess.whenAccess('skillPlaza/listSkills', function* () {
     const face: SkillPlazaPageInjected = {
+      accounts,
       loadSkills: () => ctx.remote.skillPlaza.listSkills(),
       setSkillEnabled: (id, enabled) => ctx.remote.skillPlaza.setSkillEnabled(id, enabled),
     }

@@ -35,12 +35,14 @@ export async function extractWorkbook(bytes: Uint8Array): Promise<XlsxExtraction
   for (const sheet of workbook.worksheets) {
     const rows: string[] = []
     sheet.eachRow((row) => {
+      // Position by column number: a gap in the middle is meaningful, because
+      // the header above it names what the value in that column belongs to.
       const cells: string[] = []
-      row.eachCell({ includeEmpty: false }, (cell) => {
-        const text = cellText(cell)
-        cells.push(text)
+      row.eachCell({ includeEmpty: false }, (cell, columnIndex) => {
+        while (cells.length < columnIndex - 1) cells.push('')
+        cells[columnIndex - 1] = cellText(cell)
       })
-      // Trailing empty cells carry no information.
+      // Only trailing empties carry no information.
       while (cells.length > 0 && cells[cells.length - 1] === '') cells.pop()
       if (cells.some(cell => cell !== '')) {
         rows.push(cells.join('\t'))

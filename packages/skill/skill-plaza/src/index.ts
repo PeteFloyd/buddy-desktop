@@ -98,6 +98,23 @@ export class SkillPlazaService extends TypertRemoteService {
     // observe through `ready`, never an unhandled one at teardown.
     void opening.catch(() => {})
     this.ready = opening
+    // The facility never closes a handle it handed out. Left open, disabling
+    // and re-enabling this plugin fails with `already-open` until a restart.
+    let handle: Awaited<ReturnType<typeof ctx.storageDomain.open>> | undefined
+    let disposedPlugin = false
+    const closingError = (error: unknown): void => {
+      ctx.logger.warn(`skill-plaza: closing the preferences domain failed: ${String(error)}`)
+    }
+    void opening.then((domain) => {
+      handle = domain
+      // An open that arrives after unload is closed here, not awaited there.
+      if (disposedPlugin) void domain.close().catch(closingError)
+    }, () => undefined)
+    ctx.effect(() => async () => {
+      disposedPlugin = true
+      // A still-pending open is not awaited: it would block teardown.
+      if (handle !== undefined) await handle.close().catch(closingError)
+    }, 'skill-plaza: storage domain')
     ctx.effect(() => ctx.skills.registerProvider((control) => {
       this.control = control
       return this.provider()

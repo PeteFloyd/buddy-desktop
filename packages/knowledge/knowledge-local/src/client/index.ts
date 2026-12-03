@@ -9,6 +9,7 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import { KnowledgePage, type KnowledgePageInjected } from './KnowledgePage.tsx'
 import { KnowledgeIcon } from './PanelIcon.tsx'
+import { accountKeySource } from './account-source.ts'
 import { de, en, es, fr, ja, pt, ru, zh, type KnowledgeLocalKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -22,7 +23,7 @@ export const PANEL_ID = 'knowledge-local' as MainPanelId
 const NS = 'knowledgeLocal'
 
 /** Required services: slots, copy, the Remote assembly, and panel navigation. */
-export const inject = ['slots', 'locale', 'remote', 'remote.knowledgeLocal', 'layout']
+export const inject = ['slots', 'locale', 'remote', 'remote.knowledgeLocal', 'layout', 'remoteAccess', 'remote.buddyAccount']
 
 /**
  * Register the knowledge entry and page while the Host exposes the namespace.
@@ -31,8 +32,13 @@ export const inject = ['slots', 'locale', 'remote', 'remote.knowledgeLocal', 'la
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'knowledge-local: dictionaries')
   const t = ctx.locale.bind(NS)
+  // The main window keeps one document across sign-out and the next sign-in, so
+  // the page cannot rely on a remount to drop the previous employee's rows.
+  const accounts = accountKeySource(ctx)
+  ctx.effect(() => accounts.start(), 'knowledge-local: account stream')
   ctx.remoteAccess.whenAccess('knowledgeLocal/getSnapshot', function* () {
     const face: KnowledgePageInjected = {
+      accounts,
       load: () => ctx.remote.knowledgeLocal.getSnapshot(),
       createLibrary: (name, description) => ctx.remote.knowledgeLocal.createLibrary({ name, description }),
       deleteLibrary: id => ctx.remote.knowledgeLocal.deleteLibrary(id),

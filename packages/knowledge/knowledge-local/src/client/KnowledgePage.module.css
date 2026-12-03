@@ -37,3 +37,48 @@
 .details { display: grid; grid-template-columns: 96px 1fr; gap: 8px 12px; margin: 0; font-size: 13px; }
 .details dt { color: var(--dsw-alias-label-caption); }
 .details dd { margin: 0; overflow-wrap: anywhere; }
+
+/* Per-library overview: the card states name, description, document count and
+   the last update so several libraries are comparable without switching. */
+.libraryGrid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.libraryCard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 14px 16px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-base);
+  text-align: left;
+  cursor: pointer;
+}
+
+.libraryCard:hover { border-color: var(--dsw-alias-border-l4); }
+
+.libraryCardActive {
+  border-color: var(--dsw-alias-label-primary-bluish);
+  background: var(--dsw-alias-state-business-tertiary);
+}
+
+.libraryTop { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.libraryIcon { flex: none; font-size: 16px; line-height: 20px; }
+.libraryName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
+.libraryDescription {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+.libraryMeta { margin-top: auto; color: var(--dsw-alias-label-caption); font-size: 12px; }

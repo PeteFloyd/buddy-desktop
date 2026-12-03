@@ -6,10 +6,30 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+import { inject } from '../src/client/index.ts'
 import type {} from '../src/client/index.ts'
 import { SkillPlazaPage } from '../src/client/SkillPlazaPage.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import type { SkillPlazaCatalog, SkillPlazaItem } from '../src/types.ts'
+import type { AccountKeySource } from '../src/client/account-source.ts'
+
+/** A source a test can move to simulate sign-out or an account switch. */
+function fakeAccounts(initial = 'employee-a#1'): AccountKeySource & { switchTo(key: string): void } {
+  let key = initial
+  const listeners = new Set<() => void>()
+  return {
+    getSnapshot: () => ({ key }),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    start: () => () => {},
+    switchTo(next: string) {
+      key = next
+      for (const listener of listeners) listener()
+    },
+  }
+}
 
 afterEach(() => { cleanup() })
 
@@ -44,13 +64,24 @@ function mount(catalog: SkillPlazaCatalog = CATALOG, toggleResult: 'ok' | 'stale
     const entry = catalog.items.find(candidate => candidate.id === id)!
     return { ok: true as const, value: { ok: true as const, item: { ...entry, enabled } } }
   })
+  const accounts = fakeAccounts()
   const view = render(
-    <SkillPlazaPage t={t} loadSkills={async () => ({ ok: true, value: catalog })} setSkillEnabled={setSkillEnabled} />,
+    <SkillPlazaPage
+      t={t}
+      accounts={accounts}
+      loadSkills={async () => ({ ok: true, value: catalog })}
+      setSkillEnabled={setSkillEnabled}
+    />,
   )
-  return { view, setSkillEnabled }
+  return { view, setSkillEnabled, accounts }
 }
 
 describe('Skill Plaza page', () => {
+  it('injects the remoteAccess service its apply() calls', () => {
+    expect(inject).toContain('remoteAccess')
+    expect(inject).toContain('remote.buddyAccount')
+  })
+
   it('shows the summary and every shipped category as a filter', async () => {
     mount()
     await screen.findByText('4 项技能 · 已启用 2 项')
@@ -116,8 +147,39 @@ describe('Skill Plaza page', () => {
 
   it('reports a load failure with a retry', async () => {
     const loadSkills = vi.fn(async () => ({ ok: false as const, error: { code: 'transport' } })) as never
-    render(<SkillPlazaPage t={t} loadSkills={loadSkills} setSkillEnabled={vi.fn() as never} />)
+    render(<SkillPlazaPage t={t} accounts={fakeAccounts()} loadSkills={loadSkills} setSkillEnabled={vi.fn() as never} />)
     await screen.findByText('暂时无法读取技能列表，请重试。')
     expect(screen.getByRole('button', { name: '重试' })).toBeTruthy()
+  })
+})
+
+describe('review fixes (#F10)', () => {
+  it('clears the page when the account changes and ignores the stale answer', async () => {
+    const accounts = fakeAccounts('employee-a#1')
+    let resolveStale: ((value: unknown) => void) | undefined
+    let calls = 0
+    const loadSkills = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) {
+        // The first answer arrives only after the account has already changed.
+        return await new Promise((resolve) => { resolveStale = resolve as never })
+      }
+      return { ok: true as const, value: { ...CATALOG, items: [] } }
+    })
+    render(
+      <SkillPlazaPage
+        t={t}
+        accounts={accounts}
+        loadSkills={loadSkills as never}
+        setSkillEnabled={vi.fn() as never}
+      />,
+    )
+    await waitFor(() => { expect(loadSkills).toHaveBeenCalledTimes(1) })
+    accounts.switchTo('employee-b#1')
+    resolveStale?.({ ok: true, value: CATALOG })
+    await waitFor(() => { expect(loadSkills).toHaveBeenCalledTimes(2) })
+    // A's rows never render for B.
+    expect(screen.queryByText('会议纪要')).toBeNull()
+    await screen.findByText('0 项技能 · 已启用 0 项')
   })
 })

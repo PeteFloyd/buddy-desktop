@@ -1,5 +1,5 @@
 /** The Skill Plaza page: search, category filters, and per-account enablement. */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { Button, Input, Modal, Pill, Toast } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
@@ -9,9 +9,12 @@ import { SkillGlyph } from './Glyph.tsx'
 import css from './SkillPlazaPage.module.css'
 import type { SkillPlazaKey } from './locales.ts'
 import type { SkillPlazaCatalog, SkillPlazaItem, SkillPlazaToggleResult } from '../types.ts'
+import type { AccountKeySource } from './account-source.ts'
 
 /** What the mount hands the page; tests supply the same face directly. */
 export interface SkillPlazaPageInjected {
+  /** Account identity; a change clears the page and reloads it. */
+  readonly accounts: AccountKeySource
   readonly loadSkills: () => Promise<RemoteResult<SkillPlazaCatalog>>
   readonly setSkillEnabled: (id: string, enabled: boolean) => Promise<RemoteResult<SkillPlazaToggleResult>>
 }
@@ -20,6 +23,11 @@ export interface SkillPlazaPageInjected {
 export type SkillPlazaPageProps = PropsLocale<'skillPlaza'> & InjectFace<SkillPlazaPageInjected>
 
 type Filter = 'all' | 'enabled' | string
+
+/** Subscribe to the account identity so a change re-renders the page. */
+function useAccount(accounts: AccountKeySource): string {
+  return useSyncExternalStore(accounts.subscribe, () => accounts.getSnapshot().key)
+}
 
 function interpolate(text: string, values: Readonly<Record<string, string | number>>): string {
   return text.replace(/\{(\w+)\}/gu, (match, key: string) => String(values[key] ?? match))
@@ -31,7 +39,7 @@ function interpolate(text: string, values: Readonly<Record<string, string | numb
  * @returns the full-page catalog.
  */
 export function SkillPlazaPage(props: SkillPlazaPageProps): ReactNode {
-  const { t, loadSkills, setSkillEnabled } = props
+  const { t, accounts, loadSkills, setSkillEnabled } = props
   const [catalog, setCatalog] = useState<SkillPlazaCatalog | undefined>(undefined)
   const [failure, setFailure] = useState(false)
   const [saving, setSaving] = useState<string | undefined>(undefined)
@@ -40,18 +48,32 @@ export function SkillPlazaPage(props: SkillPlazaPageProps): ReactNode {
   const [selected, setSelected] = useState<SkillPlazaItem | undefined>(undefined)
   const [toast, setToast] = useState<string | undefined>(undefined)
 
+  const account = useAccount(accounts)
   const load = async (): Promise<void> => {
+    const accepted = account
     setFailure(false)
     try {
       const result = await loadSkills()
+      // An answer for the previous account must not refill the page.
+      if (accounts.getSnapshot().key !== accepted) return
       if (result.ok) setCatalog(result.value)
       else setFailure(true)
     } catch {
-      setFailure(true)
+      if (accounts.getSnapshot().key === accepted) setFailure(true)
     }
   }
 
-  useEffect(() => { void load() }, [])
+  // A new identity starts from scratch: no rows, filters, or open dialog from
+  // the previous employee survive the switch.
+  useEffect(() => {
+    setCatalog(undefined)
+    setFailure(false)
+    setSelected(undefined)
+    setQuery('')
+    setFilter('all')
+    setSaving(undefined)
+    void load()
+  }, [account])
 
   const items = catalog?.items ?? []
   const index = useMemo(() => new TextSearchIndex(items, item => ({
@@ -68,9 +90,11 @@ export function SkillPlazaPage(props: SkillPlazaPageProps): ReactNode {
   const categories = catalog?.categories ?? []
 
   const toggle = async (item: SkillPlazaItem): Promise<void> => {
+    const accepted = accounts.getSnapshot().key
     setSaving(item.id)
     try {
       const result = await setSkillEnabled(item.id, !item.enabled)
+      if (accounts.getSnapshot().key !== accepted) return
       if (!result.ok) {
         setToast(t('toggleError'))
         return
