@@ -10,6 +10,7 @@ import { createServer, type Server } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import type { BuddySsoAttempt, BuddySsoErrorCode } from '@deepseek-ai/dsh-buddy-account/types'
 import { parseSsoCallback } from './sso-callback.ts'
+import { SSO_CALLBACK_PAGE_HEADERS, ssoCallbackPage } from './sso-callback-page.ts'
 import type { WelcomeSsoAttempt, WelcomeSsoResult, WelcomeSsoStartResult } from './welcome-api.ts'
 import { companySsoCause, type CompanySsoStageEvent } from './company-sso-log.ts'
 
@@ -202,7 +203,7 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
         // The provider dismissed the flow: the same attempt, no code to exchange.
         // Claim it before answering, so one dismissal can settle only once.
         operation.phase = 'exchanging'
-        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end('cancelled')
+        res.writeHead(200, SSO_CALLBACK_PAGE_HEADERS).end(ssoCallbackPage('cancelled'))
         settle(operation, { ok: false, errorCode: 'SSO_CANCELLED' })
         return
       }
@@ -213,7 +214,9 @@ export function createSsoCoordinator(deps: SsoCoordinatorDeps) {
         record(operation, { stage: 'userinfo', status: 'server_delegated' })
         record(operation, { stage: 'backend_complete', status: 'started' })
       }
-      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end('completed')
+      // Answer the browser before the exchange runs: the page never claims the
+      // sign-in finished, and a slow Host cannot make the tab hang.
+      res.writeHead(200, SSO_CALLBACK_PAGE_HEADERS).end(ssoCallbackPage('received'))
       void deps.complete({ attemptId: attempt.attemptId, proof: attempt.proof, ...parsed })
         .then((result) => { if (!current(operation)) return; if (deps.exchangeMode !== 'desktop-direct') record(operation, { stage: 'backend_complete', status: result.ok ? 'succeeded' : 'failed', ...result.ok ? {} : { errorCode: result.errorCode } }); settle(operation, result) }, (error: unknown) => {
           if (!current(operation)) return

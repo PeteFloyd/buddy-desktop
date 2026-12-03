@@ -133,6 +133,33 @@ describe('SSO coordinator', () => {
     expect(coordinator.listening()).toBe(false)
   })
 
+  it('answers both callback outcomes with the brand page, never plain text', async () => {
+    const port = await freePort(), h = harness(port)
+    const coordinator = createSsoCoordinator(h.deps)
+    running.push(() => coordinator.dispose())
+    h.attempts.push(attempt('a1'), attempt('a2'))
+
+    await coordinator.begin()
+    const cancelled = await fetch(`http://127.0.0.1:${port}/callback?state=a1`)
+    expect(cancelled.status).toBe(200)
+    expect(cancelled.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(cancelled.headers.get('cache-control')).toBe('no-store')
+    const cancelledBody = await cancelled.text()
+    expect(cancelledBody).toContain('已取消单点登录')
+    expect(cancelledBody).not.toContain('state=a1')
+
+    await coordinator.begin()
+    const received = await fetch(`http://127.0.0.1:${port}/callback?code=private-code&state=a2`)
+    expect(received.status).toBe(200)
+    expect(received.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    const receivedBody = await received.text()
+    expect(receivedBody).toContain('授权已收到，正在返回山桥AI平台完成登录')
+    expect(receivedBody).toContain("history.replaceState(null, '', '/callback')")
+    expect(receivedBody).not.toContain('private-code')
+    expect(receivedBody).not.toContain('a2')
+    await vi.waitFor(() => { expect(h.results).toHaveLength(2) })
+  })
+
   it('refuses a malformed callback and keeps waiting for a real one', async () => {
     const h = harness(port)
     const coordinator = createSsoCoordinator(h.deps)

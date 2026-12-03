@@ -31,6 +31,7 @@ import { resolveShanqiaoHome, withShanqiaoHome } from './data-root.ts'
 import { desktopDirectSsoOperations, readDesktopDirectSsoConfig } from './desktop-direct-sso.ts'
 import { CompanySsoLog, type CompanySsoStageEvent } from './company-sso-log.ts'
 import { createSsoCoordinator, resolveSsoCallback } from './sso-coordinator.ts'
+import { raiseWindowToForeground } from './window-raise.ts'
 import { DesktopProjectManager } from './project-manager.ts'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
 import { DesktopPlatformView, PLATFORM_IPC, platformBounds } from './platform-view.ts'
@@ -1419,7 +1420,7 @@ async function main(): Promise<void> {
       window.moveTop()
       window.focus()
     }
-    else if (focus) window.focus()
+    else if (focus) raiseWindowToForeground(window, process.platform)
     if (activate && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
       window.webContents.openDevTools({ mode: 'detach' })
     }

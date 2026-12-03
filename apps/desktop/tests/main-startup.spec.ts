@@ -1589,6 +1589,79 @@ describe('desktop main startup', () => {
     } finally { completion.resolve(undefined) }
   })
 
+  it('raises the main window to the Windows foreground only after a successful SSO result', async () => {
+    const probe = createServer()
+    await new Promise<void>((resolve) => { probe.listen(0, '127.0.0.1', resolve) })
+    const address = probe.address()
+    if (address === null || typeof address === 'string') throw new Error('Missing loopback test port')
+    await new Promise<void>((resolve) => { probe.close(() => { resolve() }) })
+    vi.stubEnv('DSH_DESKTOP_SSO_CALLBACK', `http://127.0.0.1:${address.port}/callback`)
+    const signedIn = { status: 'signed_in' as const, user: { id: 'u1', username: 'demo', displayName: '演示用户' } }
+    harness.ssoStart.mockResolvedValue({ ok: true, attempt: {
+      attemptId: 'sso-raise', authorizeUrl: 'https://identity.example/authorize?state=raise', proof: 'raise-proof', expiresAt: Date.now() + 60_000,
+    } })
+    harness.ssoComplete.mockResolvedValue({ ok: true, state: signedIn })
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    harness.hosts[0]!.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, writable: true, localePreference: null, themePreference: 'system' }))
+    harness.hosts[0]!.ready.resolve()
+    await vi.waitFor(() => { expect(harness.windows).toHaveLength(2) })
+    const mainWindow = harness.windows[0]!
+    const welcome = harness.windows[1]!
+    const sender = { sender: welcome.webContents, senderFrame: welcome.webContents.mainFrame }
+
+    await harness.handlers.get(WELCOME_IPC.startSso)!(sender)
+    expect(await (await fetch(`http://127.0.0.1:${address.port}/callback?code=c&state=raise`)).text())
+      .toContain('授权已收到')
+    await vi.waitFor(() => { expect(welcome.isDestroyed()).toBe(true) })
+
+    // win32 (the harness platform): restore/show are followed by one pop-up-menu
+    // pass that drops the level again, and the window is never left pinned.
+    expect(mainWindow.setAlwaysOnTop.mock.calls).toEqual([
+      [true, 'pop-up-menu'],
+      [false],
+    ])
+    expect(mainWindow.moveTop).toHaveBeenCalledOnce()
+    // The level is taken, the window moved, then the level dropped — never left pinned.
+    const [raiseTop, dropTop] = mainWindow.setAlwaysOnTop.mock.invocationCallOrder
+    const [move] = mainWindow.moveTop.mock.invocationCallOrder
+    expect(raiseTop!).toBeLessThan(move!)
+    expect(move!).toBeLessThan(dropTop!)
+    expect(mainWindow.show).toHaveBeenCalled()
+  })
+
+  it('does not raise the main window when the SSO exchange fails', async () => {
+    const probe = createServer()
+    await new Promise<void>((resolve) => { probe.listen(0, '127.0.0.1', resolve) })
+    const address = probe.address()
+    if (address === null || typeof address === 'string') throw new Error('Missing loopback test port')
+    await new Promise<void>((resolve) => { probe.close(() => { resolve() }) })
+    vi.stubEnv('DSH_DESKTOP_SSO_CALLBACK', `http://127.0.0.1:${address.port}/callback`)
+    harness.ssoStart.mockResolvedValue({ ok: true, attempt: {
+      attemptId: 'sso-fail', authorizeUrl: 'https://identity.example/authorize?state=fail', proof: 'fail-proof', expiresAt: Date.now() + 60_000,
+    } })
+    harness.ssoComplete.mockResolvedValue({ ok: false, errorCode: 'SSO_FAILED' })
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    harness.hosts[0]!.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, writable: true, localePreference: null, themePreference: 'system' }))
+    harness.hosts[0]!.ready.resolve()
+    await vi.waitFor(() => { expect(harness.windows).toHaveLength(2) })
+    const mainWindow = harness.windows[0]!
+    const welcome = harness.windows[1]!
+    const sender = { sender: welcome.webContents, senderFrame: welcome.webContents.mainFrame }
+
+    await harness.handlers.get(WELCOME_IPC.startSso)!(sender)
+    await (await fetch(`http://127.0.0.1:${address.port}/callback?code=c&state=fail`)).text()
+    await vi.waitFor(() => { expect(harness.ssoComplete).toHaveBeenCalled() })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mainWindow.setAlwaysOnTop).not.toHaveBeenCalled()
+    expect(mainWindow.moveTop).not.toHaveBeenCalled()
+  })
+
   it.each([
     ['darwin', 'Command+,'],
     ['win32', 'Control+,'],

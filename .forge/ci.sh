@@ -32,6 +32,8 @@ for p in \
   apps/desktop/tests/welcome-renderer.client.spec.tsx \
   apps/desktop/tests/welcome-startup.spec.ts \
   apps/desktop/tests/sso-coordinator.spec.ts \
+  apps/desktop/tests/sso-callback-page.spec.ts \
+  apps/desktop/tests/window-raise.spec.ts \
   apps/desktop/tests/company-sso-client.spec.ts \
   apps/desktop/tests/desktop-direct-sso.spec.ts \
   apps/desktop/tests/welcome-window.spec.ts \
