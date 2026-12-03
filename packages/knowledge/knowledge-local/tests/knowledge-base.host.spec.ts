@@ -11,7 +11,7 @@ import { copyFile, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -521,16 +521,20 @@ describe('review fixes (#F7)', () => {
     const b = await bench()
     b.account.signIn('employee-a')
     await b.settle(async () => (await b.service.getSnapshot()).signedIn)
-    const publish = (b.service as unknown as { publishGuidance(): Promise<void> }).publishGuidance.bind(b.service)
+    const publish = (b.service as unknown as { publishGuidance(): Promise<void> })
+    const original = publish.publishGuidance.bind(b.service)
     // Guidance publication is the last asynchronous step before the receipt;
     // the identity it started for may be gone by the time it returns.
-    const spy = vi.spyOn(b.service as never, 'publishGuidance').mockImplementation(async () => {
-      b.account.signIn('employee-b')
-      await new Promise(resolve => setTimeout(resolve, 0))
-      await publish()
-    })
+    let armed = true
+    publish.publishGuidance = async () => {
+      if (armed) {
+        armed = false
+        b.account.signIn('employee-b')
+        await new Promise(resolve => setTimeout(resolve, 0))
+      }
+      await original()
+    }
     const created = await b.service.createLibrary({ name: 'A库' })
-    spy.mockRestore()
     expect(created).toMatchObject({ ok: false, code: 'STALE_ACCOUNT' })
   })
 
@@ -540,14 +544,18 @@ describe('review fixes (#F7)', () => {
     await b.settle(async () => (await b.service.getSnapshot()).signedIn)
     const created = await b.service.createLibrary({ name: 'A库' })
     if (!created.ok) throw new Error('missing library')
-    const publish = (b.service as unknown as { publishGuidance(): Promise<void> }).publishGuidance.bind(b.service)
-    const spy = vi.spyOn(b.service as never, 'publishGuidance').mockImplementation(async () => {
-      b.account.signIn('employee-b')
-      await new Promise(resolve => setTimeout(resolve, 0))
-      await publish()
-    })
+    const publish = (b.service as unknown as { publishGuidance(): Promise<void> })
+    const original = publish.publishGuidance.bind(b.service)
+    let armed = true
+    publish.publishGuidance = async () => {
+      if (armed) {
+        armed = false
+        b.account.signIn('employee-b')
+        await new Promise(resolve => setTimeout(resolve, 0))
+      }
+      await original()
+    }
     const removed = await b.service.deleteLibrary(created.library.id)
-    spy.mockRestore()
     expect(removed).toMatchObject({ ok: false, code: 'STALE_ACCOUNT' })
   })
 })
