@@ -24,7 +24,9 @@ node --import tsx/esm scripts/generate-typert.ts
 echo "[build-gate] compile the packages the assertion imports"
 node_modules/.bin/tsc -b \
   packages/typert/protocol/tsconfig.json \
-  packages/knowledge/knowledge-policy/tsconfig.json
+  packages/knowledge/knowledge-policy/tsconfig.json \
+  packages/knowledge/knowledge-local/tsconfig.json \
+  packages/skill/skill-plaza/tsconfig.json
 
 echo "[build-gate] runtime subpath assertion"
 node_modules/.bin/vitest run packages/api/remotes/tests/remote-import.client.spec.ts

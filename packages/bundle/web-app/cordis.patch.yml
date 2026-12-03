@@ -167,6 +167,12 @@
     - id: knowledge-policy
       name: '@deepseek-ai/dsh-knowledge-policy'
 
+    # Shanqiao's built-in skill catalog: shipped SKILL.md files, per-account
+    # switches, and the full-page Skill Plaza. Desktop only.
+    - id: skill-plaza
+      name: '@deepseek-ai/dsh-skill-plaza'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
     # Shanqiao's own document search: the third-party mcp-local-rag server,
     # prepared on first use inside Shanqiao's home and anchored to the folder the
     # employee opened. Desktop only: it reads a local folder, and its install tree

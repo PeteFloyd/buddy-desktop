@@ -23,6 +23,7 @@ TARGETS=()
 for p in \
   packages/account/buddy-account/tests \
   packages/knowledge/knowledge-local/tests \
+  packages/skill/skill-plaza/tests \
   packages/knowledge/knowledge-policy/tests \
   packages/client/ui-tool/tests/policy-citation-row.client.spec.tsx \
   packages/client/ui-tool/tests/assembly-surfaces.client.spec.tsx \

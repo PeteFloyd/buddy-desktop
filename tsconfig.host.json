@@ -401,6 +401,7 @@
     { "path": "./packages/util/ripgrep" },
     { "path": "./packages/util/home-paths" },
     { "path": "./packages/client/ui-plugin-manager/tsconfig.host.json" },
+    { "path": "./packages/skill/skill-plaza/tsconfig.host.json" },
     { "path": "./packages/client/ui-trajectory/tsconfig.host.json" },
     { "path": "./packages/client/hmr/tsconfig.host.json" },
     { "path": "./packages/client/ui-session-status/tsconfig.host.json" },
