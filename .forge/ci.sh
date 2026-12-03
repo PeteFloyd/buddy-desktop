@@ -2,9 +2,13 @@
 # .forge/ci.sh — deepseek-harness Phase 2 L1 快门禁（运行于 git-forge 干净临时 worktree）
 set -euo pipefail
 
-export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/home/petefloyd/work/workflow/bin:$PATH"
 START_TS=$(date +%s)
 echo "[fast-gate][deepseek-harness] node=$(node -v) pnpm=$(pnpm --version)"
+
+if command -v wf-boundary >/dev/null 2>&1; then
+  wf-boundary verify
+fi
 
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 if [[ ! -x node_modules/.bin/vitest ]]; then
