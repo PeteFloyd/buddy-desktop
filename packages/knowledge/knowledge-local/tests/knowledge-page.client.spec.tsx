@@ -215,6 +215,83 @@ describe('review fixes (#F10 #F15)', () => {
     expect((screen.getByRole('searchbox') as HTMLInputElement).value).toBe('')
   })
 
+  it('never uploads the previous account’s file to the new account', async () => {
+    const accounts = fakeAccounts('employee-a#1')
+    const bSnapshot: KnowledgeWorkspaceSnapshot = {
+      signedIn: true, runtimePrepared: true,
+      libraries: [library({ id: 'b-library', name: 'B库' })],
+      documents: [],
+    }
+    const addUpload = vi.fn()
+    render(
+      <KnowledgePage
+        t={t}
+        accounts={accounts}
+        load={async () => ({
+          ok: true as const,
+          value: accounts.getSnapshot().key.startsWith('employee-a') ? SNAPSHOT : bSnapshot,
+        })}
+        createLibrary={vi.fn() as never}
+        deleteLibrary={vi.fn() as never}
+        addUpload={addUpload as never}
+        deleteDocument={vi.fn() as never}
+      />,
+    )
+    await screen.findByText('工艺参数')
+    fireEvent.click(screen.getAllByRole('button', { name: /技术工艺库/u })[0]!)
+    fireEvent.click(screen.getByRole('button', { name: '添加资料' }))
+    const firstDialog = await screen.findByRole('dialog', { name: '添加本机资料' })
+    const firstInput = firstDialog.querySelector('input[type="file"]') as HTMLInputElement
+    fireEvent.change(firstInput, {
+      target: { files: [new File(['A-private-content'], 'A-private.txt', { type: 'text/plain' })] },
+    })
+
+    accounts.switchTo('employee-b#1')
+    await screen.findByText('B库')
+    // The dialog closed with the switch; reopen it and select nothing.
+    fireEvent.click(screen.getAllByRole('button', { name: /B库/u })[0]!)
+    fireEvent.click(screen.getByRole('button', { name: '添加资料' }))
+    const secondDialog = await screen.findByRole('dialog', { name: '添加本机资料' })
+    const secondInput = secondDialog.querySelector('input[type="file"]') as HTMLInputElement
+    expect(secondInput.files?.length ?? 0).toBe(0)
+    fireEvent.click(screen.getByRole('button', { name: '添加到知识库' }))
+
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(addUpload).not.toHaveBeenCalled()
+  })
+
+  it('does not submit when the account changes while the file is being read', async () => {
+    const accounts = fakeAccounts('employee-a#1')
+    const addUpload = vi.fn(async () => ({
+      ok: true as const,
+      value: { ok: true as const, document: document({ id: 'new', libraryId: 'l1', name: 'x' }) },
+    }))
+    render(
+      <KnowledgePage
+        t={t}
+        accounts={accounts}
+        load={async () => ({ ok: true as const, value: SNAPSHOT })}
+        createLibrary={vi.fn() as never}
+        deleteLibrary={vi.fn() as never}
+        addUpload={addUpload as never}
+        deleteDocument={vi.fn() as never}
+      />,
+    )
+    await screen.findByText('工艺参数')
+    fireEvent.click(screen.getAllByRole('button', { name: /技术工艺库/u })[0]!)
+    fireEvent.click(screen.getByRole('button', { name: '添加资料' }))
+    const dialog = await screen.findByRole('dialog', { name: '添加本机资料' })
+    const input = dialog.querySelector('input[type="file"]') as HTMLInputElement
+    fireEvent.change(input, {
+      target: { files: [new File(['secret'], 'a.txt', { type: 'text/plain' })] },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '添加到知识库' }))
+    // The read is still in flight when the identity changes.
+    accounts.switchTo('employee-b#1')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(addUpload).not.toHaveBeenCalled()
+  })
+
   it('renders one card per library with its count and update time', async () => {
     mount()
     await screen.findByText('工艺参数')

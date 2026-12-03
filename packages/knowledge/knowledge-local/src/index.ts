@@ -553,6 +553,9 @@ export class KnowledgeLocalService extends TypertRemoteService {
       await writeManifest(owner.layout, manifest)
       if (this.active(epoch, owner.userId) !== owner) return STALE_LIBRARY
       await this.publishGuidance()
+      // Guidance reads the manifest asynchronously; the identity it was
+      // published for may be gone by the time this call answers.
+      if (this.active(epoch, owner.userId) !== owner) return STALE_LIBRARY
       return { ok: true, library }
     })
   }
@@ -572,6 +575,11 @@ export class KnowledgeLocalService extends TypertRemoteService {
       const documents = manifest.documents.filter(document => document.libraryId === libraryId)
       const mounted = await this.mount(owner).then(() => true, () => false)
       if (this.active(epoch, owner.userId) !== owner) return STALE_DELETE
+      // Indexed rows exist only in the runtime's database. Without it the rows
+      // cannot be removed, so the library is kept and the call is retryable.
+      if (!mounted && documents.some(document => document.indexStatus === 'ready')) {
+        return DELETE_INDEX_FAILED
+      }
       if (mounted && documents.length > 0) {
         // The index is authoritative for retrieval: an untouched row would keep
         // answering from a library the page no longer lists.
@@ -591,6 +599,7 @@ export class KnowledgeLocalService extends TypertRemoteService {
       latest.documents = latest.documents.filter(document => document.libraryId !== libraryId)
       await writeManifest(owner.layout, latest)
       await this.publishGuidance()
+      if (this.active(epoch, owner.userId) !== owner) return STALE_DELETE
       return { ok: true }
     })
   }
@@ -713,6 +722,10 @@ export class KnowledgeLocalService extends TypertRemoteService {
       if (document === undefined) return { ok: false, code: 'DOCUMENT_NOT_FOUND', message: '未找到该资料' }
       const mounted = await this.mount(owner).then(() => true, () => false)
       if (this.active(epoch, owner.userId) !== owner) return STALE_DELETE
+      // Same rule as the library: an indexed row exists only in the runtime's
+      // database. Without it the row cannot be removed, so the file and the
+      // record stay and the call is retryable.
+      if (!mounted && document.indexStatus === 'ready') return DELETE_INDEX_FAILED
       if (mounted) {
         const removed = await this.call(owner, epoch, 'delete_file', {
           filePath: document.extractedPath ?? document.filePath,

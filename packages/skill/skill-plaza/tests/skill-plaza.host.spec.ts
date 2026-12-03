@@ -172,9 +172,14 @@ describe('Skill Plaza Host', () => {
     await ctx.plugin(SkillRegistry)
     const account = fakeAccount()
     await ctx.plugin(account.Account)
+    // The open is held, not never-settling: teardown now waits for it, so the
+    // test releases it before disposing.
+    let release!: (domain: { close(): Promise<void> }) => void
     class SlowDomain extends Service {
       constructor(serviceCtx: Context) { super(serviceCtx, 'storageDomain') }
-      open(): Promise<never> { return new Promise(() => {}) }
+      open(): Promise<{ close(): Promise<void> }> {
+        return new Promise((resolve) => { release = resolve })
+      }
     }
     await ctx.plugin(SlowDomain)
     await ctx.plugin(SkillPlazaService, join(import.meta.dirname, '../assets'))
@@ -189,6 +194,7 @@ describe('Skill Plaza Host', () => {
     account.signIn('employee-b')
     await new Promise(resolve => setTimeout(resolve, 0))
     expect((await plaza.listSkills()).signedIn).toBe(true)
+    release({ close: async () => {} })
   })
 
   it('refuses stale writes when the account changes while one is queued', async () => {
@@ -244,6 +250,52 @@ function plazaOf(ctx: Context): SkillPlazaService {
   if (plaza === undefined) throw new Error('skill plaza is not mounted')
   return plaza
 }
+
+describe('review fixes (#F13 pending open)', () => {
+  it('does not finish unloading until a pending open has settled', async () => {
+    // The facility reserves the domain name at `open` entry, so unload must
+    // wait for that call. Otherwise the next mount is refused with
+    // `already-open` and the employee cannot enable the plaza again.
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await ctx.plugin(SkillRegistry)
+    const account = fakeAccount()
+    await ctx.plugin(account.Account)
+
+    let release!: () => void
+    const closed: string[] = []
+    class HeldDomain extends Service {
+      constructor(serviceCtx: Context) { super(serviceCtx, 'storageDomain') }
+      open(): Promise<{ close(): Promise<void> }> {
+        return new Promise((resolve) => {
+          release = () => {
+            resolve({
+              close: async () => {
+                closed.push('domain')
+              },
+            })
+          }
+        })
+      }
+    }
+    await ctx.plugin(HeldDomain)
+
+    const first = ctx.plugin(SkillPlazaService, join(import.meta.dirname, '../assets'))
+    await first.await()
+    const disposing = first.dispose()
+    // Unload must still be waiting on the open.
+    let settled = false
+    void disposing.then(() => { settled = true })
+    await new Promise((resolve => setTimeout(resolve, 30)))
+    expect(settled).toBe(false)
+
+    release()
+    await disposing
+    expect(settled).toBe(true)
+    // The handle the open finally yielded was closed by the same unload.
+    expect(closed).toEqual(['domain'])
+  })
+})
 
 describe('review fixes (#F13)', () => {
   it('closes its preferences domain so a disable and re-enable works', async () => {

@@ -11,7 +11,7 @@ import { copyFile, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -514,6 +514,101 @@ describe('review fixes (#F4 #F6 #F7 #F8 #F9 #F11 #F14)', () => {
     expect((await b.service.getSnapshot()).documents).toHaveLength(1)
     expect((await readFile(added.document.filePath, 'utf8')).length).toBeGreaterThan(0)
   })
+})
+
+describe('review fixes (#F7)', () => {
+  it('refuses a library receipt when the account changed during guidance', async () => {
+    const b = await bench()
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const publish = (b.service as unknown as { publishGuidance(): Promise<void> }).publishGuidance.bind(b.service)
+    // Guidance publication is the last asynchronous step before the receipt;
+    // the identity it started for may be gone by the time it returns.
+    const spy = vi.spyOn(b.service as never, 'publishGuidance').mockImplementation(async () => {
+      b.account.signIn('employee-b')
+      await new Promise(resolve => setTimeout(resolve, 0))
+      await publish()
+    })
+    const created = await b.service.createLibrary({ name: 'A库' })
+    spy.mockRestore()
+    expect(created).toMatchObject({ ok: false, code: 'STALE_ACCOUNT' })
+  })
+
+  it('refuses a delete receipt when the account changed during guidance', async () => {
+    const b = await bench()
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const created = await b.service.createLibrary({ name: 'A库' })
+    if (!created.ok) throw new Error('missing library')
+    const publish = (b.service as unknown as { publishGuidance(): Promise<void> }).publishGuidance.bind(b.service)
+    const spy = vi.spyOn(b.service as never, 'publishGuidance').mockImplementation(async () => {
+      b.account.signIn('employee-b')
+      await new Promise(resolve => setTimeout(resolve, 0))
+      await publish()
+    })
+    const removed = await b.service.deleteLibrary(created.library.id)
+    spy.mockRestore()
+    expect(removed).toMatchObject({ ok: false, code: 'STALE_ACCOUNT' })
+  })
+})
+
+describe('review fixes (#F11)', () => {
+  it('keeps an indexed document when the runtime cannot start', async () => {
+    const b = await bench({ realServer: true })
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const created = await b.service.createLibrary({ name: '保持库' })
+    if (!created.ok) throw new Error('missing library')
+    const added = await b.service.addDocumentUpload({
+      libraryId: created.library.id, fileName: 'keep.md',
+      contentBase64: Buffer.from('# 已入索引').toString('base64'),
+    })
+    if (!added.ok) throw new Error('document was not added')
+    expect(added.document.indexStatus).toBe('ready')
+
+    // The next start fails: the entry exits before the MCP handshake.
+    await writeFile(join(b.home, 'package', 'node_modules', 'mcp-local-rag', 'dist', 'index.js'),
+      'process.exit(1)\n')
+    b.account.signOut()
+    await b.settle(async () => !(await b.service.getSnapshot()).signedIn)
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+
+    const removed = await b.service.deleteDocument(added.document.id)
+    expect(removed).toMatchObject({ ok: false, code: 'IO_ERROR' })
+    // The row cannot be removed from the index, so the file and the record stay.
+    expect((await b.service.getSnapshot()).documents.map(document => document.id))
+      .toContain(added.document.id)
+    expect((await readFile(added.document.filePath, 'utf8')).length).toBeGreaterThan(0)
+  }, 20_000)
+
+  it('keeps an indexed library when the runtime cannot start', async () => {
+    const b = await bench({ realServer: true })
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const created = await b.service.createLibrary({ name: '保持整库' })
+    if (!created.ok) throw new Error('missing library')
+    const added = await b.service.addDocumentUpload({
+      libraryId: created.library.id, fileName: 'keep.md',
+      contentBase64: Buffer.from('# 已入索引').toString('base64'),
+    })
+    if (!added.ok) throw new Error('document was not added')
+    expect(added.document.indexStatus).toBe('ready')
+
+    await writeFile(join(b.home, 'package', 'node_modules', 'mcp-local-rag', 'dist', 'index.js'),
+      'process.exit(1)\n')
+    b.account.signOut()
+    await b.settle(async () => !(await b.service.getSnapshot()).signedIn)
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+
+    const removed = await b.service.deleteLibrary(created.library.id)
+    expect(removed).toMatchObject({ ok: false, code: 'IO_ERROR' })
+    const snapshot = await b.service.getSnapshot()
+    expect(snapshot.libraries.map(library => library.id)).toContain(created.library.id)
+    expect(snapshot.documents.map(document => document.id)).toContain(added.document.id)
+    expect((await readFile(added.document.filePath, 'utf8')).length).toBeGreaterThan(0)
+  }, 20_000)
 })
 
 describe('review fixes (#F14)', () => {

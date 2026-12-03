@@ -117,6 +117,12 @@ export function KnowledgePage(props: KnowledgePageProps): ReactNode {
     setConfirm(undefined)
     setCreateOpen(false)
     setAddOpen(false)
+    // A file chosen under the previous employee must never reach the next
+    // account's library, even if the dialog is reopened without a new pick.
+    setAddFile(undefined)
+    setAddDescription('')
+    setCreateName('')
+    setCreateDescription('')
     setBusy(false)
     setToast(undefined)
     void load()
@@ -151,8 +157,12 @@ export function KnowledgePage(props: KnowledgePageProps): ReactNode {
     if (addFile === undefined) { setToast(t('addFileRequired')); return }
     if (libraryId === undefined) return
     setBusy(true)
+    const accepted = account
     try {
       const contentBase64 = await readBase64(addFile)
+      // Reading the file is asynchronous; a switch during it must not upload
+      // the previous employee's bytes into the new account's library.
+      if (accounts.getSnapshot().key !== accepted) return
       const result = await props.addUpload(libraryId, addFile.name, contentBase64, addDescription.trim())
       if (!result.ok || !result.value.ok) { setToast(t('addFailed')); return }
       setToast(interpolate(t('toastDocumentAdded'), { name: result.value.document.name }))
