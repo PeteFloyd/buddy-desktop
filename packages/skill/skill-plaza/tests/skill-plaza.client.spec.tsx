@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+import type {} from '../src/client/index.ts'
 import { SkillPlazaPage } from '../src/client/SkillPlazaPage.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import type { SkillPlazaCatalog, SkillPlazaItem } from '../src/types.ts'

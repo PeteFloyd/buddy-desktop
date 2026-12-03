@@ -11,6 +11,7 @@ export type {} from '@deepseek-ai/dsh-agent-team/remote'
 import accountRemote from '@deepseek-ai/dsh-deepseek-account/remote'
 import buddyAccountRemote from '@deepseek-ai/dsh-buddy-account/remote'
 import policySourceRemote from '@deepseek-ai/dsh-knowledge-policy/remote'
+import knowledgeLocalRemote from '@deepseek-ai/dsh-knowledge-local/remote'
 export type {} from '@deepseek-ai/dsh-buddy-account/remote'
 import settingsControllerRemote from '@deepseek-ai/dsh-api-settings-controller/remote'
 import officeKitRemote from '@deepseek-ai/dsh-office-kit/remote'
@@ -76,6 +77,10 @@ export type {} from '@deepseek-ai/dsh-deepseek-account/remote'
 export type {} from '@deepseek-ai/dsh-goal/remote'
 export type {} from '@deepseek-ai/dsh-schedule/remote'
 export type {} from '@deepseek-ai/dsh-skill-plaza/remote'
+export type {} from '@deepseek-ai/dsh-knowledge-local/remote'
+export type {
+  KnowledgeDocumentRecord, KnowledgeLibraryRecord, KnowledgeWorkspaceSnapshot,
+} from '@deepseek-ai/dsh-knowledge-local/types'
 export type { SkillPlazaCatalog, SkillPlazaItem, SkillPlazaToggleResult } from '@deepseek-ai/dsh-skill-plaza/types'
 export type {} from '@deepseek-ai/dsh-office-kit/remote'
 export type {} from '@deepseek-ai/dsh-llm/remote'
@@ -213,7 +218,7 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
     for (const contribution of [
       productAnalyticsRemote, agentPresetsRemote, commandsRemote, agentTeamsRemote, settingsControllerRemote, accountRemote,
       buddyAccountRemote,
-      policySourceRemote,
+      policySourceRemote, knowledgeLocalRemote,
       goalsRemote, llmRemote, dynamicRemote, scheduleRemote, skillPlazaRemote,
       pluginInventoryRemote, pluginManagerRemote, mcpManagerRemote, pluginMarketRemote, pluginRegistryProbeRemote,
       connectorAccountsRemote,

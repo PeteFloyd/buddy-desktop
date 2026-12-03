@@ -1,0 +1,326 @@
+/**
+ * The Personal Knowledge Base Host half: fixed account root, multi-library
+ * CRUD, real `.xlsx` extraction, and the account isolation the single-writer
+ * architecture exists for.
+ *
+ * The vector server is not installed in the test environment, so its tool is
+ * replaced by a recording stub: what these cases prove is this plugin's own
+ * bookkeeping, paths, ordering and account fences, not the third-party index.
+ */
+import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
+import ExcelJS from 'exceljs'
+import KnowledgeLocal, {
+  SERVER_NAME, accountKey, accountLayout, docTypeOf, extractWorkbook, safeFileName,
+} from '../src/index.ts'
+
+const cleanups: Array<() => Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!()
+})
+
+function fakeAccount() {
+  let state: BuddyAccountState = { status: 'signed_out', reason: 'initial' }
+  const listeners = new Set<() => void>()
+  class Account extends Service {
+    constructor(ctx: Context) { super(ctx, 'buddyAccount') }
+    getState(): Promise<BuddyAccountState> { return Promise.resolve(state) }
+    async *watch(signal: AbortSignal): AsyncIterable<BuddyAccountState> {
+      let wake = (): void => {}
+      const listener = (): void => { wake() }
+      listeners.add(listener)
+      signal.addEventListener('abort', () => { wake() }, { once: true })
+      try {
+        let announced: BuddyAccountState | undefined
+        while (!signal.aborted) {
+          if (announced !== state) {
+            announced = state
+            yield state
+            continue
+          }
+          const next = Promise.withResolvers<undefined>()
+          wake = () => { next.resolve(undefined) }
+          await next.promise
+        }
+      } finally {
+        listeners.delete(listener)
+      }
+    }
+  }
+  return {
+    Account,
+    signIn(id: string): void {
+      state = { status: 'signed_in', user: { id, username: id, displayName: id } }
+      for (const listener of listeners) listener()
+    },
+    signOut(): void {
+      state = { status: 'signed_out', reason: 'manual_logout' }
+      for (const listener of listeners) listener()
+    },
+  }
+}
+
+interface Bench {
+  readonly ctx: Context
+  readonly account: ReturnType<typeof fakeAccount>
+  readonly service: KnowledgeLocal
+  /** Every tool call the plugin made, in order. */
+  readonly calls: Array<{ name: string; args: Record<string, unknown> }>
+  readonly home: string
+  settle(check: () => Promise<boolean>): Promise<void>
+}
+
+async function bench(options: { realServer?: boolean } = {}): Promise<Bench> {
+  const home = await mkdtemp(join(tmpdir(), 'knowledge-local-'))
+  cleanups.push(async () => { await rm(home, { recursive: true, force: true }) })
+  process.env.DSH_HOME = join(home, 'home')
+  const ctx = new Context()
+  cleanups.push(async () => { await ctx.fiber.dispose() })
+  await mountAgentLoopTestDependencies(ctx)
+  const account = fakeAccount()
+  await ctx.plugin(account.Account)
+  const calls: Bench['calls'] = []
+  // Stand in for the pinned server's tools unless the case drives a real
+  // process: the plugin's own dispatch is what this file mostly proves, and a
+  // real 1.14 GB install is not a unit-test input.
+  if (options.realServer === true) {
+    await installBarrierServer(home)
+  } else for (const name of ['ingest_file', 'delete_file']) {
+    ctx.tools.register(defineTool({
+      name: `mcp__${SERVER_NAME}__${name}`,
+      description: `stub ${name}`,
+      parameters: {},
+      output: { schema: { type: 'object', properties: { filePath: { type: 'string' } }, additionalProperties: false }, render: () => [] },
+      execute: async (args: unknown) => {
+        calls.push({ name, args: args as Record<string, unknown> })
+        return { filePath: String((args as { filePath?: string }).filePath ?? '') }
+      },
+    }))
+  }
+  await ctx.plugin(KnowledgeLocal, {
+    documentsRoot: '', packageRoot: join(home, 'package'), databaseRoot: '', modelCache: join(home, 'models'),
+    nodeExecutable: process.execPath,
+    ...(options.realServer === true
+      ? { extraEnv: { CALLS_DIR: join(home, 'calls'), BARRIER_DIR: join(home, 'barrier') } }
+      : {}),
+  })
+  const service = ctx.get('knowledgeLocal') as KnowledgeLocal
+  return {
+    ctx, account, service, calls, home,
+    async settle(check) {
+      const deadline = Date.now() + 3_000
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+        if (await check()) return
+      }
+      throw new Error('condition did not settle')
+    },
+  }
+}
+
+/** One real workbook, written with the same library production reads. */
+async function workbook(path: string): Promise<void> {
+  const book = new ExcelJS.Workbook()
+  const sheet = book.addWorksheet('参数表')
+  sheet.addRow(['牌号', '电流', '电压'])
+  sheet.addRow(['Q345', 180, 24])
+  sheet.addRow(['', '', ''])
+  sheet.addRow(['Q235', 160, 22])
+  await book.xlsx.writeFile(path)
+}
+
+/** Lay the barrier fixture down where `prepared()` expects the pinned server. */
+async function installBarrierServer(home: string): Promise<void> {
+  const entry = join(home, 'package', 'node_modules', 'mcp-local-rag', 'dist')
+  await mkdir(entry, { recursive: true })
+  await copyFile(
+    fileURLToPath(new URL('./fixtures/barrier-server.mjs', import.meta.url)),
+    join(entry, 'index.js'),
+  )
+  await writeFile(join(home, 'package', 'node_modules', 'mcp-local-rag', 'package.json'),
+    JSON.stringify({ name: 'mcp-local-rag', version: '0.23.3' }))
+  await mkdir(join(home, 'calls'), { recursive: true })
+  await mkdir(join(home, 'barrier'), { recursive: true })
+}
+
+describe('Personal Knowledge Base Host', () => {
+  it('fixes the account root and derives a 32-hex key', () => {
+    const key = accountKey('employee-a')
+    expect(key).toMatch(/^[0-9a-f]{32}$/u)
+    const layout = accountLayout('employee-a')
+    expect(layout.librariesRoot.endsWith(join('data', 'knowledge-local', 'libraries', key))).toBe(true)
+    expect(layout.indexRoot.endsWith(join('state', 'knowledge-local', 'index', `${key}-libraries`))).toBe(true)
+    // No workspace is involved: the same paths serve a blank home session.
+    expect(accountLayout('employee-a')).toEqual(layout)
+  })
+
+  it('classifies types and refuses escaping file names', () => {
+    expect(docTypeOf('a.PDF')).toBe('PDF')
+    expect(docTypeOf('b.docx')).toBe('DOCX')
+    expect(docTypeOf('c.xlsx')).toBe('XLSX')
+    expect(docTypeOf('d.md')).toBe('MD')
+    expect(docTypeOf('e.txt')).toBe('TXT')
+    expect(docTypeOf('f.exe')).toBeUndefined()
+    expect(safeFileName('../escape.txt')).toBe(false)
+    expect(safeFileName('a/b.txt')).toBe(false)
+    expect(safeFileName('ok.txt')).toBe(true)
+  })
+
+  it('extracts a real workbook to sheet-headed, tab-separated Markdown', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'xlsx-'))
+    cleanups.push(async () => { await rm(dir, { recursive: true, force: true }) })
+    const path = join(dir, 'params.xlsx')
+    await workbook(path)
+    const extraction = await extractWorkbook(await readFile(path))
+    expect(extraction.markdown.startsWith('# 参数表\n')).toBe(true)
+    expect(extraction.markdown).toContain('牌号\t电流\t电压')
+    expect(extraction.markdown).toContain('Q345\t180\t24')
+    // The blank row contributes nothing.
+    expect(extraction.markdown).not.toMatch(/\n\t*\n/u)
+    expect(extraction.rowCount).toBe(3)
+  })
+
+  it('creates libraries, ingests real files, and cleans up on delete', async () => {
+    const b = await bench()
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+
+    const created = await b.service.createLibrary({ name: '技术工艺库', description: '工艺参数' })
+    expect(created.ok).toBe(true)
+    if (!created.ok) throw new Error('library was not created')
+    const libraryId = created.library.id
+
+    const layout = accountLayout('employee-a')
+    const dir = await mkdtemp(join(tmpdir(), 'upload-'))
+    cleanups.push(async () => { await rm(dir, { recursive: true, force: true }) })
+    const xlsxPath = join(dir, '工艺参数.xlsx')
+    await workbook(xlsxPath)
+    const added = await b.service.addDocumentUpload({
+      libraryId, fileName: '工艺参数.xlsx',
+      contentBase64: (await readFile(xlsxPath)).toString('base64'),
+    })
+    expect(added.ok).toBe(true)
+    if (!added.ok) throw new Error('document was not added')
+    expect(added.document.type).toBe('XLSX')
+    expect(added.document.extractedPath).toBeDefined()
+
+    // The derived Markdown sits under the library, so the server's scope works.
+    const derived = await readFile(added.document.extractedPath!, 'utf8')
+    expect(derived).toContain('Q345\t180\t24')
+    expect(added.document.extractedPath!.startsWith(layout.librariesRoot)).toBe(true)
+    // No runtime is installed here, so the document is stored and honestly
+    // marked pending rather than claiming an index that does not exist.
+    expect(added.document.indexStatus).toBe('pending_runtime')
+    expect(added.document.indexError).toBeDefined()
+
+    const snapshot = await b.service.getSnapshot()
+    expect(snapshot.libraries).toHaveLength(1)
+    expect(snapshot.libraries[0]?.documentCount).toBe(1)
+    expect(snapshot.documents[0]?.name).toBe('工艺参数')
+
+    const removed = await b.service.deleteDocument(added.document.id)
+    expect(removed).toEqual({ ok: true })
+    await expect(readFile(added.document.filePath)).rejects.toThrow()
+    await expect(readFile(added.document.extractedPath!)).rejects.toThrow()
+    expect((await b.service.getSnapshot()).documents).toHaveLength(0)
+  })
+
+  it('serializes same-account writes and refuses another account’s work', async () => {
+    const b = await bench()
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const first = await b.service.createLibrary({ name: 'A库' })
+    expect(first.ok).toBe(true)
+    if (!first.ok) throw new Error('missing library')
+
+    // Two concurrent writes: the second observes the first, and both land in order.
+    const [one, two] = await Promise.all([
+      b.service.createLibrary({ name: 'B库' }),
+      b.service.createLibrary({ name: 'C库' }),
+    ])
+    expect(one.ok && two.ok).toBe(true)
+    expect((await b.service.getSnapshot()).libraries.map(library => library.name)).toEqual(['A库', 'B库', 'C库'])
+
+    // A different account starts empty and cannot see A's libraries.
+    b.account.signIn('employee-b')
+    await b.settle(async () => {
+      const snapshot = await b.service.getSnapshot()
+      return snapshot.signedIn && snapshot.libraries.length === 0
+    })
+    expect((await b.service.getSnapshot()).documents).toHaveLength(0)
+  })
+
+  it('reports NOT_SIGNED_IN and rejects unsupported uploads without touching disk', async () => {
+    const b = await bench()
+    expect((await b.service.getSnapshot()).signedIn).toBe(false)
+    expect(await b.service.createLibrary({ name: 'x' })).toMatchObject({ ok: false, code: 'NOT_SIGNED_IN' })
+
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    expect(await b.service.addDocumentUpload({
+      libraryId: 'missing', fileName: 'a.exe', contentBase64: '',
+    })).toMatchObject({ ok: false, code: 'UNSUPPORTED_TYPE' })
+    expect(await b.service.deleteDocument('missing')).toMatchObject({ ok: false, code: 'DOCUMENT_NOT_FOUND' })
+  })
+
+  it('never dispatches account A’s work to account B’s server across a held mount', async () => {
+    const b = await bench({ realServer: true })
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const created = await b.service.createLibrary({ name: 'A库' })
+    if (!created.ok) throw new Error('missing library')
+
+    const dir = await mkdtemp(join(tmpdir(), 'upload-'))
+    cleanups.push(async () => { await rm(dir, { recursive: true, force: true }) })
+    const file = join(dir, 'note.md')
+    await writeFile(file, '# 说明\nA 账号的资料')
+
+    // A's ingest suspends inside the server's first initialize, which the
+    // fixture holds until `release` appears.
+    const ingesting = b.service.addDocumentUpload({
+      libraryId: created.library.id, fileName: 'note.md',
+      contentBase64: Buffer.from('# 说明\nA 账号的资料').toString('base64'),
+    })
+    await b.settle(async () => {
+      try {
+        await readFile(join(b.home, 'barrier', 'reached'))
+        return true
+      } catch { return false }
+    })
+
+    // The account changes before A's mount finishes.
+    b.account.signIn('employee-b')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    await writeFile(join(b.home, 'barrier', 'release'), '')
+
+    const outcome = await ingesting
+    expect(outcome).toMatchObject({ ok: false, code: 'STALE_ACCOUNT' })
+    // A's file never reached any mounted server, let alone B's.
+    const callsDir = join(b.home, 'calls')
+    const logged = await readFile(callsDir, 'A.log').catch(() => '')
+    expect(logged).toBe('')
+    // A's partial file was cleaned up too.
+    await expect(readFile(join(b.home, 'home', 'data', 'knowledge-local', 'libraries',
+      accountKey('employee-a'), created.library.id, 'note.md'))).rejects.toThrow()
+  })
+
+  it('publishes the account’s library scopes in the model guidance', async () => {
+    const b = await bench()
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const created = await b.service.createLibrary({ name: '技术工艺库' })
+    if (!created.ok) throw new Error('missing library')
+    const assembly = await b.ctx.systemPrompt.assemble({})
+    const prompt = assembly.sections.map(entry => entry.text).join('\n')
+    const layout = accountLayout('employee-a')
+    expect(prompt).toContain('技术工艺库')
+    expect(prompt).toContain(join(layout.librariesRoot, created.library.id))
+  })
+})

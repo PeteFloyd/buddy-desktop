@@ -1,0 +1,156 @@
+// @vitest-environment jsdom
+/**
+ * The Personal Knowledge Base page: libraries, real file upload, filters,
+ * details and deletion, plus a stale account's reload.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+import type {} from '../src/client/index.ts'
+import { KnowledgePage } from '../src/client/KnowledgePage.tsx'
+import { en, zh } from '../src/client/locales.ts'
+import type {
+  KnowledgeDocumentRecord, KnowledgeLibraryRecord, KnowledgeWorkspaceSnapshot,
+} from '../src/types.ts'
+
+afterEach(() => { cleanup() })
+
+const t = makeTranslate(zh, en) as never
+
+function library(overrides: Partial<KnowledgeLibraryRecord> & Pick<KnowledgeLibraryRecord, 'id' | 'name'>): KnowledgeLibraryRecord {
+  const now = '2026-12-03T00:00:00.000Z'
+  return { description: '', icon: 'knowledge', createdAt: now, updatedAt: now, documentCount: 0, ...overrides }
+}
+
+function document(overrides: Partial<KnowledgeDocumentRecord> & Pick<KnowledgeDocumentRecord, 'id' | 'libraryId' | 'name'>): KnowledgeDocumentRecord {
+  const now = '2026-12-03T00:00:00.000Z'
+  return {
+    fileName: `${overrides.name}.pdf`, filePath: `/tmp/${overrides.name}.pdf`, type: 'PDF',
+    sizeBytes: 2048, description: '', tags: [], indexStatus: 'ready', createdAt: now, updatedAt: now,
+    ...overrides,
+  }
+}
+
+const SNAPSHOT: KnowledgeWorkspaceSnapshot = {
+  signedIn: true,
+  runtimePrepared: true,
+  libraries: [
+    library({ id: 'l1', name: '技术工艺库', documentCount: 2 }),
+    library({ id: 'l2', name: '党建资料' }),
+  ],
+  documents: [
+    document({ id: 'd1', libraryId: 'l1', name: '工艺参数' }),
+    document({ id: 'd2', libraryId: 'l1', name: '焊接手册' }),
+    document({ id: 'd3', libraryId: 'l2', name: '党章学习', type: 'DOCX', fileName: '党章学习.docx' }),
+  ],
+}
+
+function mount(snapshot: KnowledgeWorkspaceSnapshot = SNAPSHOT, addResult: 'ok' | 'stale' = 'ok') {
+  const createLibrary = vi.fn(async (name: string) => ({
+    ok: true as const,
+    value: { ok: true as const, library: library({ id: 'new', name }) },
+  }))
+  const addUpload = vi.fn(async (libraryId: string, fileName: string) => {
+    if (addResult === 'stale') return { ok: true as const, value: { ok: false as const, code: 'STALE_ACCOUNT' as const, message: '' } }
+    return {
+      ok: true as const,
+      value: { ok: true as const, document: document({ id: 'new', libraryId, name: fileName.replace(/\.[^.]+$/u, '') }) },
+    }
+  })
+  const deleteDocument = vi.fn(async () => ({ ok: true as const, value: { ok: true as const } }))
+  const deleteLibrary = vi.fn(async () => ({ ok: true as const, value: { ok: true as const } }))
+  render(
+    <KnowledgePage
+      t={t}
+      load={async () => ({ ok: true as const, value: snapshot })}
+      createLibrary={createLibrary}
+      deleteLibrary={deleteLibrary}
+      addUpload={addUpload}
+      deleteDocument={deleteDocument}
+    />,
+  )
+  return { createLibrary, addUpload, deleteDocument, deleteLibrary }
+}
+
+describe('Personal Knowledge Base page', () => {
+  it('shows the summary, libraries, and documents', async () => {
+    mount()
+    await screen.findByText('2 个知识库 · 3 份资料')
+    expect(screen.getByRole('button', { name: '全部资料' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '技术工艺库' })).toBeTruthy()
+    expect(screen.getByText('工艺参数')).toBeTruthy()
+    expect(screen.getByText('党章学习')).toBeTruthy()
+  })
+
+  it('filters by library, type and search', async () => {
+    mount()
+    await screen.findByText('工艺参数')
+    fireEvent.click(screen.getByRole('button', { name: '技术工艺库' }))
+    expect(screen.queryByText('党章学习')).toBeNull()
+    expect(screen.getByText('焊接手册')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '全部资料' }))
+    fireEvent.click(screen.getByRole('button', { name: 'DOCX' }))
+    expect(screen.getByText('党章学习')).toBeTruthy()
+    expect(screen.queryByText('工艺参数')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '全部类型' }))
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: '焊接' } })
+    expect(screen.getByText('焊接手册')).toBeTruthy()
+    expect(screen.queryByText('党章学习')).toBeNull()
+  })
+
+  it('creates a library from the dialog', async () => {
+    const { createLibrary } = mount()
+    await screen.findByText('工艺参数')
+    fireEvent.click(screen.getAllByRole('button', { name: '新建知识库' })[0]!)
+    const dialog = await screen.findByRole('dialog', { name: '新建知识库' })
+    fireEvent.change(dialog.querySelector('input')!, { target: { value: '新库' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建' }))
+    await waitFor(() => { expect(createLibrary).toHaveBeenCalledWith('新库', '') })
+  })
+
+  it('uploads a chosen local file as base64 into the selected library', async () => {
+    const { addUpload } = mount()
+    await screen.findByText('工艺参数')
+    fireEvent.click(screen.getByRole('button', { name: '技术工艺库' }))
+    fireEvent.click(screen.getByRole('button', { name: '添加资料' }))
+    const dialog = await screen.findByRole('dialog', { name: '添加本机资料' })
+    const input = dialog.querySelector('input[type="file"]') as HTMLInputElement
+    const file = new File(['hello'], '说明.txt', { type: 'text/plain' })
+    fireEvent.change(input, { target: { files: [file] } })
+    fireEvent.click(screen.getByRole('button', { name: '添加到知识库' }))
+    await waitFor(() => { expect(addUpload).toHaveBeenCalledWith('l1', '说明.txt', expect.any(String), '') })
+    const base64 = (addUpload.mock.calls[0] as unknown[])[2] as string
+    expect(Buffer.from(base64, 'base64').toString('utf8')).toBe('hello')
+  })
+
+  it('shows document details and deletes with confirmation', async () => {
+    const { deleteDocument } = mount()
+    await screen.findByText('工艺参数')
+    fireEvent.click(screen.getByRole('button', { name: /工艺参数/u }))
+    expect(screen.getByRole('dialog', { name: '资料详情' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+
+    fireEvent.click(screen.getAllByRole('button', { name: '删除资料' })[0]!)
+    expect(screen.getByRole('dialog', { name: '删除资料' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    await waitFor(() => { expect(deleteDocument).toHaveBeenCalledWith('d1') })
+  })
+
+  it('deletes a library only after the confirmation', async () => {
+    const { deleteLibrary } = mount()
+    await screen.findByText('工艺参数')
+    fireEvent.click(screen.getByRole('button', { name: '技术工艺库' }))
+    fireEvent.click(screen.getByRole('button', { name: '删除知识库' }))
+    expect(screen.getByRole('dialog', { name: '删除知识库' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    await waitFor(() => { expect(deleteLibrary).toHaveBeenCalledWith('l1') })
+  })
+
+  it('explains an unsigned-in page', async () => {
+    mount({ ...SNAPSHOT, signedIn: false })
+    await screen.findByText('登录后可管理自己账号的个人知识库。')
+    expect(screen.queryByText('工艺参数')).toBeTruthy()
+  })
+})

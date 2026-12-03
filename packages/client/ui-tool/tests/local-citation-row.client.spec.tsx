@@ -10,7 +10,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
-import { localHits, LocalCitationRow, type LocalCitationRowProps } from '../src/client/tool/toolviews/local-citation-row.tsx'
+import { citationTarget, localHits, LocalCitationRow, type LocalCitationRowProps } from '../src/client/tool/toolviews/local-citation-row.tsx'
 
 afterEach(cleanup)
 
@@ -94,6 +94,32 @@ describe('local document citations', () => {
     render(<LocalCitationRow {...props(settled('mcp__local-knowledge__query_documents', withLine), openFile)} />)
     fireEvent.click(screen.getByText('项目约定.docx'))
     expect(openFile).toHaveBeenCalledWith('/tmp/mlr-docs/项目约定.docx', { line: 12 })
+  })
+
+  it('opens the original workbook, not the derived Markdown, for an .xlsx hit', () => {
+    const openFile = vi.fn()
+    const xlsx = [{
+      filePath: '/home/u/home/data/knowledge-local/libraries/3f2a/library-1/.extracted/9c1e__工艺参数.xlsx.md',
+      chunkIndex: 0,
+      text: '# 参数表\n牌号\t电流\t电压',
+    }]
+    render(<LocalCitationRow {...props(settled('mcp__local-knowledge__query_documents', xlsx), openFile)} />)
+    expect(screen.getByText('工艺参数.xlsx')).toBeTruthy()
+    fireEvent.click(screen.getByText('工艺参数.xlsx'))
+    expect(openFile).toHaveBeenCalledWith(
+      '/home/u/home/data/knowledge-local/libraries/3f2a/library-1/工艺参数.xlsx',
+      undefined,
+    )
+  })
+
+  it('maps only real derived paths, leaving every other hit alone', () => {
+    expect(citationTarget('/a/b/.extracted/9c1e__工艺参数.xlsx.md')).toEqual({
+      path: '/a/b/工艺参数.xlsx',
+      title: '工艺参数.xlsx',
+    })
+    expect(citationTarget('/a/b/报告.pdf')).toEqual({ path: '/a/b/报告.pdf', title: '报告.pdf' })
+    // `.extracted` as the first segment names no library: keep the path.
+    expect(citationTarget('.extracted/x.md')).toEqual({ path: '.extracted/x.md', title: 'x.md' })
   })
 
   it('decodes only readable hits', () => {

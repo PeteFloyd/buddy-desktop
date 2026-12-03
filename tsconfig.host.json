@@ -639,7 +639,7 @@
     { "path": "./packages/mcp/mcp-client" },
     { "path": "./packages/mcp/mcp-manager" },
     { "path": "./packages/knowledge/knowledge-policy" },
-    { "path": "./packages/knowledge/knowledge-local" },
+    { "path": "./packages/knowledge/knowledge-local/tsconfig.host.json" },
     { "path": "./packages/mcp/mcp-account" },
     { "path": "./packages/mcp/mcp-resources" },
     { "path": "./packages/connector/linear" },

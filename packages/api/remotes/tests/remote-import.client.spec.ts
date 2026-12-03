@@ -27,6 +27,31 @@ const skillPlazaManifest = JSON.parse(readFileSync(skillPlazaManifestPath, 'utf8
 }
 const skillPlazaGenerated = join(dirname(skillPlazaManifestPath), 'lib', 'typert.remote-client.js')
 
+const knowledgeLocalManifestPath = require.resolve('@deepseek-ai/dsh-knowledge-local/package.json')
+const knowledgeLocalManifest = JSON.parse(readFileSync(knowledgeLocalManifestPath, 'utf8')) as {
+  exports?: Record<string, { types?: string; default?: string }>
+}
+const knowledgeLocalGenerated = join(dirname(knowledgeLocalManifestPath), 'lib', 'typert.remote-client.js')
+
+describe('knowledge local remote export map', () => {
+  it('declares the remote subpath for the generated runtime module', () => {
+    expect(knowledgeLocalManifest.exports?.['./remote']).toEqual({
+      types: './lib/typert.remote-client.d.ts',
+      default: './lib/typert.remote-client.js',
+    })
+    expect(knowledgeLocalManifest.exports?.['./typert']).toEqual({
+      types: './lib/typert.host.d.ts',
+      default: './lib/typert.host.js',
+    })
+  })
+
+  it.skipIf(!existsSync(knowledgeLocalGenerated))('imports the generated payload, not the declaration', async () => {
+    const { default: knowledgeLocalRemote } = await import('@deepseek-ai/dsh-knowledge-local/remote')
+    expect(knowledgeLocalRemote).toBeDefined()
+    expect(Object.keys(knowledgeLocalRemote as object)).toContain('spec')
+  })
+})
+
 describe('skill plaza remote export map', () => {
   it('declares the remote subpath for the generated runtime module', () => {
     expect(skillPlazaManifest.exports?.['./remote']).toEqual({

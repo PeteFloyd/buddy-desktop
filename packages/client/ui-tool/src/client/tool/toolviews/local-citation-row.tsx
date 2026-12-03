@@ -20,6 +20,10 @@ import { CONVERSATION_NS as NS } from '../../locale.ts'
 /** One hit as `query_documents` returned it, decoded to what the card shows. */
 interface LocalHit {
   readonly filePath: string
+  /** Path the row opens: a derived workbook maps back to its original `.xlsx`. */
+  readonly openPath: string
+  /** Display name, also restored for a derived workbook. */
+  readonly title: string
   readonly text: string
   /** One-based inclusive lines in the original text file, when the server reported them. */
   readonly line?: number
@@ -57,8 +61,11 @@ function decodeHit(value: unknown): LocalHit | undefined {
     .map(path => (Array.isArray(path) ? path.filter((s): s is string => typeof s === 'string').join(' › ') : undefined))
     .filter((s): s is string => s !== undefined && s !== '')
     .at(-1)
+  const target = citationTarget(filePath)
   return {
     filePath,
+    openPath: target.path,
+    title: target.title,
     text: text.trim(),
     ...(page === undefined
       ? {}
@@ -66,6 +73,36 @@ function decodeHit(value: unknown): LocalHit | undefined {
     ...(line === undefined ? {} : { line }),
     ...(heading === undefined ? {} : { heading }),
   }
+}
+
+/**
+ * Map one hit path to the file the employee should open.
+ *
+ * A `.xlsx` is indexed through its derived Markdown
+ * (`<library>/.extracted/<docId>__<original>.md`), so a hit on the derivation
+ * opens the original workbook, which the document preview renders as a table.
+ * Any other path opens itself.
+ * @param filePath - path exactly as the index reported it.
+ * @returns the openable path and its display name.
+ */
+export function citationTarget(filePath: string): { path: string; title: string } {
+  const segments = filePath.split(/[\\/]/u)
+  const derived = segments.lastIndexOf('.extracted')
+  if (derived > 0) {
+    const name = segments[derived + 1] ?? ''
+    const marker = name.indexOf('__')
+    if (marker >= 0) {
+      // `<docId>__<original>.md` — drop the derivation's own extension.
+      const original = name.slice(marker + 2).replace(/\.md$/u, '')
+      if (original !== '') {
+        return {
+          path: [...segments.slice(0, derived), original].join('/'),
+          title: original,
+        }
+      }
+    }
+  }
+  return { path: filePath, title: segments.filter(Boolean).at(-1) ?? filePath }
 }
 
 /**
@@ -115,10 +152,10 @@ export function LocalCitationRow({ toolName, block, openFile, t }: LocalCitation
   if (hits === undefined || hits.length === 0) return null
   const model: ToolDetailsModel = {
     items: hits.map(hit => ({
-      title: hit.filePath.split(/[\\/]/u).filter(Boolean).at(-1) ?? hit.filePath,
+      title: hit.title,
       // The existing local-file link opens the original. Only a text line is a
       // line here; a PDF page is shown as copy, never as line navigation.
-      location: { path: hit.filePath, ...(hit.line === undefined ? {} : { line: hit.line }) },
+      location: { path: hit.openPath, ...(hit.line === undefined ? {} : { line: hit.line }) },
       fields: [
         ...(hit.pages === undefined ? [] : [{ label: '', value: pageLabel(hit.pages) }]),
         ...(hit.heading === undefined ? [] : [{ label: '', value: hit.heading }]),

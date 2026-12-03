@@ -1,0 +1,21 @@
+diff --git a/packages/experimental/liveshare/src/endpoint-classification.ts b/packages/experimental/liveshare/src/endpoint-classification.ts
+index d939756b31..ac9d51c08f 100644
+--- a/packages/experimental/liveshare/src/endpoint-classification.ts
++++ b/packages/experimental/liveshare/src/endpoint-classification.ts
+@@ -125,6 +125,16 @@ export const VIEWER_ENDPOINT_CLASSES = {
+   'buddyAccount/signOut': 'owner-only', // owner Buddy session; the served page never reads it
+   'buddyAccount/watchState': 'owner-only', // owner Buddy session; the served page never reads it
+   'account/watch': 'owner-only', // owner account and sign-in; the served page never reads it
++  // Shanqiao's own personal surfaces: each account's libraries and switches
++  // belong to that employee alone, and a share viewer never reads them.
++  'knowledgeLocal/addDocumentByPath': 'owner-only', // owner's personal libraries
++  'knowledgeLocal/addDocumentUpload': 'owner-only', // owner's personal libraries
++  'knowledgeLocal/createLibrary': 'owner-only', // owner's personal libraries
++  'knowledgeLocal/deleteDocument': 'owner-only', // owner's personal libraries
++  'knowledgeLocal/deleteLibrary': 'owner-only', // owner's personal libraries
++  'knowledgeLocal/getSnapshot': 'owner-only', // owner's personal libraries
++  'skillPlaza/listSkills': 'owner-only', // owner's built-in skill switches
++  'skillPlaza/setSkillEnabled': 'owner-only', // owner's built-in skill switches
+   'account/watchExpiry': 'owner-only', // owner account and sign-in; the served page never reads it
+   'commands/execute': 'owner-only', // owner executes a slash command
+   'job/kill': 'owner-only', // owner background jobs
