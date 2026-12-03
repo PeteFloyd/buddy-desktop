@@ -35,7 +35,8 @@ describe('pinned runtime', () => {
     expect(entry.env.MODEL_NAME).toBe(EMBEDDING_MODEL)
     // Chinese notes can be meaningful below the server's 50-character default.
     expect(entry.env.CHUNK_MIN_LENGTH).toBe('1')
-    expect(entry.toolLoading).toBe('on-demand')
+    // Eager: the plugin dispatches these tools itself, outside any Agent scope.
+    expect(entry.toolLoading).toBe('eager')
   })
 
   it('uses the bundled Node executable when the desktop provides one', () => {

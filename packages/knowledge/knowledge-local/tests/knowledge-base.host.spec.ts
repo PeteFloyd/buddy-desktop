@@ -7,7 +7,7 @@
  * replaced by a recording stub: what these cases prove is this plugin's own
  * bookkeeping, paths, ordering and account fences, not the third-party index.
  */
-import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,7 +18,7 @@ import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-test
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
 import ExcelJS from 'exceljs'
 import KnowledgeLocal, {
-  SERVER_NAME, accountKey, accountLayout, docTypeOf, extractWorkbook, safeFileName,
+  FIRST_USE_TOOL, SERVER_NAME, accountKey, accountLayout, docTypeOf, extractWorkbook, safeFileName,
 } from '../src/index.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -77,7 +77,7 @@ interface Bench {
   settle(check: () => Promise<boolean>): Promise<void>
 }
 
-async function bench(options: { realServer?: boolean } = {}): Promise<Bench> {
+async function bench(options: { realServer?: boolean; holdMount?: boolean; installServer?: boolean } = {}): Promise<Bench> {
   const home = await mkdtemp(join(tmpdir(), 'knowledge-local-'))
   cleanups.push(async () => { await rm(home, { recursive: true, force: true }) })
   process.env.DSH_HOME = join(home, 'home')
@@ -87,11 +87,12 @@ async function bench(options: { realServer?: boolean } = {}): Promise<Bench> {
   const account = fakeAccount()
   await ctx.plugin(account.Account)
   const calls: Bench['calls'] = []
+  await mkdir(join(home, 'calls'), { recursive: true })
   // Stand in for the pinned server's tools unless the case drives a real
   // process: the plugin's own dispatch is what this file mostly proves, and a
   // real 1.14 GB install is not a unit-test input.
   if (options.realServer === true) {
-    await installBarrierServer(home)
+    if (options.installServer !== false) await installBarrierServer(home)
   } else for (const name of ['ingest_file', 'delete_file']) {
     ctx.tools.register(defineTool({
       name: `mcp__${SERVER_NAME}__${name}`,
@@ -107,9 +108,10 @@ async function bench(options: { realServer?: boolean } = {}): Promise<Bench> {
   await ctx.plugin(KnowledgeLocal, {
     documentsRoot: '', packageRoot: join(home, 'package'), databaseRoot: '', modelCache: join(home, 'models'),
     nodeExecutable: process.execPath,
-    ...(options.realServer === true
-      ? { extraEnv: { CALLS_DIR: join(home, 'calls'), BARRIER_DIR: join(home, 'barrier') } }
-      : {}),
+    extraEnv: {
+      CALLS_DIR: join(home, 'calls'),
+      ...(options.holdMount === true ? { BARRIER_DIR: join(home, 'barrier') } : {}),
+    },
   })
   const service = ctx.get('knowledgeLocal') as KnowledgeLocal
   return {
@@ -134,6 +136,14 @@ async function workbook(path: string): Promise<void> {
   sheet.addRow(['', '', ''])
   sheet.addRow(['Q235', 160, 22])
   await book.xlsx.writeFile(path)
+}
+
+/** Everything the fixture servers recorded, across every account root. */
+async function callLog(home: string): Promise<string> {
+  const dir = join(home, 'calls')
+  const names = await readdir(dir).catch(() => [] as string[])
+  const parts = await Promise.all(names.map(async name => await readFile(join(dir, name), 'utf8').catch(() => '')))
+  return parts.join('')
 }
 
 /** Lay the barrier fixture down where `prepared()` expects the pinned server. */
@@ -271,7 +281,7 @@ describe('Personal Knowledge Base Host', () => {
   })
 
   it('never dispatches account A’s work to account B’s server across a held mount', async () => {
-    const b = await bench({ realServer: true })
+    const b = await bench({ realServer: true, holdMount: true })
     b.account.signIn('employee-a')
     await b.settle(async () => (await b.service.getSnapshot()).signedIn)
     const created = await b.service.createLibrary({ name: 'A库' })
@@ -303,13 +313,50 @@ describe('Personal Knowledge Base Host', () => {
     const outcome = await ingesting
     expect(outcome).toMatchObject({ ok: false, code: 'STALE_ACCOUNT' })
     // A's file never reached any mounted server, let alone B's.
-    const callsDir = join(b.home, 'calls')
-    const logged = await readFile(callsDir, 'A.log').catch(() => '')
-    expect(logged).toBe('')
+    expect(await callLog(b.home)).toBe('')
     // A's partial file was cleaned up too.
     await expect(readFile(join(b.home, 'home', 'data', 'knowledge-local', 'libraries',
       accountKey('employee-a'), created.library.id, 'note.md'))).rejects.toThrow()
   })
+
+  it('activates the runtime from the model’s first use and retries pending documents', async () => {
+    // First boot: no runtime is installed yet, so the document is stored and
+    // honestly marked pending rather than claiming an index.
+    const b = await bench({ realServer: true, installServer: false })
+    b.account.signIn('employee-a')
+    await b.settle(async () => (await b.service.getSnapshot()).signedIn)
+    const created = await b.service.createLibrary({ name: '重启库' })
+    if (!created.ok) throw new Error('missing library')
+    const added = await b.service.addDocumentUpload({
+      libraryId: created.library.id, fileName: '说明.md',
+      contentBase64: Buffer.from('# 说明\n重启后仍需可检索').toString('base64'),
+    })
+    if (!added.ok) throw new Error('document was not added')
+    expect(added.document.indexStatus).toBe('pending_runtime')
+
+    // The runtime appears afterwards (the install the employee's machine did
+    // between launches); the page still reads the same manifest, and no search
+    // tool is mounted until the model calls first use.
+    await installBarrierServer(b.home)
+    expect(b.ctx.tools.get(`mcp__${SERVER_NAME}__query_documents`)).toBeUndefined()
+    const activation = await b.ctx.tools.execute({
+      calls: [{
+        type: 'tool-call', id: 'first-use' as never,
+        name: FIRST_USE_TOOL, arguments: '{}',
+      }],
+      signal: new AbortController().signal,
+    })
+    const result = activation.results[0]?.result
+    expect(result?.isError).not.toBe(true)
+    expect(String(result?.value)).toContain('个人知识库已就绪')
+
+    // The runtime is now live and the pending document was re-ingested.
+    expect(b.ctx.tools.get(`mcp__${SERVER_NAME}__query_documents`)).toBeDefined()
+    // The fixture names its log after the account root it was started for.
+    expect(await callLog(b.home)).toContain('ingest_file')
+    const snapshot = await b.service.getSnapshot()
+    expect(snapshot.documents[0]?.indexStatus).toBe('ready')
+  }, 20_000)
 
   it('publishes the account’s library scopes in the model guidance', async () => {
     const b = await bench()

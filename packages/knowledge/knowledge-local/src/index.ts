@@ -19,6 +19,7 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-buddy-account'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
 import { KnowledgePreparer, prepared } from './prepare.ts'
@@ -58,6 +59,16 @@ export const EMBEDDING_MODEL = 'Xenova/all-MiniLM-L6-v2'
 
 /** Largest file accepted from the renderer, in bytes. */
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+/**
+ * The model's first use of personal documents.
+ *
+ * A conversation that never uploads anything still needs a way to start this
+ * account's server: this tool mounts it, reconciles the index with every
+ * library on disk, and retries documents that were stored while no runtime was
+ * available. The MCP tools themselves appear once the server is mounted.
+ */
+export const FIRST_USE_TOOL = 'prepare_personal_documents'
 
 /** Deployment settings. */
 export interface Config {
@@ -122,7 +133,10 @@ export function knowledgeServerEntry(config: Config, paths: AccountPaths) {
       ...(config.extraEnv ?? {}),
     },
     startupTimeoutMs: 600_000,
-    toolLoading: 'on-demand' as const,
+    // Registered eagerly: this plugin dispatches the same tools itself (with no
+    // Agent), and the on-demand loader only exists inside an Agent's scope. One
+    // account-wide server also means one tool set for every conversation.
+    toolLoading: 'eager' as const,
   }
 }
 
@@ -165,6 +179,38 @@ export class KnowledgeLocalService extends TypertRemoteService {
   }) {
     super(ctx, 'knowledgeLocal', { namespace: 'knowledgeLocal' })
     this.config = config
+    ctx.effect(() => ctx.tools.register(defineTool({
+      name: FIRST_USE_TOOL,
+      description: [
+        'Prepare the employee\'s own personal knowledge base ("个人知识库") for this conversation.',
+        'Use it the first time their documents are needed; it starts the local search runtime,',
+        'reconciles every library with the files on disk, and retries documents still waiting for',
+        'the runtime. Afterwards the `mcp__local-knowledge__*` tools are available.',
+      ].join(' '),
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value: string) => [{ type: 'text', text: value }],
+      },
+      execute: async (_args: unknown, exec: { signal: AbortSignal }) => {
+        exec.signal.throwIfAborted()
+        const owner = this.owner
+        if (owner === undefined) return '请先登录山桥账号后再使用个人知识库。'
+        const epoch = owner.epoch
+        try {
+          await this.mount(owner)
+        } catch (error) {
+          if (this.active(epoch, owner.userId) !== owner) return '个人知识库已随账号切换关闭，请重试。'
+          return `个人知识库首次准备失败：${error instanceof Error ? error.message : String(error)}`
+        }
+        if (this.active(epoch, owner.userId) !== owner) return '个人知识库已随账号切换关闭，请重试。'
+        const pending = await this.retryPending(owner, epoch)
+        if (this.active(epoch, owner.userId) !== owner) return '个人知识库已随账号切换关闭，请重试。'
+        return pending === 0
+          ? '个人知识库已就绪，可继续检索或添加资料。'
+          : `个人知识库已就绪，仍有 ${pending} 份资料未完成入库，请稍后再试。`
+      },
+    })), 'knowledge-local: first use')
     ctx.effect(() => ctx.systemPrompt.section({
       name: 'local-knowledge-libraries',
       order: ctx.systemPrompt.getSectionOrder('MCP_SERVERS'),
@@ -300,6 +346,34 @@ export class KnowledgeLocalService extends TypertRemoteService {
     return owner
   }
 
+  /**
+   * Re-ingest every document that was stored while the runtime was unavailable.
+   * @param owner - owner the work was accepted under.
+   * @param epoch - that owner's generation.
+   * @returns how many documents are still not indexed.
+   */
+  private async retryPending(owner: Owner, epoch: number): Promise<number> {
+    const manifest = await readManifest(owner.layout)
+    if (this.active(epoch, owner.userId) !== owner) return 0
+    const pending = manifest.documents.filter(entry => entry.indexStatus !== 'ready')
+    if (pending.length === 0) return 0
+    const settled = new Map<string, KnowledgeDocumentRecord>()
+    for (const entry of pending) {
+      const indexed = await this.call(owner, epoch, 'ingest_file', {
+        filePath: entry.extractedPath ?? entry.filePath,
+      })
+      if (this.active(epoch, owner.userId) !== owner) return pending.length - settled.size
+      if (indexed === undefined) continue
+      const { indexError: _dropped, ...ready } = entry
+      settled.set(entry.id, { ...ready, indexStatus: 'ready', updatedAt: new Date().toISOString() })
+    }
+    if (settled.size > 0) {
+      manifest.documents = manifest.documents.map(entry => settled.get(entry.id) ?? entry)
+      await writeManifest(owner.layout, manifest)
+    }
+    return pending.length - settled.size
+  }
+
   /** Run one mutation on the account's serial queue. */
   private serial<T>(work: () => Promise<T>): Promise<T> {
     const next = this.chain.then(work, work)
@@ -333,14 +407,7 @@ export class KnowledgeLocalService extends TypertRemoteService {
       })
       return batch.results[0]?.result?.value
     }
-    if (this.ctx.tools.get(name) === undefined) {
-      // The server publishes its tools on demand; load exactly the one this
-      // operation needs before calling it.
-      const loader = `mcp__${SERVER_NAME}__load_tools`
-      if (this.ctx.tools.get(loader) === undefined) return undefined
-      await invoke(loader, { tools: [tool] })
-      if (this.ctx.tools.get(name) === undefined) return undefined
-    }
+    if (this.ctx.tools.get(name) === undefined) return undefined
     const value = await invoke(name, args)
     if (this.active(epoch, owner.userId) !== owner) return undefined
     return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined

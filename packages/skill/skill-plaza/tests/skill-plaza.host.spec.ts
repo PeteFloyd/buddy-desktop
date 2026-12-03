@@ -65,7 +65,7 @@ async function bench(): Promise<{
   account: ReturnType<typeof fakeAccount>
   plaza: SkillPlazaService
   changes: () => number
-  settled: () => Promise<void>
+  settled: (check?: () => Promise<boolean>) => Promise<void>
 }> {
   const root = await mkdtemp(join(tmpdir(), 'skill-plaza-'))
   cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
