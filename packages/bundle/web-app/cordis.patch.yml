@@ -399,8 +399,16 @@
       name: '@deepseek-ai/dsh-client-ui-chat'
 
     # Official occupants for the sidebar brand slots and the home whale frame layer.
+    # Desktop replaces both with Shanqiao's party mark and slogan, so the official
+    # whale must not paint behind the branded hero.
     - id: ui-brand-official
       name: '@deepseek-ai/dsh-client-ui-brand-official'
+      disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
+
+    # Shanqiao sidebar identity and blank-home hero; desktop only.
+    - id: ui-brand-shanqiao
+      name: '@deepseek-ai/dsh-client-ui-brand-shanqiao'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
 
     - id: ui-attachment
       name: '@deepseek-ai/dsh-client-ui-attachment'

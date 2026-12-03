@@ -154,7 +154,10 @@ export function HeroShell({ t, renderSlot, headline, children }: HeroShellProps)
           </span>
           <span className={css.titleGroup}>
             {/* Own element: keeps the headline text addressable apart from the badge. */}
-            <span>{headline ?? t('hero.headline')}</span>
+            {/* An owner headline (a review banner) replaces both slot and badge. */}
+            {headline === undefined
+              ? renderSlot('conversation.hero.headline', {}, { fallback: <span>{t('hero.headline')}</span> })
+              : <span>{headline}</span>}
             {headline === undefined && <span className={css.previewBadge}>{t('hero.preview')}</span>}
           </span>
         </div>

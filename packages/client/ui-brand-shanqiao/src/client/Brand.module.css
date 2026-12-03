@@ -1,0 +1,48 @@
+/* Shanqiao's brand artwork. The mark is the party emblem's triple peak, drawn
+   as a raster provided by the product; sizing is the only geometry owned here. */
+
+.sidebarMark {
+  display: block;
+  object-fit: contain;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.sidebarName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.heroMark {
+  display: block;
+  object-fit: contain;
+  transform-origin: 50% 60%;
+  color: var(--dsw-alias-label-primary);
+}
+
+/* Soft float while the hero mark is hovered, mirroring the prototype's gentle
+   drift; only when the reader allows motion. */
+@keyframes shanqiao-hero-float {
+  0%,
+  100% {
+    transform: none;
+  }
+
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .heroMark:hover {
+    animation: shanqiao-hero-float 1.6s ease-in-out infinite;
+  }
+}
+
+.heroHeadline {
+  color: var(--dsw-alias-label-primary);
+}

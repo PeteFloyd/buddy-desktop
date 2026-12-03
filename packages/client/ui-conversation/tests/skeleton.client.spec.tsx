@@ -217,6 +217,8 @@ function mount(
       seatOwners.push({ key, owner })
     }
     if (key === 'conversation.hero.workspace') { pickerOwner = owner; return null }
+    // Unoccupied single slots render their fallback, as the registry does.
+    if (key === 'conversation.hero.headline') return opts?.fallback ?? null
     if (key === 'conversation.hero.frame') {
       // A hoc slot with no layers renders its content unchanged.
       frameOwners.push(owner as HeroFrameOwnerProps)
@@ -433,12 +435,17 @@ function mount(
 
 describe('Hero chrome', () => {
   it('renders the English preview badge through the hero locale seat', () => {
-    const renderSlot = vi.fn<(key: string, owner: object, opts?: { fallback?: ReactNode }) => ReactNode>(() => null)
+    // Unoccupied slots render their fallback, as the registry does.
+    const renderSlot = vi.fn<(key: string, owner: object, opts?: { fallback?: ReactNode }) => ReactNode>(
+      (_key, _owner, opts) => opts?.fallback ?? null,
+    )
     const view = render(<HeroShell t={makeTranslate(en, commonEn)} renderSlot={renderSlot as never} />)
     expect(view.getByText('Into the Unknown')).toBeTruthy()
     expect(view.getByText('Preview')).toBeTruthy()
-    expect(renderSlot).toHaveBeenCalledOnce()
-    expect(renderSlot.mock.calls[0]?.[0]).toBe('conversation.hero.brand.mark')
+    expect(renderSlot.mock.calls.map(call => call[0])).toEqual([
+      'conversation.hero.brand.mark',
+      'conversation.hero.headline',
+    ])
     const brandMarkOwner = renderSlot.mock.calls[0]?.[1]
     if (brandMarkOwner === undefined || !('size' in brandMarkOwner) || !('className' in brandMarkOwner)) {
       throw new Error('hero brand-mark owner must provide size and className')
@@ -446,6 +453,20 @@ describe('Hero chrome', () => {
     expect(brandMarkOwner.size).toBe(34)
     expect(brandMarkOwner.className).toBeTypeOf('string')
     expect(renderSlot.mock.calls[0]?.[2]?.fallback).toBeTruthy()
+    // The headline slot's fallback is the default copy, not the preview badge.
+    expect(renderSlot.mock.calls[1]?.[2]?.fallback).toBeTruthy()
+    expect(renderSlot.mock.calls[1]?.[1]).toEqual({})
+  })
+
+  it('renders an occupied headline slot in place of the default copy and keeps the badge', () => {
+    const renderSlot = vi.fn<(key: string, owner: object, opts?: { fallback?: ReactNode }) => ReactNode>(
+      (key, _owner, opts) => key === 'conversation.hero.headline' ? <span>领路先行 尽善尽美</span> : opts?.fallback ?? null,
+    )
+    const view = render(<HeroShell t={makeTranslate(en, commonEn)} renderSlot={renderSlot as never} />)
+    expect(view.getByText('领路先行 尽善尽美')).toBeTruthy()
+    expect(view.queryByText('Into the Unknown')).toBeNull()
+    // The product badge still rides the branded headline.
+    expect(view.getByText('Preview')).toBeTruthy()
   })
 
   it('shows an owner headline instead of the default headline and preview badge', () => {

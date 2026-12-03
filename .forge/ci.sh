@@ -26,6 +26,8 @@ for p in \
   packages/knowledge/knowledge-policy/tests \
   packages/client/ui-tool/tests/policy-citation-row.client.spec.tsx \
   packages/client/ui-tool/tests/assembly-surfaces.client.spec.tsx \
+  packages/client/ui-brand-shanqiao/tests/brand.client.spec.tsx \
+  packages/client/ui-conversation/tests/skeleton.client.spec.tsx \
   packages/client/ui-tool/tests/local-citation-row.client.spec.tsx \
   packages/api/remotes/tests/remote-import.client.spec.ts \
   packages/llm/llm-buddy-account/tests \
