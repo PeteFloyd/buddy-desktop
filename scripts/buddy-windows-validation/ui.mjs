@@ -220,10 +220,28 @@ async function selectSession(key, directory) {
   await session.click()
   await poll(async () => await session.getAttribute('aria-selected') === 'true')
 }
+/**
+ * Leave a full-page main panel (the personal knowledge base, the plaza) and
+ * return to the conversation, where the composer and the model menu live.
+ * The panel tabs stay mounted, so clicking the session row is what selects chat.
+ */
+async function returnToChat() {
+  const composer = page.locator('[data-composer-input][contenteditable="true"]')
+  if (await composer.count() && await composer.last().isVisible()) return
+  const selected = page.locator('[data-row-key^="session:"][aria-selected="true"]').first()
+  if (await selected.count()) { await selected.click(); }
+  else {
+    const first = page.locator('[data-row-key^="session:"]').first()
+    await first.waitFor()
+    await first.click()
+  }
+  await poll(async () => await composer.last().isVisible(), 60_000)
+}
 async function ask(id, text, steps, timeout = 90_000) {
   const expected = gateway.control.plan({ id, steps }).expectedModel
   let plan, modelSelection
   try {
+    await returnToChat()
     assert.equal(expected, defaultModelId, 'The controlled gateway catalog must publish the required desktop default model')
     assert.equal(await page.locator('[data-model-menu]').filter({ visible: true }).count(), 0, 'The model menu must remain closed during default-model acceptance')
     const label = page.locator('[data-composer-card]').filter({ visible: true }).last().locator('button[aria-haspopup="menu"] [data-provider-id][data-model-id]')
@@ -574,7 +592,7 @@ try {
     await action.click()
     await poll(async () => (await action.innerText()) === before, 60_000)
     await dialog.getByRole('button', { name: '关闭', exact: true }).click()
-    await page.locator('[data-row-key^="session:"][aria-selected="true"]').last().click()
+    await returnToChat()
     return { cards: 6, summary: summary.trim(), toggle: { before, afterToggle, restored: before } }
   }, ['phase3-brand-and-sidebar-order'])
   // ---- Phase 3: personal knowledge base (S4 / S5) ---------------------------
