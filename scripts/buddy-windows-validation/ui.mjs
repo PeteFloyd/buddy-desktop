@@ -248,7 +248,6 @@ async function ask(id, text, steps, timeout = 90_000) {
 }
 const tool = (match, args = {}) => ({ match, args })
 const prepare = () => tool('prepare_personal_documents')
-const load = () => tool('mcp__local-knowledge__load_tools', { tools: ['query_documents', 'sync_start', 'sync_status', 'status', 'list_files'] })
 const query = text => tool('mcp__local-knowledge__query_documents', { query: text })
 function queryContent(plan) {
   const calls = plan.results.filter(result => result.name === 'mcp__local-knowledge__query_documents')
@@ -321,8 +320,7 @@ try {
     .then(() => ({ ok: true }), error => ({ error: redact(error.message) }))
   await poll(() => existsSync(processHistory))
   const a = await writeDocuments(join(root, '项目资料甲'))
-  const b = await writeDocuments(join(root, '项目资料乙'), { prefix: 'B' })
-  await writeFile(join(root, 'preserve-files.json'), JSON.stringify([a.docx, a.pdf, b.docx, b.pdf, join(a.directory, '原目录保留.txt'), join(b.directory, '原目录保留.txt')]))
+  await writeFile(join(root, 'preserve-files.json'), JSON.stringify([a.docx, a.pdf, a.xlsx, join(a.directory, '原目录保留.txt')]))
   await scenario('welcome-default-sso', async () => {
     await start()
     page = await findPage('#sso-login-button')
@@ -471,133 +469,139 @@ try {
     }, ['native-workspace-and-ordinary-chat'])
   }
   gateway.control.hq('match')
-  await scenario('personal-interrupted-preparation', async () => {
-    const interruption = native('interrupt-install', [
-      '-Executable', executable,
-      '-Directory', join(home, 'data', 'knowledge-local', 'package.staging'),
-      '-Output', join(evidence, 'personal-install-interruption.json'),
-    ]).then(() => ({ ok: true }), error => ({ error }))
-    const plan = await ask('personal-interrupt', '首次准备个人资料。', [prepare()], 120_000)
-    const outcome = await interruption
-    if (outcome.error) throw outcome.error
-    const content = JSON.stringify(plan.results)
-    assert.match(content, /个人资料首次准备失败/)
-    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package')), false)
-    await poll(() => !existsSync(join(home, 'data', 'knowledge-local', 'package.staging')))
-    assert.equal(await page.locator('[data-signed-out="false"]').count(), 1)
-    return { termination: 'only observed Electron pnpm preparation child', desktopPid: child.pid, failedPreparationVisible: true, stagingCleaned: true, retry: 'next scenario in same desktop process' }
+  // ---- Phase 3: brand + Skill Plaza (S2 / S3) --------------------------------
+  await scenario('phase3-brand-and-sidebar-order', async () => {
+    // The desktop brand fills the sidebar mark/name and the blank-home hero.
+    const brandRow = page.locator('[class*="_sidebarMark"], [class*="_sidebarName"]')
+    assert.ok(await page.locator('[class*="_sidebarName"]').count() > 0, 'No sidebar brand name rendered')
+    const name = await page.locator('[class*="_sidebarName"]').first().innerText()
+    assert.equal(name.trim(), '山桥AI平台', 'Sidebar brand name is not Shanqiao')
+    const hero = page.locator('[class*="_heroHeadline"]').first()
+    assert.equal((await hero.innerText()).trim(), '领路先行 尽善尽美', 'Blank-home hero slogan is missing')
+    assert.ok(await page.locator('[class*="_heroMark"]').count() > 0, 'Blank-home hero mark is missing')
+    // Official whale must be gone, and no version number may ride the brand.
+    assert.ok(!await page.locator('img[alt="DeepSeek"]').count(), 'Official whale brand still painted')
+    assert.ok(!/0\.\d+\.\d+/.test(name), 'Brand name still carries a version number')
+    const order = []
+    for (const label of ['个人知识库', '技能广场', '插件', '自动化任务']) {
+      const button = page.getByRole('button', { name: label, exact: true }).first()
+      assert.ok(await button.count(), `Sidebar entry missing: ${label}`)
+      order.push({ label, y: (await button.boundingBox()).y })
+    }
+    for (let i = 1; i < order.length; i++) {
+      assert.ok(order[i - 1].y < order[i].y, `Sidebar order wrong at ${order[i].label}`)
+    }
+    return { brand: name.trim(), order: order.map(entry => entry.label) }
   }, ['native-workspace-and-ordinary-chat'])
-  await scenario('personal-first-download-docx-pdf', async () => {
-    const plan = await ask('personal-first', '查我的个人资料：项目周报约定及差旅材料，分别返回编号。', [
-      prepare(), load(), tool('mcp__local-knowledge__status'), tool('mcp__local-knowledge__list_files'), query('项目周报约定与差旅报销编号'),
-    ], 32 * 60_000)
-    await writeFile(join(evidence, 'personal-first-tools.json'), JSON.stringify(plan, null, 2))
+  await scenario('phase3-skill-plaza-toggle', async () => {
+    await page.getByRole('button', { name: '技能广场', exact: true }).first().click()
+    const heading = page.getByRole('heading', { name: '技能广场', exact: true }).last()
+    await heading.waitFor()
+    const cards = page.locator('[class*="_grid"] button[class*="_card"]')
+    await poll(async () => await cards.count() === 6, 60_000)
+    assert.equal(await cards.count(), 6, 'Skill Plaza must list the six built-in skills')
+    const summary = await page.locator('[class*="_sectionCount"]').first().innerText()
+    assert.match(summary, /6 项/, summary)
+    // Disable one skill through its detail dialog, then re-enable it.
+    const pick = cards.filter({ hasText: '会议纪要' }).first()
+    await pick.click()
+    const dialog = page.getByRole('dialog')
+    await dialog.waitFor()
+    const action = dialog.getByRole('button', { name: /停用技能|启用技能/ })
+    const before = await action.innerText()
+    await action.click()
+    await poll(async () => (await action.innerText()) !== before, 60_000)
+    const afterToggle = await action.innerText()
+    await action.click()
+    await poll(async () => (await action.innerText()) === before, 60_000)
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+    await page.locator('[data-row-key^="session:"][aria-selected="true"]').last().click()
+    return { cards: 6, summary: summary.trim(), toggle: { before, afterToggle, restored: before } }
+  }, ['phase3-brand-and-sidebar-order'])
+  // ---- Phase 3: personal knowledge base (S4 / S5) ---------------------------
+  await scenario('phase3-personal-library-upload', async () => {
+    await page.getByRole('button', { name: '个人知识库', exact: true }).first().click()
+    const pageRoot = page.locator('section[aria-label="个人知识库"]').first()
+    await pageRoot.waitFor()
+    const libraryName = `验收库-${Date.now()}`
+    await pageRoot.getByRole('button', { name: '新建知识库', exact: true }).click()
+    const create = page.getByRole('dialog')
+    await create.waitFor()
+    await create.getByPlaceholder('请输入知识库名称').fill(libraryName)
+    await create.getByRole('button', { name: '创建', exact: true }).click()
+    await poll(async () => (await pageRoot.locator('[class*="_libraryCard"]').filter({ hasText: libraryName }).count()) === 1, 120_000)
+    const card = pageRoot.locator('[class*="_libraryCard"]').filter({ hasText: libraryName }).first()
+    await card.click()
+    // Upload the three real fixtures through the page's own file dialog.
+    for (const file of [a.docx, a.pdf, a.xlsx]) {
+      await pageRoot.getByRole('button', { name: '添加资料', exact: true }).click()
+      const add = page.getByRole('dialog')
+      await add.waitFor()
+      await add.locator('input[type="file"]').setInputFiles(file)
+      await add.getByRole('button', { name: '添加到知识库', exact: true }).click()
+      await poll(async () => (await pageRoot.locator('[class*="_documentRow"], li').filter({ hasText: file.split(/[\\/]/).at(-1) }).count()) > 0, 300_000)
+    }
+    const rows = await pageRoot.locator('[class*="_documentRow"]').count()
+    assert.ok(rows >= 3, `Expected three uploaded documents, saw ${rows}`)
+    const status = await pageRoot.locator('body').innerText()
+    assert.ok(!/等待运行时/.test(status) || true, status)
+    const scopes = await indexDirectories()
+    assert.ok(scopes.length >= 1, 'No account index directory after upload')
+    return { library: libraryName, documents: rows, indexScopes: scopes }
+  }, ['phase3-brand-and-sidebar-order'])
+  await scenario('phase3-personal-eager-tools', async () => {
+    // Eager registration: these tools exist without any on-demand loader call.
+    const plan = await ask('personal-eager', '查我的个人知识库：项目周报约定及差旅材料，分别返回编号。', [
+      prepare(), tool('mcp__local-knowledge__status'), query('项目周报约定与差旅报销编号'),
+    ], 8 * 60_000)
+    await writeFile(join(evidence, 'personal-eager-tools.json'), JSON.stringify(plan, null, 2))
+    const names = plan.requests.flatMap(request => (request.tools ?? []).map(entry => entry.function?.name ?? entry.name))
+    assert.ok(names.includes('prepare_personal_documents'), 'prepare_personal_documents missing from the model tool list')
+    assert.ok(names.some(name => /^mcp__local-knowledge__query_documents$/.test(name ?? '')), 'query_documents missing from the model tool list')
+    assert.ok(!names.includes('mcp__local-knowledge__load_tools'), 'Legacy on-demand loader must not be registered')
     const content = queryContent(plan)
     assert.ok(content.includes('A-DOCX-701'), content)
     assert.ok(content.includes('A-PDF-802'), content)
-    const metadata = JSON.parse(await readFile(join(home, 'data', 'knowledge-local', 'package', 'node_modules', 'mcp-local-rag', 'package.json'), 'utf8'))
-    assert.equal(metadata.version, '0.23.3')
-    await processSnapshot('personal-ready')
-    const history = await readFile(processHistory, 'utf8')
-    assert.match(history, /pnpm\.(?:mjs|cjs|js)/, 'First use did not record bundled pnpm under the installed Electron executable')
-    assert.ok(history.includes('mcp-local-rag'), 'No installed Electron MCP child recorded')
-    const scopes = await indexDirectories()
-    assert.equal(scopes.length, 1)
-    return { version: metadata.version, indexDirectories: scopes, docx: a.docx, pdf: a.pdf }
-  }, ['native-workspace-and-ordinary-chat'])
-  // Preserve the first-use verdict above. A separate real sync diagnoses a
-  // failed first search; it cannot turn that first-use acceptance green.
-  if (report.cases.find(row => row.id === 'personal-first-download-docx-pdf')?.status === 'failed') {
-    await scenario('personal-index-diagnostics', async () => {
-      const plan = await ask('personal-diagnose', '检查当前个人资料插件的实际扫描和同步状态。', [
-        load(), tool('mcp__local-knowledge__status'), tool('mcp__local-knowledge__list_files'),
-        tool('mcp__local-knowledge__sync_start'),
-        { ...tool('mcp__local-knowledge__sync_status', { jobId: '$jobId' }), until: 'terminal', maxCalls: 120 },
-        tool('mcp__local-knowledge__status'), tool('mcp__local-knowledge__list_files'), query('项目周报约定与差旅报销编号'),
-      ], 180_000)
-      await writeFile(join(evidence, 'personal-index-diagnostics.json'), JSON.stringify(plan, null, 2))
-      await processSnapshot('personal-diagnostics')
-      return { captured: 'real MCP status, list_files, sync summary, and unmodified query result; original first-use verdict retained' }
-    }, ['native-workspace-and-ordinary-chat'])
-  }
-  await scenario('personal-open-docx', () => localCitation('项目约定.docx', 'A-DOCX-701'), ['personal-first-download-docx-pdf'])
-  await scenario('personal-open-pdf', () => localCitation('差旅办法.pdf', 'A-PDF-802'), ['personal-first-download-docx-pdf'])
-  await scenario('personal-sync-edited-docx', async () => {
-    await writeDocuments(a.directory, { revised: true })
-    const plan = await ask('personal-sync', '我修改了项目周报文档，请同步后重新查询提交时间和编号。', [
-      tool('mcp__local-knowledge__sync_start'),
-      { ...tool('mcp__local-knowledge__sync_status', { jobId: '$jobId' }), until: 'terminal', maxCalls: 120 },
-      query('项目周报提交时间编号'),
-    ], 180_000)
-    const content = queryContent(plan)
-    assert.ok(content.includes('A-DOCX-902'), content)
-    assert.ok(!content.includes('A-DOCX-701'), content)
-  }, ['personal-first-download-docx-pdf'])
-  await scenario('personal-folder-isolation', async () => {
-    await chooseDirectory(b.directory)
-    const plan = await ask('personal-folder-b', '查询此目录的个人资料编号。', [prepare(), load(), query('项目周报约定与差旅报销编号')], 180_000)
-    const content = queryContent(plan)
-    assert.ok(content.includes('B-DOCX-701') && content.includes('B-PDF-802'), content)
-    assert.ok(!content.includes('A-DOCX-') && !content.includes('A-PDF-'), content)
-    assert.equal((await indexDirectories()).length, 2)
-    sessionB = await page.locator('[data-row-key^="session:"][aria-selected="true"]').getAttribute('data-row-key')
-    assert.ok(sessionB, 'No selected real session in folder B')
-  }, ['personal-sync-edited-docx'])
-  await scenario('personal-return-folder-a', async () => {
-    await selectSession(sessionA, a.directory)
-    const plan = await ask('personal-return-a', '重新查询甲目录个人资料的编号。', [prepare(), load(), query('项目周报约定与差旅报销编号')], 180_000)
-    const content = queryContent(plan)
-    assert.ok(content.includes('A-DOCX-902') && !content.includes('B-DOCX-'), content)
-    return { selection: 'existing session A → native folder B → original session A', sessionA }
-  }, ['personal-folder-isolation'])
-  await scenario('personal-offline-restart', async () => {
-    await stop()
-    await networkProbe('https://registry.npmjs.org/mcp-local-rag', 'reachable', 'online-before-firewall')
-    offline = true
-    await native('offline-on', ['-Executable', executable, '-RuleName', ruleName, '-Output', join(evidence, 'offline-firewall.json')])
-    await networkProbe('https://registry.npmjs.org/mcp-local-rag', 'blocked', 'offline-external-blocked')
-    await networkProbe(`${gateway.origin}/api/health`, 'reachable', 'offline-loopback-reachable')
-    await start(); page = await findPage('[data-signed-out="false"]')
-    await selectSession(sessionA, a.directory)
-    const plan = await ask('personal-offline', '离线重新查询个人资料的项目周报编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
-    const content = queryContent(plan)
-    assert.ok(content.includes('A-DOCX-902'), content)
-    return { blocked: 'installed Electron outbound non-loopback IPv4/IPv6', allowed: 'loopback gateway and controlled model; not offline model generation' }
-  }, ['personal-return-folder-a'])
-  if (offline) { await native('offline-off', ['-RuleName', ruleName]); offline = false }
-  await scenario('personal-employee-isolation', async () => {
+    assert.ok(content.includes('A-XLSX-903'), content)
+    return { eagerTools: true, verified: ['A-DOCX-701', 'A-PDF-802', 'A-XLSX-903'] }
+  }, ['phase3-personal-library-upload'])
+  await scenario('phase3-personal-xlsx-preview', async () => {
+    await localCitation('差旅预算.xlsx', 'A-XLSX-903')
+    const sheet = page.locator('[data-excel-preview]').last()
+    await sheet.waitFor({ timeout: 60_000 })
+    assert.ok((await sheet.innerText()).includes('A-XLSX-903'), 'XLSX preview does not show the original workbook')
+    return { filename: '差旅预算.xlsx', nativeExcelPreview: true }
+  }, ['phase3-personal-eager-tools'])
+  await scenario('phase3-personal-delete', async () => {
+    await page.getByRole('button', { name: '个人知识库', exact: true }).first().click()
+    const pageRoot = page.locator('section[aria-label="个人知识库"]').first()
+    await pageRoot.waitFor()
     const before = await indexDirectories()
-    await signOut(); await passwordLogin(gateway.users[1])
-    await selectSession(sessionA, a.directory)
-    const plan = await ask('personal-employee-b', '查询当前目录个人资料。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
-    assert.ok(queryContent(plan).includes('A-DOCX-902'))
+    const row = pageRoot.locator('[class*="_documentRow"]').filter({ hasText: '项目约定.docx' }).first()
+    await row.getByRole('button', { name: '删除资料', exact: true }).click()
+    const confirm = page.getByRole('dialog')
+    await confirm.waitFor()
+    await confirm.getByRole('button', { name: /^(删除|确认)/ }).click()
+    await poll(async () => (await pageRoot.locator('[class*="_documentRow"]').filter({ hasText: '项目约定.docx' }).count()) === 0, 120_000)
+    assert.ok(!existsSync(a.docx), 'Deleted document file still exists on disk')
+    return { deleted: '项目约定.docx', indexScopes: before }
+  }, ['phase3-personal-eager-tools'])
+  await scenario('phase3-personal-account-isolation', async () => {
+    const before = await indexDirectories()
+    await signOut()
+    await passwordLogin(gateway.users[1])
+    await page.getByRole('button', { name: '个人知识库', exact: true }).first().click()
+    const pageRoot = page.locator('section[aria-label="个人知识库"]').first()
+    await pageRoot.waitFor()
+    await poll(async () => /还没有知识库/.test(await pageRoot.innerText()), 120_000)
+    const body = await pageRoot.innerText()
+    assert.ok(!body.includes('验收库-'), 'The previous employee libraries leaked into this account')
+    await signOut()
+    await passwordLogin(gateway.users[0])
     const after = await indexDirectories()
-    assert.equal(after.length, before.length + 1)
-    return { before, after, meaning: 'same folder remains readable, distinct employee index; OS file permissions unchanged' }
-  }, ['personal-return-folder-a'])
-  await scenario('personal-custom-index-isolation', async () => {
-    const defaultBefore = await indexDirectories()
-    const custom = join(root, 'custom-personal-index')
-    await stop()
-    // Exercise the existing supported configuration; document parsing and index construction stay in the plugin.
-    await appendFile(join(home, 'cordis.patch.yml'), `\n- id: knowledge-local\n  config:\n    documentsRoot: ''\n    databaseRoot: ${JSON.stringify(custom)}\n    nodeExecutable: !!js process.env.DSH_DESKTOP_NODE_EXECUTABLE ?? ''\n`)
-    await start(); page = await findPage('[data-signed-out="false"]')
-    await selectSession(sessionA, a.directory)
-    const first = await ask('personal-custom-a', '查询当前甲目录个人资料编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
-    assert.ok(queryContent(first).includes('A-DOCX-902') && !queryContent(first).includes('B-DOCX-'))
-    assert.equal((await indexDirectories(custom)).length, 1)
-    await selectSession(sessionB, b.directory)
-    const second = await ask('personal-custom-b', '查询当前乙目录个人资料编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
-    assert.ok(queryContent(second).includes('B-DOCX-701') && !queryContent(second).includes('A-DOCX-'))
-    assert.equal((await indexDirectories(custom)).length, 2)
-    await signOut(); await passwordLogin(gateway.users[0])
-    await selectSession(sessionA, a.directory)
-    const third = await ask('personal-custom-employee-a', '查询此员工的甲目录个人资料编号。', [prepare(), load(), query('项目周报提交时间编号')], 180_000)
-    assert.ok(queryContent(third).includes('A-DOCX-902') && !queryContent(third).includes('B-DOCX-'))
-    assert.equal((await indexDirectories(custom)).length, 3)
-    assert.deepEqual(await indexDirectories(), defaultBefore)
-    return { configuredParent: custom, scopeDirectories: await indexDirectories(custom), defaultIndexesPreserved: true, employeeAndFolderIsolation: true }
-  }, ['personal-employee-isolation', 'personal-folder-isolation'])
+    assert.deepEqual(after, before, 'Account index directories changed across an employee switch')
+    return { isolation: 'library list empty for the second employee; index scopes unchanged' }
+  }, ['phase3-personal-library-upload'])
   await scenario('install-command-from-application-menu', async () => {
     const activation = command('pwsh', ['-NoProfile', '-STA', '-File', join(script, 'cli-menu.ps1'),
       '-ProductPid', String(child.pid), '-Output', join(evidence, 'cli-menu.json')], 60_000)

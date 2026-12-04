@@ -53,6 +53,9 @@
     "src"
   ],
   "license": "MIT",
+  "dependencies": {
+    "exceljs": "4.4.0"
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~",
     "@deepseek-ai/dsh-home-paths": "workspace:*",
@@ -60,7 +63,6 @@
     "@deepseek-ai/dsh-buddy-account": "workspace:*",
     "@deepseek-ai/dsh-typert-protocol": "workspace:*",
     "@deepseek-ai/dsh-tools": "workspace:*",
-    "exceljs": "4.4.0",
     "zod": "4.6.6"
   },
   "devDependencies": {

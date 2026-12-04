@@ -15082,6 +15082,10 @@ importers:
         version: link:../../core/tools
 
   packages/knowledge/knowledge-local:
+    dependencies:
+      exceljs:
+        specifier: 4.4.0
+        version: 4.4.0(patch_hash=c1bf8ac8f319dab382f08e3a669b715e691d46c703ac5a4163eb383fbedd1d48)
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: workspace:~
@@ -15128,9 +15132,6 @@ importers:
       '@testing-library/react':
         specifier: ^16.3.3
         version: 16.3.3(@testing-library/dom@10.4.2)(@types/react-dom@18.3.7(@types/react@18.3.31))(@types/react@18.3.31)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
-      exceljs:
-        specifier: 4.4.0
-        version: 4.4.0(patch_hash=c1bf8ac8f319dab382f08e3a669b715e691d46c703ac5a4163eb383fbedd1d48)
       react:
         specifier: ^18.2.0
         version: 18.3.1
