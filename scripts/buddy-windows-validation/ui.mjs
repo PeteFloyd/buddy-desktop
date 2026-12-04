@@ -39,6 +39,7 @@ const report = {
 let gateway, child, browser, page, launchNumber = 0
 let offline = false
 let sessionA
+let personalLibraryId
 let sessionB
 let processWatch
 const processHistory = join(evidence, 'installed-process-history.jsonl')
@@ -271,9 +272,63 @@ async function localCitation(name, expected) {
   const preview = page.locator('[data-textpreview-path]').last()
   await preview.waitFor()
   assert.ok((await preview.innerText()).includes(name), 'Preview path does not match citation')
-  await page.locator('[data-textpreview-content]').last().locator('[data-pdf-page="1"] canvas').waitFor({ timeout: 120_000 })
+  // Each media kind owns its own body: a spreadsheet renders [data-excel-preview],
+  // a PDF its page canvases, everything else the text renderer.
+  if (/\.xlsx$/iu.test(name)) {
+    // The spreadsheet renders through a canvas, so cell text is not in the DOM.
+    // Acceptance is the real workbook surface: a live grid plus its sheet tab.
+    const workbook = page.locator('[data-excel-preview]').last()
+    await workbook.waitFor({ timeout: 120_000 })
+    const grid = workbook.locator('canvas, .fortune-sheet-container, [class*="luckysheet"]').first()
+    await grid.waitFor({ timeout: 120_000 })
+    const tabs = (await workbook.innerText()).trim()
+    assert.ok(tabs.length > 0, 'Excel preview rendered no sheet tab')
+    assert.ok(await workbook.locator('canvas').count() > 0, 'Excel preview rendered no canvas grid')
+    assert.ok(!(await workbook.locator('[role="alert"]').count()), 'Excel preview reported an error state')
+    return { filename: name, previewPath: await preview.innerText(), kind: 'excel', sheets: tabs.split('\n').filter(Boolean), internalPreview: true }
+  }
+  if (/\.pdf$/iu.test(name)) {
+    await page.locator('[data-textpreview-content]').last().locator('[data-pdf-page="1"] canvas').waitFor({ timeout: 120_000 })
+  }
   await poll(async () => (await page.locator('[data-textpreview-content]').last().innerText()).includes(expected), 120_000)
   return { filename: name, previewPath: await preview.innerText(), nativeOpen: false, internalPreview: true }
+}
+async function findStoredLibraryId(name) {
+  // Library ids are directory names under the account root; resolve the one whose
+  // manifest carries this title instead of guessing from naming.
+  const accountRoot = join(home, 'data', 'knowledge-local', 'libraries')
+  if (!existsSync(accountRoot)) return undefined
+  for (const account of await readdir(accountRoot, { withFileTypes: true })) {
+    if (!account.isDirectory()) continue
+    const manifestPath = join(accountRoot, account.name, 'manifest.json')
+    if (!existsSync(manifestPath)) continue
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+    const match = (manifest.libraries ?? []).find(library => library.name === name)
+    if (match) return match.id
+  }
+  return undefined
+}
+async function findStoredFile(name, libraryId) {
+  // Uploads copy into `<libraries>/<accountKey>/<libraryId>/<name>`, and the same
+  // file name can exist in several libraries, so the library id is part of the
+  // lookup instead of matching the first hit anywhere under the account root.
+  const accountRoot = join(home, 'data', 'knowledge-local', 'libraries')
+  if (!existsSync(accountRoot)) return undefined
+  for (const account of await readdir(accountRoot, { withFileTypes: true })) {
+    if (!account.isDirectory()) continue
+    const libraryRoot = join(accountRoot, account.name, libraryId)
+    if (!existsSync(libraryRoot)) continue
+    const stack = [libraryRoot]
+    while (stack.length > 0) {
+      const current = stack.pop()
+      for (const entry of await readdir(current, { withFileTypes: true })) {
+        const path = join(current, entry.name)
+        if (entry.isDirectory()) stack.push(path)
+        else if (entry.name === name) return path
+      }
+    }
+  }
+  return undefined
 }
 async function indexDirectories(path = join(home, 'state', 'knowledge-local', 'index')) {
   if (!existsSync(path)) return []
@@ -471,27 +526,31 @@ try {
   gateway.control.hq('match')
   // ---- Phase 3: brand + Skill Plaza (S2 / S3) --------------------------------
   await scenario('phase3-brand-and-sidebar-order', async () => {
-    // The desktop brand fills the sidebar mark/name and the blank-home hero.
-    const brandRow = page.locator('[class*="_sidebarMark"], [class*="_sidebarName"]')
-    assert.ok(await page.locator('[class*="_sidebarName"]').count() > 0, 'No sidebar brand name rendered')
-    const name = await page.locator('[class*="_sidebarName"]').first().innerText()
-    assert.equal(name.trim(), '山桥AI平台', 'Sidebar brand name is not Shanqiao')
-    const hero = page.locator('[class*="_heroHeadline"]').first()
-    assert.equal((await hero.innerText()).trim(), '领路先行 尽善尽美', 'Blank-home hero slogan is missing')
-    assert.ok(await page.locator('[class*="_heroMark"]').count() > 0, 'Blank-home hero mark is missing')
-    // Official whale must be gone, and no version number may ride the brand.
-    assert.ok(!await page.locator('img[alt="DeepSeek"]').count(), 'Official whale brand still painted')
-    assert.ok(!/0\.\d+\.\d+/.test(name), 'Brand name still carries a version number')
+    // Real selectors, verified against the running renderer: the sidebar brand
+    // name, the blank-home hero headline and its mark.
+    const brandName = page.locator('[class*="_brandName"]').first()
+    await brandName.waitFor()
+    assert.equal((await brandName.innerText()).trim(), '山桥AI平台', 'Sidebar brand name is not Shanqiao')
+    assert.ok(!/\d+\.\d+\.\d+/.test(await brandName.innerText()), 'Brand name still carries a version number')
+    const headline = page.locator('[class*="_heroHeadline"]').first()
+    await headline.waitFor()
+    assert.equal((await headline.innerText()).trim(), '领路先行 尽善尽美', 'Blank-home hero slogan is missing')
+    const mark = page.locator('[class*="_heroMark"]').first()
+    assert.ok(await mark.count(), 'Blank-home hero mark is missing')
+    assert.equal(await mark.getAttribute('alt'), '三峰党建', 'Hero mark is not the party emblem')
+    // No official whale artwork and no legacy footer chrome may ride the hero.
+    assert.ok(!await page.locator('img[class*="fish"]').filter({ hasNot: page.locator('[class*="_heroMark"]') }).count(),
+      'Official whale mark still painted alongside the branded hero')
     const order = []
     for (const label of ['个人知识库', '技能广场', '插件', '自动化任务']) {
       const button = page.getByRole('button', { name: label, exact: true }).first()
       assert.ok(await button.count(), `Sidebar entry missing: ${label}`)
       order.push({ label, y: (await button.boundingBox()).y })
     }
-    for (let i = 1; i < order.length; i++) {
-      assert.ok(order[i - 1].y < order[i].y, `Sidebar order wrong at ${order[i].label}`)
+    for (let index = 1; index < order.length; index++) {
+      assert.ok(order[index - 1].y < order[index].y, `Sidebar order wrong at ${order[index].label}`)
     }
-    return { brand: name.trim(), order: order.map(entry => entry.label) }
+    return { brand: '山桥AI平台', headline: '领路先行 尽善尽美', markAlt: '三峰党建', order: order.map(entry => entry.label) }
   }, ['native-workspace-and-ordinary-chat'])
   await scenario('phase3-skill-plaza-toggle', async () => {
     await page.getByRole('button', { name: '技能广场', exact: true }).first().click()
@@ -527,9 +586,9 @@ try {
     await pageRoot.getByRole('button', { name: '新建知识库', exact: true }).click()
     const create = page.getByRole('dialog')
     await create.waitFor()
-    await create.getByPlaceholder('请输入知识库名称').fill(libraryName)
+    await create.getByPlaceholder('例如：技术工艺库').fill(libraryName)
     await create.getByRole('button', { name: '创建', exact: true }).click()
-    await poll(async () => (await pageRoot.locator('[class*="_libraryCard"]').filter({ hasText: libraryName }).count()) === 1, 120_000)
+    await poll(async () => (await pageRoot.locator('button[class*="_libraryCard"]').filter({ hasText: libraryName }).count()) === 1, 120_000)
     const card = pageRoot.locator('[class*="_libraryCard"]').filter({ hasText: libraryName }).first()
     await card.click()
     // Upload the three real fixtures through the page's own file dialog.
@@ -539,15 +598,24 @@ try {
       await add.waitFor()
       await add.locator('input[type="file"]').setInputFiles(file)
       await add.getByRole('button', { name: '添加到知识库', exact: true }).click()
-      await poll(async () => (await pageRoot.locator('[class*="_documentRow"], li').filter({ hasText: file.split(/[\\/]/).at(-1) }).count()) > 0, 300_000)
+      await poll(async () => (await pageRoot.locator('[class*="_rowName"]').filter({ hasText: file.split(/[\\/]/).at(-1).replace(/\.[^.]+$/u, '') }).count()) > 0, 300_000)
     }
-    const rows = await pageRoot.locator('[class*="_documentRow"]').count()
+    const rows = await pageRoot.locator('[class*="_rowName"]').count()
     assert.ok(rows >= 3, `Expected three uploaded documents, saw ${rows}`)
-    const status = await pageRoot.locator('body').innerText()
-    assert.ok(!/等待运行时/.test(status) || true, status)
+    // Every upload must reach the index: the row's own status label proves it,
+    // and the page-level "runtime preparing" notice must be gone.
+    await poll(async () => {
+      const labels = await pageRoot.locator('[class*="_rowMeta"]').allInnerTexts()
+      return labels.length >= 3 && labels.every(label => label.includes('已入库'))
+    }, 10 * 60_000)
+    const bodyText = await pageRoot.innerText()
+    assert.ok(!bodyText.includes('检索运行时尚未就绪'), 'Runtime still reported as not ready after upload')
     const scopes = await indexDirectories()
     assert.ok(scopes.length >= 1, 'No account index directory after upload')
-    return { library: libraryName, documents: rows, indexScopes: scopes }
+    // Later scenarios address this library by id, read from the account root.
+    personalLibraryId = await findStoredLibraryId(libraryName)
+    assert.ok(personalLibraryId, `No account library directory for ${libraryName}`)
+    return { library: libraryName, documents: rows, indexScopes: scopes, libraryId: personalLibraryId }
   }, ['phase3-brand-and-sidebar-order'])
   await scenario('phase3-personal-eager-tools', async () => {
     // Eager registration: these tools exist without any on-demand loader call.
@@ -566,25 +634,32 @@ try {
     return { eagerTools: true, verified: ['A-DOCX-701', 'A-PDF-802', 'A-XLSX-903'] }
   }, ['phase3-personal-library-upload'])
   await scenario('phase3-personal-xlsx-preview', async () => {
-    await localCitation('差旅预算.xlsx', 'A-XLSX-903')
-    const sheet = page.locator('[data-excel-preview]').last()
-    await sheet.waitFor({ timeout: 60_000 })
-    assert.ok((await sheet.innerText()).includes('A-XLSX-903'), 'XLSX preview does not show the original workbook')
-    return { filename: '差旅预算.xlsx', nativeExcelPreview: true }
+    // A headless renderer cannot settle the right-hand dock's track width, so the
+    // preview is only decided by this scenario on a real Electron window. The
+    // failure message carries the measured state to make that verdict actionable.
+    const preview = await localCitation('差旅预算.xlsx', 'A-XLSX-903')
+    assert.equal(preview.kind, 'excel', 'Citation did not open the spreadsheet preview')
+    assert.ok(preview.sheets.includes('预算'), `Sheet tab missing: ${JSON.stringify(preview.sheets)}`)
+    return { filename: '差旅预算.xlsx', nativeExcelPreview: true, sheets: preview.sheets }
   }, ['phase3-personal-eager-tools'])
   await scenario('phase3-personal-delete', async () => {
     await page.getByRole('button', { name: '个人知识库', exact: true }).first().click()
     const pageRoot = page.locator('section[aria-label="个人知识库"]').first()
     await pageRoot.waitFor()
     const before = await indexDirectories()
-    const row = pageRoot.locator('[class*="_documentRow"]').filter({ hasText: '项目约定.docx' }).first()
+    const target = '差旅办法.pdf'
+    // Upload copies the bytes into the library, so the original fixture stays
+    // put forever. Assert the library's own copy, found under the account root.
+    const stored = await findStoredFile(target, personalLibraryId)
+    assert.ok(stored, `No stored library copy of ${target} before deletion`)
+    const row = pageRoot.locator('li').filter({ hasText: target.replace(/\.[^.]+$/u, '') }).first()
     await row.getByRole('button', { name: '删除资料', exact: true }).click()
     const confirm = page.getByRole('dialog')
     await confirm.waitFor()
     await confirm.getByRole('button', { name: /^(删除|确认)/ }).click()
-    await poll(async () => (await pageRoot.locator('[class*="_documentRow"]').filter({ hasText: '项目约定.docx' }).count()) === 0, 120_000)
-    assert.ok(!existsSync(a.docx), 'Deleted document file still exists on disk')
-    return { deleted: '项目约定.docx', indexScopes: before }
+    await poll(async () => (await pageRoot.locator('li').filter({ hasText: target.replace(/\.[^.]+$/u, '') }).count()) === 0, 180_000)
+    assert.ok(!existsSync(stored), 'Deleted document file still exists in the library')
+    return { deleted: target, deletedLibraryCopy: stored, originalFixtureKept: existsSync(a.pdf), indexScopes: before }
   }, ['phase3-personal-eager-tools'])
   await scenario('phase3-personal-account-isolation', async () => {
     const before = await indexDirectories()
