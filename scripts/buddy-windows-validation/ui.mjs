@@ -40,6 +40,7 @@ let gateway, child, browser, page, launchNumber = 0
 let offline = false
 let sessionA
 let personalLibraryId
+let blankSessionKey
 let sessionB
 let processWatch
 const processHistory = join(evidence, 'installed-process-history.jsonl')
@@ -220,6 +221,27 @@ async function selectSession(key, directory) {
   await session.click()
   await poll(async () => await session.getAttribute('aria-selected') === 'true')
 }
+/**
+ * Open a genuinely blank home through the public UI.
+ *
+ * The hero shell — and with it the campaign slogan and mark — is rendered only
+ * for a blank session (`ConversationMainPanel` gates it on `blank`), so a
+ * session that already answered a policy question has no hero at all. The
+ * sidebar's New Session button is the same entry an employee uses.
+ */
+async function openBlankHome() {
+  const create = page.getByRole('button', { name: '新建会话', exact: true })
+  await create.first().waitFor()
+  await create.first().click()
+  await poll(async () => {
+    if (!await page.locator('[class*="_heroHeadline"]').count()) return false
+    const selected = page.locator('[data-row-key^="session:"][aria-selected="true"]')
+    const key = await selected.getAttribute('data-row-key')
+    return key !== null && await page.locator('[class*="_heroHeadline"]').isVisible()
+  }, 120_000)
+  blankSessionKey = await page.locator('[data-row-key^="session:"][aria-selected="true"]').getAttribute('data-row-key')
+}
+
 /**
  * Leave a full-page main panel (the personal knowledge base, the plaza) and
  * return to the conversation, where the composer and the model menu live.
@@ -544,8 +566,10 @@ try {
   gateway.control.hq('match')
   // ---- Phase 3: brand + Skill Plaza (S2 / S3) --------------------------------
   await scenario('phase3-brand-and-sidebar-order', async () => {
-    // Real selectors, verified against the running renderer: the sidebar brand
-    // name, the blank-home hero headline and its mark.
+    // The policy scenarios above leave a non-blank session, and the hero shell is
+    // rendered only for a blank one, so enter the blank home through the public
+    // New Session entry before asserting it.
+    await openBlankHome()
     const brandName = page.locator('[class*="_brandName"]').first()
     await brandName.waitFor()
     assert.equal((await brandName.innerText()).trim(), '山桥AI平台', 'Sidebar brand name is not Shanqiao')
@@ -556,9 +580,12 @@ try {
     const mark = page.locator('[class*="_heroMark"]').first()
     assert.ok(await mark.count(), 'Blank-home hero mark is missing')
     assert.equal(await mark.getAttribute('alt'), '三峰党建', 'Hero mark is not the party emblem')
-    // No official whale artwork and no legacy footer chrome may ride the hero.
-    assert.ok(!await page.locator('img[class*="fish"]').filter({ hasNot: page.locator('[class*="_heroMark"]') }).count(),
-      'Official whale mark still painted alongside the branded hero')
+    // No official whale artwork may ride the hero. The branded mark inherits the
+    // host's `fish` class and adds `heroMark`, and `filter({ hasNot })` inspects
+    // descendants — which an <img> never has — so the exclusion has to be part of
+    // the selector. A real legacy whale (fish without heroMark) still matches.
+    const whale = page.locator('img[class*="fish"]:not([class*="_heroMark"]), svg[class*="fish"]:not([class*="_heroMark"])')
+    assert.equal(await whale.count(), 0, `Official whale mark still painted alongside the branded hero (${await whale.count()} node(s))`)
     const order = []
     for (const label of ['个人知识库', '技能广场', '插件', '自动化任务']) {
       const button = page.getByRole('button', { name: label, exact: true }).first()
@@ -568,7 +595,11 @@ try {
     for (let index = 1; index < order.length; index++) {
       assert.ok(order[index - 1].y < order[index].y, `Sidebar order wrong at ${order[index].label}`)
     }
-    return { brand: '山桥AI平台', headline: '领路先行 尽善尽美', markAlt: '三峰党建', order: order.map(entry => entry.label) }
+    // Hand the answered session back to the scenarios that need it; the blank
+    // session stays addressable through `blankSessionKey`.
+    await returnToChat()
+    await selectSession(sessionA, a.directory)
+    return { brand: '山桥AI平台', headline: '领路先行 尽善尽美', markAlt: '三峰党建', blankSessionKey, order: order.map(entry => entry.label) }
   }, ['native-workspace-and-ordinary-chat'])
   await scenario('phase3-skill-plaza-toggle', async () => {
     await page.getByRole('button', { name: '技能广场', exact: true }).first().click()
