@@ -749,41 +749,45 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
         continue
       }
       if (decision.action === 'remove') {
-        const applied = await this.mutate(() => this.removePlugin(decision.item, epoch, owned !== undefined))
-        // A failed removal keeps the record, so the next manifest retries it.
-        if (applied.state !== 'applied' && owned !== undefined) {
+        // The ledger write joins the same mutation: a queued `releaseAccount`
+        // cannot run between the tree change and the ownership that explains it.
+        await this.mutate(async () => {
+          const applied = await this.removePlugin(decision.item, epoch, owned !== undefined)
+          // A failed removal keeps the record, so the next manifest retries it.
+          if (applied.state !== 'applied' && owned !== undefined) {
+            next.set(decision.item.packageName, {
+              ...owned,
+              state: applied.state,
+              ...applied.message === undefined ? {} : { message: applied.message },
+            })
+          } else {
+            next.delete(decision.item.packageName)
+          }
+          processed.add(decision.item.packageName)
+          await publish()
+        })
+        continue
+      }
+      // The package exists on disk the moment the install returns, so its
+      // ownership reaches storage before anything else may take the tree: a
+      // later package's slow download, or a queued cleanup, must not find it
+      // installed with nobody recorded as its owner.
+      await this.mutate(async () => {
+        const installed = await this.installPlugin(decision.item, epoch, ownerKey)
+        if (installed.state !== 'failed') {
+          next.set(decision.item.packageName, toManagedEntry(installed))
+        } else if (owned !== undefined) {
+          // A failed upgrade leaves the previous version in place, so ownership
+          // of that copy survives; recording the attempt would lose it.
           next.set(decision.item.packageName, {
             ...owned,
-            state: applied.state,
-            ...applied.message === undefined ? {} : { message: applied.message },
+            state: 'failed',
+            ...installed.message === undefined ? {} : { message: installed.message },
           })
-        } else {
-          next.delete(decision.item.packageName)
         }
         processed.add(decision.item.packageName)
         await publish()
-        continue
-      }
-      const installed = await this.mutate(() => this.installPlugin(decision.item, epoch, ownerKey))
-      if (installed.state !== 'failed') {
-        const entry = toManagedEntry(installed)
-        next.set(decision.item.packageName, entry)
-        // The package exists on disk now, so its ownership reaches storage
-        // before the round can be interrupted: a later package's slow download
-        // must not leave this one installed with nobody recorded as its owner.
-        processed.add(decision.item.packageName)
-        await publish()
-      } else if (owned !== undefined) {
-        // A failed upgrade leaves the previous version in place, so ownership of
-        // that copy survives — recording the failed attempt would lose it.
-        next.set(decision.item.packageName, {
-          ...owned,
-          state: 'failed',
-          ...installed.message === undefined ? {} : { message: installed.message },
-        })
-      }
-      processed.add(decision.item.packageName)
-      await publish()
+      })
     }
     if (!this.owns(epoch)) return
     // A managed package the manifest still offers but skipped for compatibility

@@ -238,10 +238,18 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   holdInstall: (until?: number) => { readonly release: () => void }
   /** Specs the manager refused as not a controlled tarball. */
   specRejections: string[]
+  /** Hold one package's tarball download until its gate is released. */
+  holdDownload: (packageName: string) => { readonly release: () => void }
   /** Turn one managed package on or off, as the employee would. */
   setEnabled: (packageName: string, enabled: boolean) => void
   /** Cached tarballs a rollback could still reinstall from. */
   cachedTarballs: () => string[]
+  /** Durable table writes, in order. */
+  writes: Array<{ readonly table: string; readonly key: string }>
+  /** Managed-ledger reads, each with the row as it was at that instant. */
+  reads: Array<{ readonly key: string; readonly value: unknown }>
+  /** Installs in the order the manager completed them. */
+  installEvents: string[]
   /** Enablement the stub reports, keyed by package name. */
   enabled: Map<string, boolean>
   /** Installs refused because the package was already present. */
@@ -318,7 +326,12 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
         ? new Response('{ not json', { status: 200 })
         : new Response(JSON.stringify(creditBody(next.remaining)), { status: 200 })
     }
-    if (url.endsWith('/plugins/demo.tgz')) return new Response(PAYLOAD, { status: 200 })
+    if (url.endsWith('.tgz')) {
+      const name = /\/plugins\/(.+?)(?:-[\d.]+)?\.tgz$/u.exec(url)?.[1] ?? 'demo'
+      const held = downloadGates.get(name)
+      if (held !== undefined) { downloadGates.delete(name); await held.promise }
+      return new Response(PAYLOAD, { status: 200 })
+    }
     return new Response('null', { status: 404 })
   })
   const ambientFetch = globalThis.fetch
@@ -334,8 +347,15 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   // next run reads — which is what the restart and switch barriers exercise.
   const domains = existing ?? new Map<string, Map<string, unknown>>()
   const tableFor = (name: string) => ({
-    get: async (key: string) => domains.get(name)?.get(key),
-    put: async (key: string, value: unknown) => { domains.set(name, (domains.get(name) ?? new Map()).set(key, value)) },
+    get: async (key: string) => {
+      const value = domains.get(name)?.get(key)
+      if (name === 'managed') reads.push({ key, value })
+      return value
+    },
+    put: async (key: string, value: unknown) => {
+      domains.set(name, (domains.get(name) ?? new Map()).set(key, value))
+      writes.push({ table: name, key })
+    },
     keys: () => (domains.get(name) ?? new Map()).keys(),
   })
   ctx.provide('storageDomain', {
@@ -380,6 +400,14 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   const failingRemovals = new Set<string>()
   /** Specs the manager refused because they are not a controlled tarball. */
   const specRejections: string[] = []
+  /** Every durable write, in order, so an ordering claim can be checked. */
+  const writes: Array<{ readonly table: string; readonly key: string }> = []
+  /** Installs in the order the manager completed them. */
+  const installEvents: string[] = []
+  /** Every managed-ledger read, with the row as it was at that instant. */
+  const reads: Array<{ readonly key: string; readonly value: unknown }> = []
+  /** Downloads held open, keyed by package name. */
+  const downloadGates = new Map<string, { readonly promise: Promise<void>; readonly release: () => void }>()
   /** Enablement the stub reports, so an upgrade can be checked for keeping it. */
   const enablement = new Map<string, boolean>()
   // The service caches verified tarballs under the Harness home, so the bench
@@ -451,6 +479,7 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
       // reports the stage. A single pending failure applies once.
       const application = installApplication
       installApplication = 'applied'
+      installEvents.push(name)
       if (application === 'applied') {
         installed.set(name, version)
         return { changed: true, application, stage: 'install', target: spec }
@@ -499,7 +528,17 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
     alreadyInstalled,
     enabled: enablement,
     setEnabled: (packageName, enabled) => { enablement.set(packageName, enabled) },
+    holdDownload: (packageName) => {
+      const held = Promise.withResolvers<undefined>()
+      const gate = { promise: held.promise, release: () => { held.resolve(undefined) } }
+      downloadGates.set(packageName, gate)
+      return gate
+    },
     cachedTarballs,
+    writes,
+    reads,
+    installEvents,
+    pendingHolds: () => [...downloadGates.keys()],
     reportRemoval: (application) => { removalApplication = application },
     reportInstall: (application) => { installApplication = application },
     /** Script the next credit answers, oldest read first. */
@@ -840,28 +879,29 @@ describe('plugin-sync persistence isolation', () => {
 
 describe('plugin-sync ownership across an interrupted round (R1)', () => {
   it('keeps an untouched old package owned while a new package downloads', async () => {
-    // A already owns P; this run's manifest is [R, Q, P], so P comes last.
+    // A already owns `old`; this run's manifest is [round-r, round-q, old], so
+    // `old` comes last and the round has not reached it yet when it is cut off.
     const storage = new Map<string, Map<string, unknown>>()
     const keyOfA = createHash('sha256').update('employee-a').digest('hex').slice(0, 16)
-    storage.set('managed', new Map([[keyOfA, { entries: [record({ packageName: '@acme/old', version: '0.1.0' })] }]]))
+    storage.set('managed', new Map([[keyOfA, { entries: [record()] }]]))
     const b = await bench(storage)
-    b.installed.set('@acme/old', '0.1.0')
-    b.gateway.respond([
-      manifestItem({ packageName: '@acme/round-r' }),
-      manifestItem({ packageName: '@acme/round-q' }),
-      manifestItem({ packageName: '@acme/old' }),
-    ])
-    // Q's download is genuinely held open, so R has installed and the round is
-    // still running when the account changes.
-    const gate = b.holdInstall(2)
+    b.installed.set('@acme/demo', '0.1.0')
+    const at = (name: string) => manifestItem({
+      packageName: `@acme/${name}`,
+      url: `https://gateway.test/plugins/${name}.tgz`,
+    })
+    b.gateway.respond([at('round-r'), at('round-q'), at('demo')])
+    // Q's download is genuinely held open: R has installed, the round is still
+    // running, and P has not been reached.
+    const gate = b.holdDownload('round-q')
     b.account.signIn('employee-a')
     await b.settled(async () => b.installed.has('@acme/round-r'))
     const row = () => (storage.get('managed')?.get(keyOfA) as { entries: Array<{ packageName: string }> } | undefined)
       ?.entries.map(entry => entry.packageName) ?? []
-    // The package the round has not reached yet is still owned: publishing only
-    // the decided prefix would erase it here.
-    expect(row()).toContain('@acme/old')
-    expect(row()).toContain('@acme/round-r')
+    // The ledger already names the package this round installed *and* the one
+    // it has not reached: publishing only the decided prefix would erase `demo`.
+    expect(row()).toEqual(['@acme/demo', '@acme/round-r'])
+    expect(b.writes.filter(write => write.table === 'managed').length).toBeGreaterThan(0)
 
     // The employee switches before Q's download settles.
     b.gateway.respondFor('employee-b', [])
@@ -869,9 +909,9 @@ describe('plugin-sync ownership across an interrupted round (R1)', () => {
     await b.settled(async () => (await b.snapshot()).signedIn)
     gate.release()
     await b.settled(async () => !b.installed.has('@acme/round-r'))
-    await b.settled(async () => !b.installed.has('@acme/old'))
-    // Both A's old package and the one this round installed are gone.
-    expect(b.gateway.removals).toContain('@acme/old')
+    await b.settled(async () => !b.installed.has('@acme/demo'))
+    // Both the old package and the one this round installed are gone.
+    expect(b.gateway.removals).toContain('@acme/demo')
     expect(b.gateway.removals).toContain('@acme/round-r')
     await b.close()
   })
