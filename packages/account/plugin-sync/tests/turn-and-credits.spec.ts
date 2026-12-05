@@ -173,71 +173,85 @@ describe('turn replay', () => {
   })
 })
 
-describe('turn replay across a plugin reload', () => {
-  it('keeps the in-flight turn id after the service is recreated', async () => {
-    const { Context, Service } = await import('@deepseek-ai/cordis')
+
+describe('turn replay readiness (R8)', () => {
+  /**
+   * A context whose committed log is readable only while a gate is open, so a
+   * reload can be observed before, during and after replay.
+   * @param events - the committed events for the live session.
+   */
+  async function reloadBench(events: readonly unknown[]) {
+    const { Context } = await import('@deepseek-ai/cordis')
     const ctx = new Context()
-    try {
-      // A live session whose committed log has one closed turn and one open one.
-      const events = [
-        { type: 'turn/start', data: { turn: 1 } },
-        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
-        { type: 'turn/start', data: { turn: 2 } },
-      ]
-      ctx.provide('sessions', { list: () => [{ id: 'sess-live' }] } as never)
-      ctx.provide('sessionPersistence', {
-        open: async () => ({ read: async () => ({ events }), close: async () => {} }),
-      } as never)
-      ctx.provide('buddyAccount', {
-        watch: async function* () { await new Promise(() => {}) },
-        originOf: () => 'https://gateway.test',
-        resolveRequestCredential: () => undefined,
-      } as never)
-      ctx.provide('pluginManager', {
-        listBundles: async () => [],
-        installBundle: async () => ({ application: 'applied' }),
-        removeBundle: async () => ({ application: 'applied' }),
-      } as never)
-      const table = { get: async () => undefined, put: async () => {}, keys: () => [][Symbol.iterator]() }
-      ctx.provide('storageDomain', { open: async () => ({ table: () => table, close: async () => {} }) } as never)
-      ctx.provide('pluginPackages', undefined as never)
-
-      const PluginSyncService = (await import('../src/index.ts')).default
-      await ctx.plugin(PluginSyncService)
-      // Activation replays committed history before answering a lookup.
-      await new Promise(resolve => setTimeout(resolve, 20))
-      const first = ctx.get('pluginSync') as { resolveTurnId(id: string): string | undefined }
-      expect(first.resolveTurnId('sess-live')).toBe('sess-live:2')
-
-      // Unload and reload the service alone: the same turn must still resolve.
-      await ctx.fiber.dispose()
-      const ctx2 = new Context()
-      try {
-        ctx2.provide('sessions', { list: () => [{ id: 'sess-live' }] } as never)
-        ctx2.provide('sessionPersistence', {
-          open: async () => ({ read: async () => ({ events }), close: async () => {} }),
-        } as never)
-        ctx2.provide('buddyAccount', {
-          watch: async function* () { await new Promise(() => {}) },
-          originOf: () => 'https://gateway.test',
-          resolveRequestCredential: () => undefined,
-        } as never)
-        ctx2.provide('pluginManager', {
-          listBundles: async () => [],
-          installBundle: async () => ({ application: 'applied' }),
-          removeBundle: async () => ({ application: 'applied' }),
-        } as never)
-        ctx2.provide('storageDomain', { open: async () => ({ table: () => table, close: async () => {} }) } as never)
-        await ctx2.plugin(PluginSyncService)
-        await new Promise(resolve => setTimeout(resolve, 20))
-        const reloaded = ctx2.get('pluginSync') as { resolveTurnId(id: string): string | undefined }
-        expect(reloaded.resolveTurnId('sess-live')).toBe('sess-live:2')
-      } finally {
-        await ctx2.fiber.dispose()
-      }
-    } finally {
-      // `ctx` is already disposed above; guard a second call.
-      void Service
+    const gate = Promise.withResolvers<undefined>()
+    const opened: string[] = []
+    ctx.provide('sessions', { list: () => [{ id: 'sess-live' }] } as never)
+    ctx.provide('sessionPersistence', {
+      open: async () => {
+        opened.push('open')
+        await gate.promise
+        return { read: async () => ({ events }), close: async () => {} }
+      },
+    } as never)
+    ctx.provide('buddyAccount', {
+      watch: async function* () { await new Promise(() => {}) },
+      originOf: () => 'https://gateway.test',
+      resolveRequestCredential: () => undefined,
+    } as never)
+    ctx.provide('pluginManager', {
+      listBundles: async () => [],
+      installBundle: async () => ({ application: 'applied' }),
+      removeBundle: async () => ({ application: 'applied' }),
+    } as never)
+    const table = { get: async () => undefined, put: async () => {}, keys: () => [][Symbol.iterator]() }
+    ctx.provide('storageDomain', { open: async () => ({ table: () => table, close: async () => {} }) } as never)
+    const PluginSyncService = (await import('../src/index.ts')).default
+    await ctx.plugin(PluginSyncService)
+    const service = ctx.get('pluginSync') as {
+      resolveTurnId(id: string): string | undefined
+      whenTurnTrackingReady(): Promise<void>
     }
+    return { ctx, service, release: () => { gate.resolve(undefined) }, opened }
+  }
+
+  it('holds a lookup until committed history is replayed', async () => {
+    const bench = await reloadBench([
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'turn/end', data: { turn: 1 } },
+      { type: 'turn/start', data: { turn: 2 } },
+    ])
+    // Readiness is the barrier the gateway waits on; the lookup after it is the
+    // one the request carries.
+    const pending = bench.service.whenTurnTrackingReady()
+    let settled = false
+    void pending.then(() => { settled = true })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(settled).toBe(false)
+
+    bench.release()
+    await pending
+    expect(bench.service.resolveTurnId('sess-live')).toBe('sess-live:2')
+    await bench.ctx.fiber.dispose()
+  })
+
+  it('does not let stale history clear a turn live already advanced', async () => {
+    // The persisted log stops at turn 2, but live already reached turn 3.
+    const bench = await reloadBench([
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'turn/end', data: { turn: 1 } },
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'turn/end', data: { turn: 2 } },
+    ])
+    const { Context } = await import('@deepseek-ai/cordis')
+    void Context
+    // A live turn 3 starts while the replay is still blocked on its read.
+    bench.ctx.emit('session/event', { id: 'sess-live' } as never, {
+      type: 'turn/start', data: { turn: 3 },
+    } as never)
+    bench.release()
+    await bench.service.whenTurnTrackingReady()
+    // The buffered live event is applied after replay, so the newer turn wins.
+    expect(bench.service.resolveTurnId('sess-live')).toBe('sess-live:3')
+    await bench.ctx.fiber.dispose()
   })
 })

@@ -83,7 +83,14 @@ export class TurnTracker {
       const data = event.data as { readonly turn?: unknown } | undefined
       const turn = typeof data?.turn === 'number' ? data.turn : undefined
       if (turn === undefined) continue
-      this.observe({ sessionId, turn, kind: event.type === 'turn/start' ? 'start' : 'end' })
+      const kind = event.type === 'turn/start' ? 'start' : 'end'
+      // History is only ever older than what live already applied. A persisted
+      // log can lag the live run (its write is buffered), so replaying a start
+      // for a turn at or below the newest one seen would regress the boundary
+      // and clear a turn that is actually open.
+      if (kind === 'start' && turn <= (this.#count.get(sessionId) ?? 0)) continue
+      if (kind === 'end' && turn < (this.#open.get(sessionId) ?? Number.POSITIVE_INFINITY)) continue
+      this.observe({ sessionId, turn, kind })
     }
   }
 

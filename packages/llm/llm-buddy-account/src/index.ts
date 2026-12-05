@@ -26,6 +26,12 @@ import {
 interface PluginSyncTurnLookup {
   /** The turn one request belongs to, or nothing between turns. */
   resolveTurnId(sessionId: string | undefined): string | undefined
+  /**
+   * Resolve once turn lookups are answerable. A host plugin that just reloaded
+   * is still replaying committed history; asking before that charges a request
+   * without the turn it belongs to.
+   */
+  whenTurnTrackingReady?(): Promise<void>
   /** Tell the capsule the balance may have moved. */
   notifyCreditsMayHaveChanged(): void
 }
@@ -192,9 +198,13 @@ export class BuddyAdapter extends LlmAdapter {
       stop: options.stop,
       tools: options.tools,
     })
+    // A just-reloaded host plugin is still replaying; wait for a definite
+    // boundary rather than charging this request without its turn.
+    const lookup = this.options.pluginSync?.()
+    await lookup?.whenTurnTrackingReady?.()
     // Without an open turn the lookup yields nothing, so the gateway charges
     // this request on its own; a title request is free under its own header.
-    const turnId = this.options.pluginSync?.()?.resolveTurnId(options.sessionId)
+    const turnId = lookup?.resolveTurnId(options.sessionId)
     let response: Response
     try {
       response = await fetch(new URL('/v1/chat/completions', new URL(baseURL, origin)), {

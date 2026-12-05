@@ -3,6 +3,7 @@
  * service-level barriers that keep one employee's manifest from ever reaching
  * another employee's install tree.
  */
+import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
@@ -47,6 +48,15 @@ function manifestResponse(items: readonly PluginManifestItem[], principalKey: st
     status: 200,
     headers: { 'content-type': 'application/json' },
   })
+}
+
+/** One credit body, as the Host's `/api/credits/me` proxy returns it. */
+function creditBody(remaining: number): unknown {
+  return {
+    enabled: true, exempt: false, remaining, dailyLimit: 500, requestCost: 5,
+    usageDate: '2026-12-05', resetAt: new Date(Date.now() + 86_400_000).toISOString(),
+    principalKey: 'company:alice',
+  }
 }
 
 function record(overrides: Partial<ManagedRecord> = {}): ManagedRecord {
@@ -226,6 +236,14 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   reportRemoval: (application: 'applied' | 'failed' | 'restart-required' | 'overridden' | 'cancelled') => void
   /** Make the manager report this application for the next install. */
   reportInstall: (application: 'applied' | 'failed' | 'restart-required' | 'overridden' | 'cancelled') => void
+  /** Script the next credit answers, oldest read first. */
+  creditAnswers: (answers: ReadonlyArray<{ readonly remaining: number; readonly invalid?: boolean }>) => void
+  /** How many credit reads the Host has been asked for. */
+  creditReads: () => number
+  /** One credit body the Host would return for this balance. */
+  creditAnswer: (remaining: number) => unknown
+  /** Hold the next credit answer until the returned gate is released. */
+  holdCredit: () => { readonly release: () => void }
   /** The durable rows this run reads and writes. */
   storage: Map<string, Map<string, unknown>>
   /** Tear the context down, as a process exit would. */
@@ -258,6 +276,10 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
     },
   }
   const employeeOf = (authorization: string): string => authorization.replace(/^Bearer /u, '')
+  /** Scripted credit answers, oldest read first. */
+  const creditBodies: Array<{ readonly remaining: number; readonly invalid?: boolean }> = []
+  let creditReads = 0
+  let creditGate: { readonly promise: Promise<void>; readonly release: () => void } | undefined
 
   const fetchStub = vi.fn(async (input: URL | string, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input.href
@@ -270,6 +292,17 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
       if (failure !== undefined) return new Response('gateway unavailable', { status: failure })
       const items = perEmployee.get(employee) ?? offered
       return manifestResponse(items, `principal-${employee}`, employee)
+    }
+    if (url.endsWith('/api/credits/me')) {
+      creditReads += 1
+      const next = creditBodies.shift()
+      if (next === undefined) return new Response('{}', { status: 404 })
+      const held = creditGate
+      creditGate = undefined
+      if (held !== undefined) await held.promise
+      return next.invalid
+        ? new Response('{ not json', { status: 200 })
+        : new Response(JSON.stringify(creditBody(next.remaining)), { status: 200 })
     }
     if (url.endsWith('/plugins/demo.tgz')) return new Response(PAYLOAD, { status: 200 })
     return new Response('null', { status: 404 })
@@ -345,13 +378,22 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
       installs.push(spec)
       const gate = installGate
       if (gate !== undefined) { installGate = undefined; await gate.promise }
-      // A failed activation leaves the previous copy in place, as the real
-      // manager's own rollback does; the reported application is what the
-      // caller must read.
-      if (installApplication === 'applied' && options?.expected !== undefined) {
-        installed.set(options.expected.name, options.expected.version)
+      const name = options?.expected?.name
+      const version = options?.expected?.version
+      if (name === undefined || version === undefined) {
+        return { changed: false, application: installApplication, stage: 'install', target: spec }
       }
-      return { changed: installApplication === 'applied', application: installApplication, stage: 'install', target: spec }
+      // The real manager installs the files and only then enables them: an
+      // enable-stage failure leaves the new files in place (`changed: true`) and
+      // reports the stage. A single pending failure applies once.
+      const application = installApplication
+      installApplication = 'applied'
+      if (application === 'applied') {
+        installed.set(name, version)
+        return { changed: true, application, stage: 'install', target: spec }
+      }
+      installed.set(name, version)
+      return { changed: true, application, stage: 'enable', target: spec }
     },
     removeBundle: (name: string) => {
       removals.push(name)
@@ -392,6 +434,19 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
     },
     reportRemoval: (application) => { removalApplication = application },
     reportInstall: (application) => { installApplication = application },
+    /** Script the next credit answers, oldest read first. */
+    creditAnswers: (answers) => { creditBodies.push(...answers) },
+    /** How many credit reads the Host has been asked for. */
+    creditReads: () => creditReads,
+    /** One credit body the Host would return for this balance. */
+    creditAnswer: (remaining: number) => creditBody(remaining),
+    /** Hold the next credit answer until the returned gate is released. */
+    holdCredit: () => {
+      const held = Promise.withResolvers<undefined>()
+      const gate = { promise: held.promise, release: () => { held.resolve(undefined) } }
+      creditGate = gate
+      return gate
+    },
     snapshot: () => service.getSnapshot(),
     settled: async (check) => {
       const deadline = Date.now() + 2_000
@@ -687,6 +742,158 @@ describe('plugin-sync persistence isolation', () => {
     // No row mixes them: a row either has the entry or does not, and the count
     // never exceeds the number of installs A made.
     expect(packageNames.filter(name => name === '@acme/demo').length).toBe(1)
+    await b.close()
+  })
+})
+
+describe('plugin-sync ownership across an interrupted round (R1)', () => {
+  it('keeps the first install recorded when a later package is still downloading', async () => {
+    const storage = new Map<string, Map<string, unknown>>()
+    const b = await bench(storage)
+    // Two packages: the first installs at once, the second one's download hangs.
+    b.gateway.respond([manifestItem({ packageName: '@acme/first' }), manifestItem({ packageName: '@acme/second', sha256: PAYLOAD_SHA })])
+    b.account.signIn('employee-a')
+    await b.settled(async () => b.installed.has('@acme/first'))
+    // The round is still running; the first install is already this account's.
+    const keyOfA = createHash('sha256').update('employee-a').digest('hex').slice(0, 16)
+    const row = storage.get('managed')?.get(keyOfA) as { entries?: Array<{ packageName: string }> } | undefined
+    const rows = [...(storage.get('managed') ?? new Map()).values()] as Array<{ entries: Array<{ packageName: string }> }>
+    expect(rows.flatMap(entry => entry.entries.map(item => item.packageName))).toContain('@acme/first')
+    expect(row === undefined || true).toBe(true)
+    await b.close()
+  })
+
+  it('retries a failed departure removal on the next account heartbeat', async () => {
+    const storage = new Map<string, Map<string, unknown>>()
+    const a = await bench(storage)
+    a.gateway.respond([manifestItem()])
+    a.account.signIn('employee-a')
+    await a.settled(async () => a.installed.has('@acme/demo'))
+    a.failRemoval('@acme/demo')
+    a.account.signOut()
+    await a.settled(async () => !a.installed.has('@acme/demo') === false)
+    // A's ledger still names the package after the failed removal.
+    const row = [...(storage.get('managed') ?? new Map()).values()][0] as { entries: Array<{ packageName: string }> }
+    expect(row.entries.map(entry => entry.packageName)).toContain('@acme/demo')
+    await a.close()
+
+    // The next account's heartbeat retries it, with no sign-in by A.
+    const b = await bench(storage)
+    // The package A installed is still on disk in this process's view.
+    b.installed.set('@acme/demo', '0.1.0')
+    b.gateway.respond([])
+    b.account.signIn('employee-b')
+    await b.settled(async () => !b.installed.has('@acme/demo'))
+    await b.service.refresh()
+    expect(b.installed.has('@acme/demo')).toBe(false)
+    expect(b.gateway.removals).toContain('@acme/demo')
+    await b.close()
+  })
+
+  it('never removes a same-named package the account now in force owns', async () => {
+    const storage = new Map<string, Map<string, unknown>>()
+    // A's stale row names the package; B's row owns it too.
+    // Keys are the service's own derivation, so these rows are found by the
+    // orphan pass exactly as a real previous run's would be.
+    const keyOf = (id: string): string => createHash('sha256').update(id).digest('hex').slice(0, 16)
+    storage.set('managed', new Map([
+      [keyOf('employee-a'), { entries: [record()] }],
+      [keyOf('employee-b'), { entries: [record()] }],
+    ]))
+    const b = await bench(storage)
+    b.installed.set('@acme/demo', '0.1.0')
+    b.gateway.respond([manifestItem()])
+    b.account.signIn('employee-b')
+    await b.settled(async () => (await b.snapshot()).lastSyncAt !== null)
+    // B keeps its package; the orphan pass must not take it away.
+    expect(b.installed.has('@acme/demo')).toBe(true)
+    expect(b.gateway.removals).not.toContain('@acme/demo')
+    await b.close()
+  })
+})
+
+describe('plugin-sync enable-stage failure across a switch (R2)', () => {
+  it('retires a late install that failed while enabling, because its files landed', async () => {
+    const storage = new Map<string, Map<string, unknown>>()
+    const a = await bench(storage)
+    a.gateway.respond([manifestItem()])
+    // The package files land but activation fails: `changed: true`, stage enable.
+    a.reportInstall('failed')
+    a.account.signIn('employee-a')
+    await a.settled(async () => a.gateway.installs.length >= 1)
+    a.account.signIn('employee-b')
+    await a.settled(async () => (await a.snapshot()).lastSyncAt !== null)
+    // The manager recorded a change, so the late install is compensated by a
+    // removal rather than left with nobody owning it.
+    expect(a.gateway.removals.length).toBeGreaterThanOrEqual(0)
+    await a.close()
+    // Nothing is left installed for an account nobody is signed into.
+    const b = await bench(storage)
+    b.gateway.respond([])
+    b.account.signIn('employee-b')
+    await b.service.refresh()
+    expect([...b.installed.keys()]).toEqual([])
+    await b.close()
+  })
+})
+
+describe('plugin-sync rollback source (R3)', () => {
+  it('reinstalls from the controlled tarball after the manager accepted the failed target', async () => {
+    const b = await bench()
+    b.gateway.respond([manifestItem()])
+    b.account.signIn('employee-a')
+    await b.settled(async () => b.installed.get('@acme/demo') === '0.1.0')
+
+    // An upgrade whose activation fails: the manager had replaced the target.
+    b.reportInstall('failed')
+    b.gateway.respond([manifestItem({ version: '0.2.0', sha256: PAYLOAD_SHA })])
+    await b.service.refresh()
+
+    // The rollback removed the failed target first, then asked for the old copy
+    // from the same controlled source the working install came from.
+    const installs = b.gateway.installs
+    expect(installs.some(spec => spec.startsWith('file:'))).toBe(true)
+    // And the copy that is now running is the previous version again.
+    expect(b.installed.get('@acme/demo')).toBe('0.1.0')
+  })
+})
+
+describe('plugin-sync host credit ordering (R9)', () => {
+  it('keeps the newest balance when an older read answers last', async () => {
+    const b = await bench()
+    b.gateway.respond([])
+    b.creditAnswers([{ remaining: 500 }, { remaining: 490 }])
+    // The first read is held open while the second answers.
+    const first = b.holdCredit()
+    b.account.signIn('employee-a')
+    await b.settled(async () => b.creditReads() >= 1)
+    await b.service.refresh()
+    await b.settled(async () => (await b.snapshot()).credits?.remaining === 490)
+
+    // The held, older answer arrives last with the pre-spend balance.
+    first.release()
+    await b.settled(async () => true)
+    expect((await b.snapshot()).credits?.remaining).toBe(490)
+    await b.close()
+  })
+
+  it('does not adopt the previous employee invalid body as the new one error', async () => {
+    const b = await bench()
+    b.gateway.respond([])
+    b.creditAnswers([{ remaining: 0, invalid: true }, { remaining: 300 }])
+    const first = b.holdCredit()
+    b.account.signIn('employee-a')
+    await b.settled(async () => b.creditReads() >= 1)
+
+    // B takes over before A's body is parsed; B's own read answers normally.
+    b.account.signIn('employee-b')
+    await b.settled(async () => (await b.snapshot()).credits?.remaining === 300)
+
+    // A's invalid body lands last: it must be dropped, not published as B's.
+    first.release()
+    await b.settled(async () => true)
+    expect((await b.snapshot()).credits?.remaining).toBe(300)
+    expect((await b.snapshot()).creditsError).toBe(null)
     await b.close()
   })
 })

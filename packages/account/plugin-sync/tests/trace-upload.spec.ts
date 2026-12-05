@@ -156,6 +156,10 @@ interface Harness {
   readonly internals: {
     queue: TraceQueueState
     pendingUploads: Map<string, unknown>
+    /** The account epoch, so a barrier can drive the retry path directly. */
+    readonly epoch: number
+    /** The retry pass, the same one the heartbeat and `refresh()` use. */
+    flushPendingTraces(epoch: number): Promise<void>
   }
   readonly puts: TraceCall[]
   readonly payload: Uint8Array
@@ -631,6 +635,53 @@ describe('trace upload serial chain', () => {
     expect(errorSnapshots.length).toBe(1)
     const headers = errorSnapshots[0]!.init.headers as Record<string, string>
     expect(headers['x-buddy-turn-count']).toBe('2')
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
+  })
+})
+
+describe('trace retry and live share one chain', () => {
+  it('does not let the retry pass clear an entry a newer turn queued', async () => {
+    const rows = new Map<string, Map<string, unknown>>()
+    const accountKey = createHash('sha256').update('user-a').digest('hex').slice(0, 16)
+    rows.set('pending', new Map([[accountKey, {
+      items: [{ sessionId: 'sess-retry', turnCount: 1, hasError: false, lastErrorCode: '' }],
+    }]]))
+    const h = await harness(200, rows)
+    await h.adopt(signedIn('user-a'), 'token-a')
+    await drain(40)
+
+    // A turn ends while whatever retry is in flight may still be reading.
+    h.endTurn('sess-retry', 2, { kind: 'error', error: { code: 'UPSTREAM' } })
+    await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS)
+    for (let index = 0; index < 8; index++) {
+      await drain(10)
+      h.releaseFlush()
+    }
+    await drain(60)
+
+    // Both paths take the same chain and revision: whatever order they finish
+    // in, the newest facts are the last send and the queue ends empty.
+    expect(h.puts.length).toBeGreaterThanOrEqual(1)
+    const last = h.puts[h.puts.length - 1]!
+    expect((last.init.headers as Record<string, string>)['x-buddy-turn-count']).toBe('2')
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
+  })
+
+  it('drains a stored queue without waiting for the heartbeat', async () => {
+    const rows = new Map<string, Map<string, unknown>>()
+    const accountKey = createHash('sha256').update('user-a').digest('hex').slice(0, 16)
+    rows.set('pending', new Map([[accountKey, {
+      items: [{ sessionId: 'sess-manual', turnCount: 1, hasError: false, lastErrorCode: '' }],
+    }]]))
+    const h = await harness(200, rows)
+    await h.adopt(signedIn('user-a'), 'token-a')
+    // Activation runs the retry pass; no heartbeat is running yet.
+    for (let index = 0; index < 8; index++) {
+      await drain(10)
+      h.releaseFlush()
+    }
+    await drain(40)
+    expect(h.puts.some(call => call.url.pathname.includes('sess-manual'))).toBe(true)
     expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
   })
 })
