@@ -182,8 +182,12 @@ interface Harness {
   failFlush(): void
   /** Make the next PUT answer this status. */
   nextPutStatus(status: number): void
+  /** Hold the next PUT open; the caller keeps the returned handle. */
+  holdPut: () => { readonly release: () => void }
   /** The durable rows, for a restart. */
   rows: () => Map<string, Map<string, unknown>>
+  /** The status every observed PUT was answered with. */
+  putStatuses: () => number[]
 }
 
 /** Let pending real I/O settle. `setImmediate` stays real under the fake clock. */
@@ -232,12 +236,19 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
   let bearer: string | undefined
 
   const puts: TraceCall[] = []
+  const putStatuses: number[] = []
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     if (init?.method === 'PUT') {
       puts.push({ url: new URL(String(input)), init })
+      // Consume the pending hold, but keep the handle in `putGate` so a test
+      // that captured it can still release this exact response.
+      const gate = putGate
+      if (gate !== undefined) await gate.promise
       const override = putOverride
       putOverride = undefined
-      return new Response('', { status: override ?? traceStatus })
+      const status = override ?? traceStatus
+      putStatuses.push(status)
+      return new Response('', { status })
     }
     // Manifest and credit reads are not what this suite measures; a missing
     // endpoint keeps them out of the way.
@@ -247,6 +258,8 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
   let releaseFlush: (() => void) | undefined
   /** One-shot status override for the next PUT. */
   let putOverride: number | undefined
+  /** Tests that hold a PUT in flight across an account or turn change. */
+  let putGate: { readonly promise: Promise<void>; readonly release: () => void } | undefined
   let flushFailure: string | undefined
   const flush = vi.fn(async () => {
     if (flushFailure !== undefined) throw new Error(flushFailure)
@@ -349,7 +362,14 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
     nextPutStatus(status) {
       putOverride = status
     },
+    holdPut() {
+      const held = Promise.withResolvers<undefined>()
+      const gate = { promise: held.promise, release: () => { held.resolve(undefined) } }
+      putGate = gate
+      return gate
+    },
     rows: () => rows,
+    putStatuses: () => putStatuses,
   }
 }
 
@@ -735,4 +755,76 @@ describe('trace upload failure tail', () => {
     expect(headers['x-buddy-turn-count']).toBe('2')
     expect(restarted.internals.queue.pending).toEqual([])
   })
+})
+
+describe('trace upload failure attribution', () => {
+  it('never puts a departed employee session into the new employee queue', async () => {
+    const h = await harness(200)
+    await h.adopt(signedIn('user-a'), 'token-a')
+    h.endTurn('sess-a', 1)
+    await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS)
+
+    // A's upload is in flight when B takes over, and it finally answers 503.
+    h.nextPutStatus(503)
+    const held = h.holdPut()
+    h.releaseFlush()
+    await drain(20)
+    await h.adopt(signedIn('user-b'), 'token-b')
+    await drain(20)
+    held.release()
+    await drain(60)
+
+    // B's in-memory queue knows nothing about A's session.
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
+    // And there is no row *for B* that names A's session: A's own row may keep
+    // its entry, but it must never have been written under B's key.
+    const bKey = createHash('sha256').update('user-b').digest('hex').slice(0, 16)
+    const rowForB = h.rows().get('pending')?.get(bKey)
+    expect(JSON.stringify(rowForB ?? null)).not.toContain('sess-a')
+  })
+
+  it('keeps the newer turn facts when the older upload answers 503 last', async () => {
+    // Every PUT is refused, so no later success can repair the queue: the
+    // durable row is the only record of what still has to be sent.
+    const h = await harness(503)
+    await h.adopt(signedIn('user-a'), 'token-a')
+
+    // S1's upload is in flight and will be refused.
+    const firstPut = h.holdPut()
+    h.endTurn('sess-s', 1)
+    await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS)
+    h.releaseFlush()
+    await drain(20)
+
+    // A second turn ends while S1 still waits. Its own debounce is NOT advanced:
+    // its entry in the queue is the newest word, and S1's late answer must not
+    // replace it with the frozen first-turn facts.
+    h.endTurn('sess-s', 2, { kind: 'error', error: { code: 'UPSTREAM' } })
+    await drain(20)
+    const aKey = createHash('sha256').update('user-a').digest('hex').slice(0, 16)
+    const persisted = (): string => JSON.stringify(h.rows().get('pending')?.get(aKey) ?? null)
+    expect(persisted()).toContain('"turnCount":2')
+
+    firstPut.release()
+    await drain(60)
+
+    // Still S2's facts, and still queued.
+    const row = persisted()
+    expect(row).toContain('"turnCount":2')
+    expect(row).toContain('UPSTREAM')
+    expect(row).not.toContain('"turnCount":1')
+    expect(h.internals.queue.pending).toEqual([
+      expect.objectContaining({ sessionId: 'sess-s', turnCount: 2 }),
+    ])
+
+    // A restart reads exactly that snapshot and retries it.
+    const restarted = await harness(503, h.rows())
+    await restarted.adopt(signedIn('user-a'), 'token-a')
+    await drain(40)
+    const bKey = createHash('sha256').update('user-a').digest('hex').slice(0, 16)
+    const afterRestart = JSON.stringify(restarted.rows().get('pending')?.get(bKey) ?? null)
+    expect(afterRestart).toContain('"turnCount":2')
+    expect(afterRestart).toContain('UPSTREAM')
+  })
+
 })

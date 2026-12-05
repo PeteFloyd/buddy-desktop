@@ -224,7 +224,11 @@ interface Gateway {
   hold(id: string): () => void
 }
 
-async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
+async function bench(
+  existing?: Map<string, Map<string, unknown>>,
+  /** Reuse one Harness home, as a restart of the same machine would. */
+  sharedHome?: string,
+): Promise<{
   account: { signIn: (id: string) => void; signOut: () => void }
   gateway: Gateway
   service: PluginSyncService
@@ -244,6 +248,8 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   setEnabled: (packageName: string, enabled: boolean) => void
   /** Cached tarballs a rollback could still reinstall from. */
   cachedTarballs: () => string[]
+  /** The Harness home this instance used, to hand to a restarted one. */
+  home: string
   /** Durable table writes, in order. */
   writes: Array<{ readonly table: string; readonly key: string }>
   /** Managed-ledger reads, each with the row as it was at that instant. */
@@ -412,13 +418,15 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   const enablement = new Map<string, boolean>()
   // The service caches verified tarballs under the Harness home, so the bench
   // points that at a temp directory it can inspect and then delete.
-  const dshHome = mkdtempSync(join(tmpdir(), 'dsh-plugin-sync-home-'))
+  const ownsHome = sharedHome === undefined
+  const dshHome = sharedHome ?? mkdtempSync(join(tmpdir(), 'dsh-plugin-sync-home-'))
   const ambientDshHome = process.env.DSH_HOME
   process.env.DSH_HOME = dshHome
   cleanups.push(async () => {
     if (ambientDshHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = ambientDshHome
-    await rm(dshHome, { recursive: true, force: true })
+    // A shared home belongs to the shared cleanup, not to one instance.
+    if (ownsHome) await rm(dshHome, { recursive: true, force: true })
   })
   /** Cached tarballs a rollback could still reinstall from. */
   const cachedTarballs = (): string[] => {
@@ -535,6 +543,7 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
       return gate
     },
     cachedTarballs,
+    home: dshHome,
     writes,
     reads,
     installEvents,
@@ -677,7 +686,8 @@ describe('plugin-sync durable ownership', () => {
     await first.close()
 
     // Run two: a fresh process, the same storage, and A's role now revoked.
-    const second = await bench(storage)
+    // Same machine: the Harness home, and therefore the tarball cache, is shared.
+    const second = await bench(storage, first.home)
     second.installed.set('@acme/demo', '0.1.0')
     second.gateway.respond([])
     second.account.signIn('employee-a')
@@ -699,7 +709,8 @@ describe('plugin-sync durable ownership', () => {
 
     // A restart keeps A's package installed, plus a bundle the user added by
     // hand — which this plugin must never adopt or remove.
-    const second = await bench(storage)
+    // Same machine: the Harness home, and therefore the tarball cache, is shared.
+    const second = await bench(storage, first.home)
     second.installed.set('@acme/demo', '0.1.0')
     second.installed.set('user-choice', '2.0.0')
     second.gateway.respond([])
@@ -851,6 +862,46 @@ describe('plugin-sync upgrade rollback', () => {
 
     // The superseded tarball is pruned; only the running copy keeps a source.
     expect([...b.cachedTarballs()].some(path => path.includes('999.0.0'))).toBe(false)
+  })
+})
+
+describe('plugin-sync rollback after a service restart (R3)', () => {
+  it('goes back to the cached previous build when the source table is cold', async () => {
+    const storage = new Map<string, Map<string, unknown>>()
+    const first = await bench(storage)
+    first.gateway.respond([manifestItem()])
+    first.account.signIn('employee-a')
+    await first.settled(async () => first.installed.get('@acme/demo') === '0.1.0')
+    await first.close()
+
+    // A fresh service over the same install tree and cache: no in-memory
+    // source table survives, exactly as after a process restart.
+    // Same machine: the Harness home, and therefore the tarball cache, is shared.
+    const second = await bench(storage, first.home)
+    second.installed.set('@acme/demo', '0.1.0')
+    // The employee had it switched off.
+    second.setEnabled('@acme/demo', false)
+    second.gateway.respond([manifestItem()])
+    second.account.signIn('employee-a')
+    await second.settled(async () => (await second.snapshot()).lastSyncAt !== null)
+    // The cached tarball the ledger names is really on disk.
+    expect(second.cachedTarballs().some(name => name.includes('demo-0.1.0'))).toBe(true)
+
+    // The next manifest offers a new version whose activation fails.
+    second.reportInstall('failed')
+    second.gateway.respond([manifestItem({ version: '0.2.0', sha256: digestOf(PAYLOAD) })])
+    await second.service.refresh()
+
+    // The rollback found the old tarball by the ledger's own digest and
+    // reinstalled it; no registry spec was ever requested.
+    expect(second.specRejections).toEqual([])
+    expect(second.installed.get('@acme/demo')).toBe('0.1.0')
+    const rollback = second.gateway.installs.at(-1)!
+    expect(rollback.startsWith('file:')).toBe(true)
+    expect(rollback).toContain('0.1.0')
+    // And it is still switched off.
+    expect(second.enabled.get('@acme/demo')).toBe(false)
+    await second.close()
   })
 })
 

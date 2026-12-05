@@ -853,9 +853,8 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     // The verified bytes are kept in this Host's cache, not a scratch directory
     // that dies with this call: a rollback may have to reinstall this exact
     // tarball, and the gateway that served it may be unreachable by then.
-    const directory = dshCachePath('plugin-sync', 'packages')
-    await mkdir(directory, { recursive: true, mode: 0o700 })
-    const tarball = join(directory, `${item.packageName.replace(/[^\w.-]/gu, '_')}-${item.version}.tgz`)
+    await mkdir(dshCachePath('plugin-sync', 'packages'), { recursive: true, mode: 0o700 })
+    const tarball = cachedTarballPath(item.packageName, item.version, item.sha256)
     try {
       await writeFile(tarball, bytes, { mode: 0o600 })
       if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
@@ -967,6 +966,50 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   }
 
   /**
+   * The controlled tarball that installed one version of a package.
+   *
+   * The in-memory table only knows this process's installs, so after a restart
+   * it is empty. The ledger still records the version and its digest, and the
+   * verified bytes were cached under a path derived from exactly those, so the
+   * old build can be found, checked and reinstalled without any live state.
+   * @param item - the entry whose upgrade failed.
+   * @param version - the version to go back to.
+   * @returns a `file:` spec whose bytes match the ledger, or undefined.
+   */
+  private async rollbackSourceOf(item: PluginManifestItem, version: string): Promise<string | undefined> {
+    const recorded = this.installSources.get(item.packageName)
+    if (recorded !== undefined && recorded.version === version) {
+      try {
+        await readFile(recorded.spec.replace(/^file:/u, ''))
+        return recorded.spec
+      } catch {
+        warn(this.ctx, `plugin-sync: cached tarball for ${item.packageName}@${version} is gone`)
+        return undefined
+      }
+    }
+    // Rebuild the path from the ledger: the entry names the digest that was
+    // verified when that version was installed.
+    const entry = this.managed.find(owned => owned.packageName === item.packageName)
+    if (entry === undefined || entry.version !== version || entry.sha256 === '') {
+      warn(this.ctx, `plugin-sync: no recorded source for ${item.packageName}@${version}; the failed upgrade cannot be rolled back`)
+      return undefined
+    }
+    const path = cachedTarballPath(item.packageName, version, entry.sha256)
+    try {
+      const bytes = new Uint8Array(await readFile(path))
+      if (!verifyDigest(bytes, entry.sha256)) {
+        warn(this.ctx, `plugin-sync: cached tarball for ${item.packageName}@${version} no longer matches its digest`)
+        return undefined
+      }
+      this.installSources.set(item.packageName, { spec: `file:${path}`, version, enabled: entry.state !== 'failed' })
+      return `file:${path}`
+    } catch {
+      warn(this.ctx, `plugin-sync: cached tarball for ${item.packageName}@${version} is missing`)
+      return undefined
+    }
+  }
+
+  /**
    * Put the previous package back after a failed upgrade. The manager's own
    * install path restores files before it reports; this call re-selects the
    * version the employee was using so a failed new build does not strand them.
@@ -983,11 +1026,8 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     // back: `name@version` asks pnpm for a package this Host may not publish,
     // and the manager refuses to reinstall a spec that is already a profile
     // dependency — so the failed target is removed first, from the same bytes.
-    const source = this.installSources.get(item.packageName)
-    if (source === undefined || source.version !== previous.version) {
-      warn(this.ctx, `plugin-sync: no recorded source for ${item.packageName}@${previous.version}; the failed upgrade cannot be rolled back`)
-      return
-    }
+    const spec = await this.rollbackSourceOf(item, previous.version)
+    if (spec === undefined) return
     try {
       const removed = await this.ctx.pluginManager.removeBundle(item.packageName)
       if (removed.application !== 'applied') {
@@ -995,9 +1035,9 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
         return
       }
       // The bytes must still be there; a missing cache entry is the one case
-      // where the employee is left with neither build.
-      await readFile(source.spec.replace(/^file:/u, ''))
-      const restored = await this.ctx.pluginManager.installBundle(source.spec, {
+      // where the employee is left with neither build. `rollbackSourceOf`
+      // verified them, so a changed file cannot install as the old version.
+      const restored = await this.ctx.pluginManager.installBundle(spec, {
         expected: { name: item.packageName, version: previous.version },
         enabled: previous.enabled,
       })
@@ -1216,8 +1256,15 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     const outcome = classifyUploadStatus(response.status)
     if (outcome.kind === 'retry') {
       // This snapshot is still owed to the server and the next turn end is not
-      // guaranteed (the employee may stop here). Put it back explicitly with
-      // these exact facts, so a restart retries what this attempt read.
+      // guaranteed (the employee may stop here). Put it back only while it is
+      // still the newest word on this session, for the account it belongs to.
+      // A late answer for an employee who left must never enter the new
+      // employee's queue, and a turn that ended during this request owns newer
+      // facts: re-adding this one would overwrite them.
+      if (!this.owns(epoch)) return
+      if (this.scope?.accountKey !== accountKey) return
+      if (this.queue.accountKey !== accountKey) return
+      if (this.uploadRevisions.get(`${accountKey}|${sessionId}`) !== revision) return
       this.queue = enqueueTrace(this.queue, {
         sessionId,
         turnCount: frozen.turnCount,
@@ -1333,6 +1380,23 @@ function hostVersion(): string {
 /** A stable hash of one account id, never the raw id itself. */
 function accountKeyOf(userId: string): string {
   return createHash('sha256').update(userId).digest('hex').slice(0, 16)
+}
+
+/** Package names are used in file names, so anything exotic is folded to `_`. */
+function packageSlug(packageName: string): string {
+  return packageName.replace(/[^\w.-]/gu, '_')
+}
+
+/**
+ * Where one verified tarball is cached: a function of the package, its version
+ * and the digest of its bytes, so a later process can find it again without any
+ * in-memory source table.
+ * @param packageName - bundle name.
+ * @param version - the version those bytes install.
+ * @param sha256 - digest of the bytes.
+ */
+function cachedTarballPath(packageName: string, version: string, sha256: string): string {
+  return join(dshCachePath('plugin-sync', 'packages'), `${packageSlug(packageName)}-${version}-${sha256.slice(0, 16)}.tgz`)
 }
 
 /** The structured error a `turn/end` carried, when it was an error. */
