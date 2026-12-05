@@ -1,13 +1,15 @@
 /** The sidebar credit capsule: one line of balance, refreshed per account. */
+import { useSyncExternalStore } from 'react'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { CapsuleView } from './capsule-store.ts'
 import type { PluginSyncKey } from './locales.ts'
 
 /** What the capsule needs from its owner. */
 export interface CreditCapsuleInjected {
-  /** Current one-line label, or undefined while it must stay hidden. */
-  readonly label: () => string | undefined
-  /** Whether the balance is spent, so the row can be dimmed. */
-  readonly exhausted: () => boolean
+  /** The current view; a subscribable store so a late answer still paints. */
+  readonly view: () => CapsuleView
+  /** Subscribe to view changes; the returned function unsubscribes. */
+  readonly subscribe: (listener: () => void) => () => void
   /** Ask the Host for a fresh balance. */
   readonly refresh: () => void
 }
@@ -25,17 +27,20 @@ export type CreditCapsuleProps = PropsRuntime<'sidebar.footer.action'> & {
  * @returns the capsule row, or null when hidden.
  */
 export function CreditCapsule({ t, capsule }: CreditCapsuleProps) {
-  const label = capsule.label()
-  if (label === undefined) return null
+  // The store drives the render: the first paint has no balance, and the answer
+  // that follows re-renders through this subscription.
+  const view = useSyncExternalStore(capsule.subscribe, capsule.view, capsule.view)
+  if (view.kind === 'hidden') return null
+  const exhausted = view.kind === 'ready' && view.exhausted
   return (
     <button
       type="button"
-      className={capsule.exhausted() ? 'plugin-sync-capsule plugin-sync-capsule--spent' : 'plugin-sync-capsule'}
+      className={exhausted ? 'plugin-sync-capsule plugin-sync-capsule--spent' : 'plugin-sync-capsule'}
       title={t('capsuleLabel')}
       onClick={() => { capsule.refresh() }}
     >
       <span className="plugin-sync-capsule__dot" aria-hidden="true" />
-      <span className="plugin-sync-capsule__text">{label}</span>
+      <span className="plugin-sync-capsule__text">{view.text}</span>
     </button>
   )
 }
