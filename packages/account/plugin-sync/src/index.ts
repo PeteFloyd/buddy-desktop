@@ -55,6 +55,7 @@ import {
   isUploadableSessionId,
   TRACE_DEBOUNCE_MS,
   traceHeaders,
+  type QueuedTrace,
   type TraceQueueState,
 } from './trace-uploader.ts'
 import { TurnTracker } from './turn-tracker.ts'
@@ -73,6 +74,8 @@ export const name = 'plugin-sync'
 
 /** How long one manifest read may take before it counts as a degraded sync. */
 const MANIFEST_TIMEOUT_MS = 15_000
+/** How often a signed-in account re-reads its manifest and retries its queue. */
+const SYNC_HEARTBEAT_MS = 15 * 60 * 1000
 /** Bound on one managed download; the server caps a tarball well below this. */
 const MAX_PLUGIN_BYTES = 32 * 1024 * 1024
 
@@ -122,6 +125,19 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   private queue: TraceQueueState = { accountKey: '', pending: [] }
   /** One debounced read per session: a later turn end replaces the earlier one. */
   private readonly pendingUploads = new Map<string, ReturnType<typeof setTimeout>>()
+  /**
+   * One serial chain per session, plus the revision each id was queued at.
+   *
+   * Two uploads of the same session must never overlap: the second snapshot is
+   * newer, so a slow first one landing after it would overwrite the newest log
+   * in the server index. A revision also keeps a completion from clearing an id
+   * that a later turn end re-queued while the upload was in flight.
+   */
+  private readonly uploadChains = new Map<string, Promise<void>>()
+  private readonly uploadRevisions = new Map<string, number>()
+  private revision = 0
+  /** The signed-in account's heartbeat, cancelled with that account. */
+  private heartbeat: ReturnType<typeof setInterval> | undefined
   private closed = false
 
   /**
@@ -135,9 +151,14 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
       void this.watchAccounts(controller.signal)
       return () => { controller.abort() }
     }, 'plugin-sync: account stream')
-    ctx.effect(() => ctx.on('session/event', (session, event) => {
-      this.onSessionEvent(session, event)
-    }), 'plugin-sync: turn tracking')
+    ctx.effect(() => {
+      // Rebuild before any live event can be answered: an in-flight turn keeps
+      // its id across a reload of this plugin alone.
+      void this.replayLiveTurns()
+      return ctx.on('session/event', (session, event) => {
+        this.onSessionEvent(session, event)
+      })
+    }, 'plugin-sync: turn tracking')
     ctx.effect(() => async () => {
       this.closed = true
       this.cancelPendingUploads()
@@ -183,6 +204,8 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     // shared mutation chain before any of the next account's installs, so the
     // UI switches immediately while the tree keeps one writer.
     const leaving = this.scope
+    // One heartbeat per account: the previous employee's timer stops with them.
+    if (this.heartbeat !== undefined) { clearInterval(this.heartbeat); this.heartbeat = undefined }
     const nextKey = state.status === 'signed_in' ? accountKeyOf(state.user.id) : undefined
     // Only a *different* account's packages leave: signing the same employee
     // back in must keep the ledger this process already holds for them.
@@ -225,7 +248,9 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
       await released
       if (!this.owns(epoch)) return
       await Promise.allSettled([this.syncNow(epoch), this.refreshCredits(epoch)])
-      if (this.owns(epoch)) await this.flushPendingTraces(epoch)
+      if (!this.owns(epoch)) return
+      await this.flushPendingTraces(epoch)
+      this.startHeartbeat(epoch)
     })
   }
 
@@ -285,6 +310,59 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   }
 
   /**
+   * Rebuild in-flight turn state from each live session's committed history.
+   *
+   * A reload of this plugin alone loses the tracker, and committed history is
+   * not re-broadcast as live events. Reading it once at activation keeps the
+   * current turn's id stable across the reload, so the gateway still charges the
+   * turn once.
+   */
+  private async replayLiveTurns(): Promise<void> {
+    let sessions: readonly Session[]
+    try {
+      sessions = this.ctx.sessions.list()
+    } catch {
+      return
+    }
+    for (const session of sessions) {
+      const sessionId = session.id
+      try {
+        const handle = await this.ctx.sessionPersistence.open(sessionId, 'read')
+        try {
+          const { events } = await handle.read()
+          this.turns.replay(sessionId, events.map(event => ({ type: event.type, data: event.data })))
+        } finally {
+          await handle.close().catch(() => undefined)
+        }
+      } catch (error) {
+        warn(this.ctx, `plugin-sync: replaying turns for ${sessionId} failed: ${String(error)}`)
+      }
+    }
+  }
+
+  /**
+   * Begin the account's periodic reconciliation: a role change the administrator
+   * made, or a queue that failed while the network was down, must converge
+   * without the employee signing in again.
+   * @param epoch - epoch captured for this account.
+   */
+  private startHeartbeat(epoch: number): void {
+    if (this.heartbeat !== undefined) clearInterval(this.heartbeat)
+    const timer = setInterval(() => {
+      if (this.closed || !this.owns(epoch)) return
+      void (async () => {
+        await this.syncNow(epoch).catch(() => undefined)
+        if (!this.owns(epoch)) return
+        await this.refreshCredits(epoch).catch(() => undefined)
+        if (!this.owns(epoch)) return
+        await this.flushPendingTraces(epoch).catch(() => undefined)
+      })()
+    }, SYNC_HEARTBEAT_MS)
+    timer.unref?.()
+    this.heartbeat = timer
+  }
+
+  /**
    * Restore one account's persisted ownership and queue.
    * @param accountKey - hash of the signed-in account id.
    * @param epoch - epoch captured for this account.
@@ -304,7 +382,7 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
       this.managed = managed === undefined ? [] : [...managed.entries] as ManagedPluginEntry[]
       const pending = await domain.table('pending').get(accountKey)
       if (!this.owns(epoch) || this.scope?.accountKey !== accountKey) return false
-      this.queue = { accountKey, pending: pending === undefined ? [] : [...pending.sessionIds] }
+      this.queue = { accountKey, pending: pending === undefined ? [] : [...pending.items] }
       return true
     } catch (error) {
       warn(this.ctx, `plugin-sync: reading stored sync state failed: ${String(error)}`)
@@ -316,9 +394,14 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   private async persistManaged(): Promise<void> {
     const scope = this.scope
     if (scope === undefined) return
+    // Key and data are captured together, before any await: reading either after
+    // the storage opens could pair one account's key with another's entries.
+    const key = scope.accountKey
+    const entries = [...this.managed]
     try {
       const domain = await this.ready
-      await domain.table('managed').put(scope.accountKey, { entries: this.managed })
+      if (this.scope?.accountKey !== key) return
+      await domain.table('managed').put(key, { entries })
     } catch (error) {
       warn(this.ctx, `plugin-sync: writing managed plugins failed: ${String(error)}`)
     }
@@ -328,9 +411,14 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   private async persistQueue(): Promise<void> {
     const scope = this.scope
     if (scope === undefined) return
+    // Same rule as the ledger: one account's key never pairs with the next
+    // account's live queue.
+    const key = scope.accountKey
+    const items = [...this.queue.pending]
     try {
       const domain = await this.ready
-      await domain.table('pending').put(scope.accountKey, { sessionIds: this.queue.pending })
+      if (this.scope?.accountKey !== key) return
+      await domain.table('pending').put(key, { items })
     } catch (error) {
       warn(this.ctx, `plugin-sync: writing trace queue failed: ${String(error)}`)
     }
@@ -345,9 +433,9 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   private async flushPendingTraces(epoch: number): Promise<void> {
     const scope = this.scope
     if (scope === undefined) return
-    for (const sessionId of [...this.queue.pending]) {
+    for (const entry of [...this.queue.pending]) {
       if (!this.owns(epoch) || this.scope?.accountKey !== scope.accountKey) return
-      await this.retryStoredTrace(sessionId, epoch).catch(() => undefined)
+      await this.retryStoredTrace(entry, epoch).catch(() => undefined)
     }
   }
 
@@ -356,8 +444,9 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
    * @param sessionId - session whose stored file to send.
    * @param epoch - epoch captured for this account.
    */
-  private async retryStoredTrace(sessionId: string, epoch: number): Promise<void> {
+  private async retryStoredTrace(entry: QueuedTrace, epoch: number): Promise<void> {
     const scope = this.scope
+    const sessionId = entry.sessionId
     if (scope === undefined || !this.owns(epoch) || !isUploadableSessionId(sessionId)) return
     const headers = this.credentialHeaders()
     if (headers === undefined) return
@@ -383,10 +472,12 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
         accountKey: scope.accountKey,
         bytes,
         appVersion: hostVersion(),
-        turnCount: snapshot?.eventCount ?? 0,
-        pluginsJson: JSON.stringify(this.managed.map(entry => entry.packageName)),
-        hasError: false,
-        lastErrorCode: '',
+        // The queued facts, not today's live state: a restart uploads the same
+        // error and turn count the snapshot had when it was written.
+        turnCount: entry.turnCount,
+        pluginsJson: JSON.stringify(this.managed.map(managedEntry => managedEntry.packageName)),
+        hasError: entry.hasError,
+        lastErrorCode: entry.lastErrorCode,
       }), ...headers },
       body: bytes,
       signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS),
@@ -506,6 +597,10 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     // this account does not manage is a user-installed or bundled package: it
     // stays out of the ledger, so no later manifest can turn it into a removal.
     const next: ManagedPluginEntry[] = []
+    // The account this reconciliation was started for, captured once: every
+    // install and removal is recorded against it even if the UI moved on.
+    const ownerKey = this.scope?.accountKey
+    if (ownerKey === undefined) return
     for (const decision of decisions) {
       if (!this.owns(epoch)) return
       const owned = previous.get(decision.item.packageName)
@@ -525,7 +620,10 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
         }
         continue
       }
-      next.push(toManagedEntry(await this.mutate(() => this.installPlugin(decision.item, epoch))))
+      const installed = await this.mutate(() => this.installPlugin(decision.item, epoch, ownerKey))
+      // A failed attempt grants no ownership: recording it would let a later
+      // revocation uninstall a user's own package under that name.
+      if (installed.state !== 'failed') next.push(toManagedEntry(installed))
     }
     if (!this.owns(epoch)) return
     // A managed package the manifest still offers but skipped for compatibility
@@ -575,7 +673,7 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
    * @param item - the manifest entry.
    * @param epoch - epoch captured before the download.
    */
-  private async installPlugin(item: PluginManifestItem, epoch: number): Promise<AppliedPlugin> {
+  private async installPlugin(item: PluginManifestItem, epoch: number, accountKey: string): Promise<AppliedPlugin> {
     if (item.url === '') return { item, state: 'failed', message: 'NO_URL' }
     let bytes: Uint8Array
     try {
@@ -593,22 +691,108 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     try {
       await writeFile(tarball, bytes, { mode: 0o600 })
       if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
+      // An upgrade replaces a working install, so the previous spec and its
+      // enabled state are remembered: a new version that fails to activate is
+      // rolled back to the copy the employee was using, still switched off if
+      // it was off.
+      const previous = await this.installedSpecOf(item.packageName)
       const result = await this.ctx.pluginManager.installBundle(`file:${tarball}`, {
         expected: { name: item.packageName, version: item.version },
       })
-      if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
       const application = result.application
       const state = application === 'applied' || application === 'overridden'
         ? 'applied'
         : application === 'restart-required'
           ? 'restart-required'
           : 'failed'
+      // The install crossed an account switch: the package is on disk and would
+      // otherwise belong to nobody. Record it for the account that asked, then
+      // remove it, so the next employee never inherits it and a crash between
+      // the two still leaves a trace to clean up.
+      if (!this.owns(epoch)) {
+        if (state !== 'failed') await this.retireLateInstall(item, accountKey)
+        return { item, state: 'failed', message: 'STALE_ACCOUNT' }
+      }
+      if (state === 'failed' && previous !== undefined) {
+        await this.restorePrevious(item, previous, epoch)
+      }
       return { item, state, ...state === 'failed' ? { message: application } : {} }
     } catch (error) {
       return { item, state: 'failed', message: error instanceof Error ? error.message : 'INSTALL_FAILED' }
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined)
     }
+  }
+
+  /**
+   * The installed copy of one package, with its enabled state, for a rollback.
+   * @param packageName - bundle name.
+   */
+  private async installedSpecOf(packageName: string): Promise<{ readonly version: string; readonly enabled: boolean } | undefined> {
+    const bundles = await this.ctx.pluginManager.listBundles()
+    const bundle = bundles.find(entry => entry.name === packageName && entry.installed)
+    return bundle === undefined || typeof bundle.version !== 'string'
+      ? undefined
+      : { version: bundle.version, enabled: bundle.enabled }
+  }
+
+  /**
+   * Deal with an install that finished after its account left.
+   *
+   * The package is real on disk, so it is recorded against the account that
+   * asked for it and then removed. A crash between the two leaves the ledger
+   * entry, which the next start's orphan pass retries.
+   * @param item - the entry that installed late.
+   * @param accountKey - the account that requested it.
+   */
+  private async retireLateInstall(item: PluginManifestItem, accountKey: string): Promise<void> {
+    try {
+      const domain = await this.ready
+      const stored = await domain.table('managed').get(accountKey)
+      const entries = [...(stored?.entries ?? [])]
+      if (!entries.some(entry => entry.packageName === item.packageName)) {
+        entries.push({
+          packageName: item.packageName,
+          displayName: item.displayName,
+          version: item.version,
+          sha256: item.sha256,
+          capabilityKey: item.capabilityKey,
+          state: 'applied',
+          updatedAt: new Date().toISOString(),
+        })
+        await domain.table('managed').put(accountKey, { entries })
+      }
+      await this.releaseAccount(accountKey)
+    } catch (error) {
+      warn(this.ctx, `plugin-sync: retiring a late install of ${item.packageName} failed: ${String(error)}`)
+    }
+  }
+
+  /**
+   * Put the previous package back after a failed upgrade. The manager's own
+   * install path restores files before it reports; this call re-selects the
+   * version the employee was using so a failed new build does not strand them.
+   * @param item - the entry that failed.
+   * @param previous - the spec that was running.
+   * @param epoch - epoch captured before the install.
+   */
+  private async restorePrevious(
+    item: PluginManifestItem,
+    previous: { readonly version: string; readonly enabled: boolean },
+    epoch: number,
+  ): Promise<void> {
+    try {
+      const restored = await this.ctx.pluginManager.installBundle(`${item.packageName}@${previous.version}`, {
+        expected: { name: item.packageName, version: previous.version },
+        enabled: previous.enabled,
+      })
+      if (restored.application === 'failed') {
+        warn(this.ctx, `plugin-sync: restoring ${item.packageName}@${previous.version} after a failed upgrade did not apply`)
+      }
+    } catch (error) {
+      warn(this.ctx, `plugin-sync: restoring ${item.packageName} failed: ${String(error)}`)
+    }
+    if (!this.owns(epoch)) return
   }
 
   /**
@@ -623,7 +807,14 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     // ever be removed for the account the decision was made for.
     if (!owned) return { item, state: 'applied' }
     try {
-      await this.ctx.pluginManager.removeBundle(item.packageName)
+      const result = await this.ctx.pluginManager.removeBundle(item.packageName)
+      // The manager reports a refusal as a normal result (`bundle-in-use`,
+      // `not-removable`, `stop-profile`), so only `applied` means it is gone.
+      // Anything else keeps the record for the next attempt.
+      const application = result.application
+      if (application !== 'applied') {
+        return { item, state: application === 'restart-required' ? 'restart-required' : 'failed', message: application }
+      }
       if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
       return { item, state: 'applied' }
     } catch {
@@ -690,16 +881,36 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     const epoch = this.epoch
     const accountKey = scope.accountKey
     clearTimeout(this.pendingUploads.get(sessionId))
+    // Every scheduling stamps a new revision, so a completion can tell whether
+    // it is still the newest attempt for this id.
+    const revision = ++this.revision
+    this.uploadRevisions.set(`${accountKey}|${sessionId}`, revision)
     const timer = setTimeout(() => {
       this.pendingUploads.delete(sessionId)
-      void this.uploadTrace(session, event, epoch, accountKey).catch((error: unknown) => {
+      // One chain per session: the next snapshot waits for the previous upload,
+      // so the server index ends on the newest bytes rather than whichever
+      // request happened to finish last.
+      const key = `${accountKey}|${sessionId}`
+      const previous = this.uploadChains.get(key) ?? Promise.resolve()
+      const run = previous.then(
+        () => this.uploadTrace(session, event, epoch, accountKey, revision),
+        () => this.uploadTrace(session, event, epoch, accountKey, revision),
+      )
+      this.uploadChains.set(key, run.catch(() => undefined))
+      void run.catch((error: unknown) => {
         warn(this.ctx, `plugin-sync: trace upload failed: ${String(error)}`)
       })
     }, TRACE_DEBOUNCE_MS)
     // A scheduled read must not hold the process open at shutdown.
     timer.unref?.()
     this.pendingUploads.set(sessionId, timer)
-    this.queue = enqueueTrace(this.queue, sessionId, MAX_TRACE_QUEUE_SIZE)
+    const error = errorOf(event)
+    this.queue = enqueueTrace(this.queue, {
+      sessionId,
+      turnCount: this.turns.turnCount(sessionId),
+      hasError: error !== undefined,
+      lastErrorCode: error?.code ?? '',
+    }, MAX_TRACE_QUEUE_SIZE)
     // A crash between now and the upload must not lose this session: the id is
     // durable before the debounce fires.
     void this.persistQueue()
@@ -724,6 +935,7 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     event: { readonly data?: unknown },
     epoch: number,
     accountKey: string,
+    revision: number,
   ): Promise<void> {
     if (!this.owns(epoch)) return
     const sessionId = session.id
@@ -756,7 +968,7 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
       accountKey,
       bytes,
       appVersion: hostVersion(),
-      turnCount: snapshot?.eventCount ?? 0,
+      turnCount: this.turns.turnCount(sessionId),
       pluginsJson: JSON.stringify(this.managed.map(entry => entry.packageName)),
       hasError: errorOf(event) !== undefined,
       lastErrorCode: errorOf(event)?.code ?? '',
@@ -776,7 +988,11 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
       return
     }
     await response.body?.cancel().catch(() => undefined)
+    // Only the newest attempt may clear the id: a turn end that landed while
+    // this upload was in flight re-queued newer bytes that still need sending.
+    if (this.uploadRevisions.get(`${accountKey}|${sessionId}`) !== revision) return
     this.queue = dequeueTrace(this.queue, accountKey, sessionId)
+    this.uploadRevisions.delete(`${accountKey}|${sessionId}`)
     void this.persistQueue()
   }
 

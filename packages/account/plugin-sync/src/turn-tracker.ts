@@ -28,6 +28,8 @@ export function turnIdOf(sessionId: string, turn: number): string {
  */
 export class TurnTracker {
   readonly #open = new Map<string, number>()
+  /** Highest turn number each session has started, which is its turn count. */
+  readonly #count = new Map<string, number>()
 
   /**
    * Apply one boundary.
@@ -36,6 +38,7 @@ export class TurnTracker {
   observe(boundary: TurnBoundary): void {
     if (boundary.kind === 'start') {
       this.#open.set(boundary.sessionId, boundary.turn)
+      this.#count.set(boundary.sessionId, Math.max(this.#count.get(boundary.sessionId) ?? 0, boundary.turn))
       return
     }
     // Only the turn that is actually open can close; a late end for an older
@@ -52,6 +55,15 @@ export class TurnTracker {
     if (sessionId === undefined) return undefined
     const turn = this.#open.get(sessionId)
     return turn === undefined ? undefined : turnIdOf(sessionId, turn)
+  }
+
+  /**
+   * How many turns this session has started, which is the turn count the server
+   * indexes. A session that never reported a boundary counts as zero.
+   * @param sessionId - session being read.
+   */
+  turnCount(sessionId: string | undefined): number {
+    return sessionId === undefined ? 0 : this.#count.get(sessionId) ?? 0
   }
 
   /** Whether a session currently has an open turn. */
@@ -78,5 +90,6 @@ export class TurnTracker {
   /** Drop everything for a disposed session. */
   forget(sessionId: string): void {
     this.#open.delete(sessionId)
+    this.#count.delete(sessionId)
   }
 }

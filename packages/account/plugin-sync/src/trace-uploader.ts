@@ -72,10 +72,18 @@ export function classifyUploadStatus(status: number): UploadOutcome {
   return { kind: 'drop', reason: `HTTP_${String(status)}` }
 }
 
+/** One queued snapshot, carrying the turn facts its index row must keep. */
+export interface QueuedTrace {
+  readonly sessionId: string
+  readonly turnCount: number
+  readonly hasError: boolean
+  readonly lastErrorCode: string
+}
+
 /** A bounded FIFO queue keyed by one account, so a new account never sees it. */
 export interface TraceQueueState {
   readonly accountKey: string
-  readonly pending: readonly string[]
+  readonly pending: readonly QueuedTrace[]
 }
 
 /**
@@ -86,9 +94,16 @@ export interface TraceQueueState {
  * @param sessionId - id to enqueue.
  * @param limit - maximum length.
  */
-export function enqueueTrace(queue: TraceQueueState, sessionId: string, limit: number): TraceQueueState {
-  if (queue.pending.includes(sessionId)) return queue
-  const next = [...queue.pending, sessionId]
+export function enqueueTrace(queue: TraceQueueState, entry: QueuedTrace, limit: number): TraceQueueState {
+  // A later turn end replaces the queued facts: the newest snapshot is the one
+  // the server should index, and an id stays in its original position.
+  const at = queue.pending.findIndex(item => item.sessionId === entry.sessionId)
+  if (at >= 0) {
+    const next = [...queue.pending]
+    next[at] = entry
+    return { accountKey: queue.accountKey, pending: next }
+  }
+  const next = [...queue.pending, entry]
   while (next.length > limit) next.shift()
   return { accountKey: queue.accountKey, pending: next }
 }
@@ -102,5 +117,5 @@ export function enqueueTrace(queue: TraceQueueState, sessionId: string, limit: n
  */
 export function dequeueTrace(queue: TraceQueueState, accountKey: string, sessionId: string): TraceQueueState {
   if (queue.accountKey !== accountKey) return queue
-  return { accountKey, pending: queue.pending.filter(entry => entry !== sessionId) }
+  return { accountKey, pending: queue.pending.filter(entry => entry.sessionId !== sessionId) }
 }

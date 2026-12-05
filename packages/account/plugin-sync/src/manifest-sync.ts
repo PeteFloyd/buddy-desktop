@@ -144,18 +144,29 @@ export function reconcileManifest(
     if (!satisfiesMinimum(item.minDshVersion, hostVersion)) continue
     const current = installedByName.get(item.packageName)
     const record = managedByName.get(item.packageName)
-    // An identical version this account already manages is kept as-is; a
-    // record whose attempt failed is retried instead of mistaken for current.
-    if (record !== undefined && isCurrent(record) && record.version === item.version && record.sha256 === item.sha256) {
+    if (record !== undefined) {
+      // A managed entry is current only when the ledger agrees *and* the tree
+      // still holds that exact version: a package the user removed through the
+      // manager must be reinstalled rather than reported as fine.
+      const matches = isCurrent(record)
+        && record.version === item.version
+        && record.sha256 === item.sha256
+        && current?.version === item.version
+      // This account already owns the package, so keeping it current is not the
+      // same question as adopting a new one: the required-only rule applies to
+      // a first install, and an owned optional entry still upgrades.
+      decisions.push({ item, action: matches ? 'keep' : 'install' })
+      continue
+    }
+    // Anything this account does not manage belongs to the user or the bundle.
+    // Ownership never changes on the strength of a manifest: an installed copy
+    // at any version is left exactly as it is.
+    if (current !== undefined) {
       decisions.push({ item, action: 'keep' })
       continue
     }
-    // An equal installed version that was installed by the user is left alone.
-    if (record === undefined && current !== undefined && current.version === item.version) {
-      decisions.push({ item, action: 'keep' })
-      continue
-    }
-    decisions.push({ item, action: 'install' })
+    // A first install happens only for a required capability.
+    decisions.push({ item, action: item.installMode === 'required' ? 'install' : 'keep' })
   }
 
   // Revocation: only entries this account manages may be removed.

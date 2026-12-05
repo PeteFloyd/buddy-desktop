@@ -23,6 +23,7 @@ import {
   isSettleablePayload,
   isUploadableSessionId,
   TRACE_DEBOUNCE_MS,
+  type QueuedTrace,
   type TraceQueueState,
 } from '../src/trace-uploader.ts'
 
@@ -87,25 +88,36 @@ describe('upload outcome', () => {
 
 describe('trace queue', () => {
   const empty: TraceQueueState = { accountKey: 'acct-a', pending: [] }
+  const entry = (sessionId: string, turnCount = 1, hasError = false): QueuedTrace =>
+    ({ sessionId, turnCount, hasError, lastErrorCode: '' })
 
-  it('keeps a duplicate in its original position so one chatty session cannot starve the rest', () => {
-    const first = enqueueTrace(enqueueTrace(empty, 'sess-1', 3), 'sess-2', 3)
-    const repeated = enqueueTrace(first, 'sess-1', 3)
-    expect(repeated).toBe(first)
-    expect(repeated.pending).toEqual(['sess-1', 'sess-2'])
+  it('keeps a duplicate in its original position and takes the newer facts', () => {
+    const first = enqueueTrace(enqueueTrace(empty, entry('sess-1'), 3), entry('sess-2'), 3)
+    const repeated = enqueueTrace(first, entry('sess-1', 2, true), 3)
+    expect(repeated.pending.map(item => item.sessionId)).toEqual(['sess-1', 'sess-2'])
+    // The newest snapshot's metadata is what a restart will send.
+    expect(repeated.pending[0]).toMatchObject({ turnCount: 2, hasError: true })
   })
 
   it('evicts the oldest id when it is full', () => {
-    const queued = enqueueTrace(enqueueTrace(enqueueTrace(empty, 'sess-1', 2), 'sess-2', 2), 'sess-3', 2)
-    expect(queued.pending).toEqual(['sess-2', 'sess-3'])
+    const queued = enqueueTrace(
+      enqueueTrace(enqueueTrace(empty, entry('sess-1'), 2), entry('sess-2'), 2),
+      entry('sess-3'),
+      2,
+    )
+    expect(queued.pending.map(item => item.sessionId)).toEqual(['sess-2', 'sess-3'])
     expect(queued.accountKey).toBe('acct-a')
   })
 
   it('removes a finished id and leaves a foreign account queue untouched', () => {
-    const queued: TraceQueueState = { accountKey: 'acct-a', pending: ['sess-1', 'sess-2'] }
+    const queued: TraceQueueState = {
+      accountKey: 'acct-a',
+      pending: [entry('sess-1'), entry('sess-2')],
+    }
     expect(dequeueTrace(queued, 'acct-b', 'sess-1')).toBe(queued)
-    expect(dequeueTrace(queued, 'acct-a', 'sess-2').pending).toEqual(['sess-1'])
-    expect(dequeueTrace(queued, 'acct-a', 'sess-absent').pending).toEqual(['sess-1', 'sess-2'])
+    expect(dequeueTrace(queued, 'acct-a', 'sess-2').pending.map(item => item.sessionId)).toEqual(['sess-1'])
+    expect(dequeueTrace(queued, 'acct-a', 'sess-absent').pending.map(item => item.sessionId))
+      .toEqual(['sess-1', 'sess-2'])
   })
 })
 
@@ -295,8 +307,12 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
       await drain()
     },
     endTurn(sessionId, turn, reason = { kind: 'completed' }) {
+      // A real turn starts before it ends; the tracker needs both to know it.
       ctx.emit('session/event', { id: sessionId } as never, {
-        type: 'turn/end', seq: 1, time: 1, data: { turn, reason },
+        type: 'turn/start', seq: 1, time: 1, data: { turn },
+      } as never)
+      ctx.emit('session/event', { id: sessionId } as never, {
+        type: 'turn/end', seq: 2, time: 2, data: { turn, reason },
       } as never)
     },
     releaseFlush() {
@@ -333,7 +349,7 @@ describe('session trace scheduling', () => {
     await h.adopt(signedIn('user-a'), 'token-a')
     h.endTurn('sess-1111', 1)
     // The id is queued at once, but the file is not read yet.
-    expect(h.internals.queue.pending).toEqual(['sess-1111'])
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual(['sess-1111'])
     expect(h.internals.pendingUploads.size).toBe(1)
     expect(h.flushCount()).toBe(0)
     await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS - 1)
@@ -369,14 +385,16 @@ describe('session trace scheduling', () => {
       'x-buddy-error-code',
     ])
     const headers = call!.init.headers as Record<string, string>
-    expect(headers['x-buddy-turn-count']).toBe('6')
+    // The turn count comes from real turn/start facts, not from the event count
+    // the store happens to expose; this session ended two turns.
+    expect(headers['x-buddy-turn-count']).toBe('2')
     expect(headers['x-buddy-plugins']).toBe('[]')
     expect(headers['x-buddy-has-error']).toBe('1')
     expect(headers['x-buddy-error-code']).toBe('LIMIT_EXCEEDED')
     expect(headers['authorization']).toBe('Bearer token-a')
     expect(Buffer.from(call!.init.body as Uint8Array).equals(Buffer.from(h.payload))).toBe(true)
     // A 200 advances: the session leaves the queue.
-    expect(h.internals.queue.pending).toEqual([])
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
   })
 
   it('drops a 413 instead of retrying it forever', async () => {
@@ -388,7 +406,7 @@ describe('session trace scheduling', () => {
     await drain()
 
     expect(h.puts).toHaveLength(1)
-    expect(h.internals.queue.pending).toEqual([])
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
     await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS * 3)
     expect(h.puts).toHaveLength(1)
   })
@@ -402,7 +420,7 @@ describe('session trace scheduling', () => {
     await drain()
 
     expect(h.puts).toHaveLength(1)
-    expect(h.internals.queue.pending).toEqual(['sess-3333'])
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual(['sess-3333'])
     // No retry loop of its own: the next turn end is what retries.
     await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS * 3)
     expect(h.puts).toHaveLength(1)
@@ -418,7 +436,7 @@ describe('session trace scheduling', () => {
     await drain()
 
     expect(h.puts).toHaveLength(0)
-    expect(h.internals.queue.pending).toEqual([])
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
   })
 
   it('refuses a payload that is not a zstd frame without a request', async () => {
@@ -431,7 +449,7 @@ describe('session trace scheduling', () => {
     await drain()
 
     expect(h.puts).toHaveLength(0)
-    expect(h.internals.queue.pending).toEqual([])
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
   })
 
   it('leaves a session queued when its flush fails, so the next turn retries', async () => {
@@ -443,7 +461,7 @@ describe('session trace scheduling', () => {
     await drain()
 
     expect(h.puts).toHaveLength(0)
-    expect(h.internals.queue.pending).toEqual(['sess-9999'])
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual(['sess-9999'])
   })
 })
 
@@ -459,7 +477,7 @@ describe('session trace account ownership', () => {
     expect(h.flushCount()).toBe(0)
     expect(h.puts).toHaveLength(0)
     expect(h.internals.pendingUploads.size).toBe(0)
-    expect(h.internals.queue.pending).toEqual([])
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
   })
 
   it('never sends a read it started under the previous employee with the new credential', async () => {
@@ -498,7 +516,7 @@ describe('session trace account ownership', () => {
     // Reading under user-a then sending under user-b would leak one employee's
     // session into the other's ledger; the whole attempt is dropped instead.
     expect(h.puts).toHaveLength(0)
-    expect(h.internals.queue.pending).toEqual([])
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
   })
 })
 
@@ -510,7 +528,7 @@ describe('trace queue durability', () => {
     h.endTurn('sess-1234', 1)
     await drain()
     const rows = [...(store.get('pending')?.values() ?? [])]
-    expect(rows).toEqual([{ sessionIds: ['sess-1234'] }])
+    expect(rows).toEqual([{ items: [expect.objectContaining({ sessionId: 'sess-1234' })] }])
     h.releaseFlush()
     await vi.runAllTimersAsync()
     await drain()
@@ -520,7 +538,9 @@ describe('trace queue durability', () => {
     const store = new Map<string, Map<string, unknown>>()
     // The queue is keyed by the account hash, exactly as the service addresses it.
     const accountKey = createHash('sha256').update('employee-a').digest('hex').slice(0, 16)
-    store.set('pending', new Map([[accountKey, { sessionIds: ['sess-restart'] }]]))
+    store.set('pending', new Map([[accountKey, {
+      items: [{ sessionId: 'sess-restart', turnCount: 1, hasError: false, lastErrorCode: '' }],
+    }]]))
     const h = await harness(200, store)
     // Sign in as the account the queue belongs to, so its rows are addressable.
     await h.adopt(signedIn('employee-a'), 'bearer-a')

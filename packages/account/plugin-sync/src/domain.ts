@@ -28,9 +28,18 @@ export interface ManagedPlugins {
   readonly entries: readonly ManagedPluginRecord[]
 }
 
+/** One queued session, with the turn facts its index row must keep. */
+export interface PendingTrace {
+  readonly sessionId: string
+  /** Turns started when the snapshot was taken, for `x-buddy-turn-count`. */
+  readonly turnCount: number
+  readonly hasError: boolean
+  readonly lastErrorCode: string
+}
+
 /** One account's trace work that has not been confirmed yet. */
 export interface PendingTraces {
-  readonly sessionIds: readonly string[]
+  readonly items: readonly PendingTrace[]
 }
 
 const managedSchema = z.object({
@@ -47,7 +56,12 @@ const managedSchema = z.object({
 })
 
 const pendingSchema = z.object({
-  sessionIds: z.array(z.string()),
+  items: z.array(z.object({
+    sessionId: z.string(),
+    turnCount: z.number().int().nonnegative(),
+    hasError: z.boolean(),
+    lastErrorCode: z.string(),
+  })),
 })
 
 /**

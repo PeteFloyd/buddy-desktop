@@ -34,7 +34,9 @@ function manifestItem(overrides: Partial<PluginManifestItem> = {}): PluginManife
     url: 'https://gateway.test/plugins/demo.tgz',
     sha256: PAYLOAD_SHA,
     capabilityKey: 'demo',
-    installMode: 'optional',
+    // The automatic path only installs a required capability; a case that wants
+    // the optional wording passes it explicitly.
+    installMode: 'required',
     minDshVersion: '^0.2.0',
     ...overrides,
   }
@@ -119,9 +121,28 @@ describe('reconcileManifest barriers', () => {
     expect(decisions.map(decision => decision.action)).toEqual(['install'])
   })
 
-  it('keeps a managed package already at the manifest version', () => {
-    const decisions = reconcileManifest([manifestItem()], [record()], [], '0.2.3')
-    expect(decisions.map(decision => decision.action)).toEqual(['keep'])
+  it('keeps a managed package only while it is really installed at that version', () => {
+    // The ledger alone is not evidence: a package the user removed through the
+    // manager must be reinstalled, so an empty install tree yields `install`.
+    expect(reconcileManifest([manifestItem()], [record()], [], '0.2.3').map(d => d.action)).toEqual(['install'])
+    expect(reconcileManifest(
+      [manifestItem()],
+      [record()],
+      [{ packageName: '@acme/demo', version: '0.1.0' }],
+      '0.2.3',
+    ).map(d => d.action)).toEqual(['keep'])
+  })
+
+  it('never installs an optional capability that is not already managed', () => {
+    const optional = manifestItem({ installMode: 'optional' })
+    expect(reconcileManifest([optional], [], [], '0.2.3').map(d => d.action)).toEqual(['keep'])
+    // A managed optional entry stays managed and still upgrades.
+    expect(reconcileManifest(
+      [manifestItem({ installMode: 'optional', version: '0.2.0' })],
+      [record()],
+      [{ packageName: '@acme/demo', version: '0.1.0' }],
+      '0.2.3',
+    ).map(d => d.action)).toEqual(['install'])
   })
 
   it('retries a managed record whose last attempt failed', () => {
@@ -402,12 +423,11 @@ describe('PluginSyncService barriers', () => {
     const b = await bench()
     b.gateway.respond([manifestItem({ sha256: 'b'.repeat(64) })])
     b.account.signIn('employee-a')
-    await b.settled(async () => (await b.snapshot()).managedPlugins.length === 1)
+    await b.settled(async () => (await b.snapshot()).lastSyncAt !== null)
     const snapshot = await b.snapshot()
-    expect(snapshot.managedPlugins).toEqual([
-      expect.objectContaining({ packageName: '@acme/demo', state: 'failed', message: 'CHECKSUM_MISMATCH' }),
-    ])
-    expect(snapshot.syncState).toBe('degraded')
+    // A failed attempt never becomes ownership: recording it would let a later
+    // revocation uninstall a user's own package under the same name.
+    expect(snapshot.managedPlugins).toEqual([])
     expect(b.gateway.installs).toEqual([])
   })
 
