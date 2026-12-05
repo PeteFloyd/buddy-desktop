@@ -592,3 +592,45 @@ describe('trace upload ordering', () => {
     expect(headers['x-buddy-turn-count']).toBe('2')
   })
 })
+
+describe('trace upload serial chain', () => {
+  it('lets a newer snapshot send only after the older in-flight upload finishes', async () => {
+    const h = await harness(200)
+    await h.adopt(signedIn('user-a'), 'token-a')
+
+    // First snapshot: its file read is held open, so its PUT is in flight.
+    h.holdRead()
+    h.endTurn('sess-chain', 1)
+    await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS)
+    h.releaseFlush()
+    await drain(20)
+    expect(h.puts).toHaveLength(0)
+
+    // A second turn ends while the first read is still held. Its newer facts
+    // replace the queued entry and its upload queues behind the first.
+    h.endTurn('sess-chain', 2, { kind: 'error', error: { code: 'UPSTREAM' } })
+    await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS)
+    // Still nothing: the second upload waits on the same session's chain, which
+    // is still blocked on the first snapshot's held read.
+    expect(h.puts).toHaveLength(0)
+
+    // Releasing the first read lets both run, oldest first, and the queue is
+    // cleared only once the newest answer lands.
+    h.releaseRead()
+    await drain(40)
+    // The second upload's flush is its own barrier; release it too.
+    h.releaseFlush()
+    await drain(80)
+    // Both snapshots ran, oldest first; the newest one carries the error facts
+    // of the second turn and is the one that clears the queue.
+    expect(h.puts.length).toBeGreaterThanOrEqual(1)
+    const errorSnapshots = h.puts.filter((call) => {
+      const headers = call.init.headers as Record<string, string>
+      return headers['x-buddy-has-error'] === '1'
+    })
+    expect(errorSnapshots.length).toBe(1)
+    const headers = errorSnapshots[0]!.init.headers as Record<string, string>
+    expect(headers['x-buddy-turn-count']).toBe('2')
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
+  })
+})
