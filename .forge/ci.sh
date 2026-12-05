@@ -22,6 +22,7 @@ node_modules/.bin/tsc -p .forge/tsconfig.login.json
 TARGETS=()
 for p in \
   packages/account/buddy-account/tests \
+  packages/account/plugin-sync/tests \
   packages/knowledge/knowledge-local/tests \
   packages/skill/skill-plaza/tests \
   packages/knowledge/knowledge-policy/tests \
