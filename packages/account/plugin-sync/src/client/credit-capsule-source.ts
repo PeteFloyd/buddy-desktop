@@ -160,7 +160,9 @@ export function createCapsuleSource(remote: CapsuleRemoteFace): CapsuleSource {
     if (!Number.isFinite(due) || due <= Date.now()) return
     rollover = setTimeout(() => {
       rollover = undefined
-      ask(false)
+      // `getSnapshot` only returns the Host's cache, which still holds
+      // yesterday's balance: the rollover has to make the Host read the new day.
+      ask(true)
     }, due - Date.now() + CAPSULE_ROLLOVER_GRACE_MS)
   }
 

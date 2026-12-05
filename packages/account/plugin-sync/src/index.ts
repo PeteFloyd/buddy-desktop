@@ -16,9 +16,9 @@
  * @module @deepseek-ai/dsh-plugin-sync
  */
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { dshCachePath } from '@deepseek-ai/dsh-home-paths'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-buddy-account'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
@@ -385,6 +385,16 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     for (const session of sessions) {
       const sessionId = session.id
       try {
+        // A committed event need not be on disk yet: the store batches its
+        // writes, and a turn can start between two checkpoints. Reading now
+        // would replay history that stops before the turn this reload is part
+        // of. Flushing first puts those events where the read will see them;
+        // the live listener buffers anything that arrives during the wait.
+        await this.ctx.sessions.flush(session)
+      } catch (error) {
+        warn(this.ctx, `plugin-sync: flushing ${sessionId} before replay failed: ${String(error)}`)
+      }
+      try {
         const handle = await this.ctx.sessionPersistence.open(sessionId, 'read')
         try {
           const { events } = await handle.read()
@@ -517,12 +527,15 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     for (const entry of [...this.queue.pending]) {
       if (!this.owns(epoch) || this.scope?.accountKey !== scope.accountKey) return
       const sessionId = entry.sessionId
-      // A retry takes the same account+session chain and revision as a live
-      // upload: a slow retry must not overwrite a newer snapshot, and its
-      // completion must not clear an entry a later turn re-queued.
+      // A turn end has already scheduled a read of the newer bytes. Retrying
+      // now would read the older file and *confirm* a snapshot the live path is
+      // about to replace — so the live upload owns the session until it settles.
+      if (this.pendingUploads.has(sessionId)) continue
+      // The retry joins the same account+session chain, but it never mints a
+      // revision: the newest turn/end does. It may therefore only clear the id
+      // when no newer snapshot has been queued since it read the file.
       const key = `${scope.accountKey}|${sessionId}`
-      const revision = ++this.revision
-      this.uploadRevisions.set(key, revision)
+      const revision = this.uploadRevisions.get(key)
       const previous = this.uploadChains.get(key) ?? Promise.resolve()
       const run = previous.then(
         () => this.retryStoredTrace(entry, epoch, revision),
@@ -535,10 +548,17 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
 
   /**
    * Upload one stored session snapshot after a restart.
-   * @param sessionId - session whose stored file to send.
+   * @param entry - the queued snapshot's facts.
    * @param epoch - epoch captured for this account.
+   * @param revision - the revision in force when the job was scheduled, or
+   *   `undefined` when the queue came from a previous run and no live turn has
+   *   touched this session yet.
    */
-  private async retryStoredTrace(entry: QueuedTrace, epoch: number, revision: number): Promise<void> {
+  private async retryStoredTrace(
+    entry: QueuedTrace,
+    epoch: number,
+    revision: number | undefined,
+  ): Promise<void> {
     const scope = this.scope
     const sessionId = entry.sessionId
     if (scope === undefined || !this.owns(epoch) || !isUploadableSessionId(sessionId)) return
@@ -579,7 +599,8 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     const outcome = classifyUploadStatus(response.status)
     await response.body?.cancel().catch(() => undefined)
     if (outcome.kind === 'retry' || !this.owns(epoch)) return
-    // Only the newest revision may clear the id, exactly as for a live upload.
+    // Only an untouched session may be cleared: a newer turn/end changed the
+    // revision while this read was in flight, so its snapshot is not the newest.
     if (this.uploadRevisions.get(`${scope.accountKey}|${sessionId}`) !== revision) return
     this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
     this.uploadRevisions.delete(`${scope.accountKey}|${sessionId}`)
@@ -693,56 +714,89 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     // Only packages this account owns are ever recorded. A `keep` for an entry
     // this account does not manage is a user-installed or bundled package: it
     // stays out of the ledger, so no later manifest can turn it into a removal.
-    const next: ManagedPluginEntry[] = []
+    //
+    // The ledger is carried as a map, not a growing array of what this round has
+    // decided so far: an interrupted round must still name every package it has
+    // not reached yet. Publishing only the prefix would silently drop ownership
+    // of a package that is already installed and simply later in the manifest.
+    const next = new Map<string, ManagedPluginEntry>()
     // The account this reconciliation was started for, captured once: every
     // install and removal is recorded against it even if the UI moved on.
     const ownerKey = this.scope?.accountKey
     if (ownerKey === undefined) return
+    const decidedNames = new Set(decisions.map(decision => decision.item.packageName))
+    /** Packages whose decision this round has already applied (or declined to). */
+    const processed = new Set<string>()
+    /**
+     * Publish the full ledger so far, still inside the mutation that changed it.
+     *
+     * Every existing entry that this round has not reached yet is carried over
+     * unchanged: an interruption must leave ownership of an installed package
+     * intact, not drop it because its turn in the manifest had not come.
+     */
+    const publish = (): Promise<void> => this.writeLedger(ownerKey, [
+      // Not reached yet: still owned, and a crash must not forget it.
+      ...[...previous.values()].filter(entry => !processed.has(entry.packageName)),
+      // Decided this round, in manifest order.
+      ...[...next.values()],
+    ])
     for (const decision of decisions) {
       if (!this.owns(epoch)) return
       const owned = previous.get(decision.item.packageName)
       if (decision.action === 'keep') {
-        if (owned !== undefined) next.push(owned)
+        if (owned !== undefined) next.set(decision.item.packageName, owned)
+        processed.add(decision.item.packageName)
         continue
       }
       if (decision.action === 'remove') {
         const applied = await this.mutate(() => this.removePlugin(decision.item, epoch, owned !== undefined))
         // A failed removal keeps the record, so the next manifest retries it.
         if (applied.state !== 'applied' && owned !== undefined) {
-          next.push({
+          next.set(decision.item.packageName, {
             ...owned,
             state: applied.state,
             ...applied.message === undefined ? {} : { message: applied.message },
           })
+        } else {
+          next.delete(decision.item.packageName)
         }
+        processed.add(decision.item.packageName)
+        await publish()
         continue
       }
       const installed = await this.mutate(() => this.installPlugin(decision.item, epoch, ownerKey))
       if (installed.state !== 'failed') {
         const entry = toManagedEntry(installed)
-        next.push(entry)
+        next.set(decision.item.packageName, entry)
         // The package exists on disk now, so its ownership reaches storage
         // before the round can be interrupted: a later package's slow download
         // must not leave this one installed with nobody recorded as its owner.
-        await this.writeLedger(ownerKey, [...next])
+        processed.add(decision.item.packageName)
+        await publish()
       } else if (owned !== undefined) {
         // A failed upgrade leaves the previous version in place, so ownership of
         // that copy survives — recording the failed attempt would lose it.
-        next.push({ ...owned, state: 'failed', ...installed.message === undefined ? {} : { message: installed.message } })
+        next.set(decision.item.packageName, {
+          ...owned,
+          state: 'failed',
+          ...installed.message === undefined ? {} : { message: installed.message },
+        })
       }
+      processed.add(decision.item.packageName)
+      await publish()
     }
     if (!this.owns(epoch)) return
     // A managed package the manifest still offers but skipped for compatibility
     // keeps its record: ownership must survive a host downgrade so a later
     // revocation can still remove it.
-    const decided = new Set(decisions.map(decision => decision.item.packageName))
     for (const [packageName, entry] of previous) {
-      if (decided.has(packageName)) continue
-      next.push({ ...entry, state: 'incompatible' })
+      if (decidedNames.has(packageName) || next.has(packageName)) continue
+      next.set(packageName, { ...entry, state: 'incompatible' })
     }
-    this.managed = next
-    this.restartRequired = next.some(entry => entry.state === 'restart-required')
-    this.syncState = next.some(entry => entry.state === 'failed' || entry.state === 'incompatible')
+    const ledger = [...next.values()]
+    this.managed = ledger
+    this.restartRequired = ledger.some(entry => entry.state === 'restart-required')
+    this.syncState = ledger.some(entry => entry.state === 'failed' || entry.state === 'incompatible')
       ? 'degraded'
       : 'ok'
     this.lastSyncAt = new Date().toISOString()
@@ -792,26 +846,25 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
     if (bytes.byteLength > MAX_PLUGIN_BYTES) return { item, state: 'failed', message: 'TOO_LARGE' }
     if (!verifyDigest(bytes, item.sha256)) return { item, state: 'failed', message: 'CHECKSUM_MISMATCH' }
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-plugin-sync-'))
-    const tarball = join(directory, 'plugin.tgz')
+    // The verified bytes are kept in this Host's cache, not a scratch directory
+    // that dies with this call: a rollback may have to reinstall this exact
+    // tarball, and the gateway that served it may be unreachable by then.
+    const directory = dshCachePath('plugin-sync', 'packages')
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    const tarball = join(directory, `${item.packageName.replace(/[^\w.-]/gu, '_')}-${item.version}.tgz`)
     try {
       await writeFile(tarball, bytes, { mode: 0o600 })
       if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
       // An upgrade replaces a working install, so the previous spec and its
-      // enabled state are remembered: a new version that fails to activate is
-      // rolled back to the copy the employee was using, still switched off if
-      // it was off.
+      // enabled state are remembered before the new one is applied: a new
+      // version that fails to activate is rolled back to the copy the employee
+      // was using, still switched off if it was off.
       const previous = await this.installedSpecOf(item.packageName)
+      const previousSource = this.installSources.get(item.packageName)
       const result = await this.ctx.pluginManager.installBundle(`file:${tarball}`, {
         expected: { name: item.packageName, version: item.version },
-      })
-      // The spec that actually installed this copy is the controlled local
-      // tarball. Keeping it lets a failed build be put back from the same place;
-      // `name@version` would resolve through a registry that may not have it.
-      this.installSources.set(item.packageName, {
-        spec: `file:${tarball}`,
-        version: item.version,
-        enabled: previous?.enabled ?? true,
+        // An upgrade must not switch a package the employee had turned off.
+        ...previous === undefined ? {} : { enabled: previous.enabled },
       })
       const application = result.application
       const state = application === 'applied' || application === 'overridden'
@@ -819,6 +872,20 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
         : application === 'restart-required'
           ? 'restart-required'
           : 'failed'
+      // The new source becomes this package's rollback source only once the new
+      // version is confirmed usable. Until then the previous one stays, so a
+      // failed activation still has somewhere real to go back to.
+      if (state === 'applied' || state === 'restart-required') {
+        this.installSources.set(item.packageName, {
+          spec: `file:${tarball}`,
+          version: item.version,
+          enabled: previous?.enabled ?? true,
+        })
+        // The copy this replaces can no longer be rolled back to.
+        if (previousSource !== undefined && previousSource.spec !== `file:${tarball}`) {
+          void this.pruneSource(previousSource)
+        }
+      }
       // The install crossed an account switch: the package may be on disk and
       // would otherwise belong to nobody. Record it for the account that asked,
       // then remove it, so the next employee never inherits it and a crash
@@ -837,9 +904,16 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
       return { item, state, ...state === 'failed' ? { message: application } : {} }
     } catch (error) {
       return { item, state: 'failed', message: error instanceof Error ? error.message : 'INSTALL_FAILED' }
-    } finally {
-      await rm(directory, { recursive: true, force: true }).catch(() => undefined)
     }
+  }
+
+  /**
+   * Drop one superseded cached tarball once no rollback can need it.
+   * @param source - the recorded source that the new version replaced.
+   */
+  private async pruneSource(source: { readonly spec: string }): Promise<void> {
+    if (!source.spec.startsWith('file:')) return
+    await rm(source.spec.slice('file:'.length), { force: true }).catch(() => undefined)
   }
 
   /**
@@ -901,21 +975,25 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     previous: { readonly version: string; readonly enabled: boolean },
     epoch: number,
   ): Promise<void> {
-    // Prefer the controlled source that installed the working copy. A registry
-    // spec (`name@version`) would ask pnpm for a package this Host may not
-    // publish, and the manager refuses to reinstall a spec that is already a
-    // profile dependency — so a rollback has to remove the failed target first.
+    // Only the controlled tarball that installed the working copy can put it
+    // back: `name@version` asks pnpm for a package this Host may not publish,
+    // and the manager refuses to reinstall a spec that is already a profile
+    // dependency — so the failed target is removed first, from the same bytes.
     const source = this.installSources.get(item.packageName)
-    const spec = source !== undefined && source.version === previous.version
-      ? source.spec
-      : `${item.packageName}@${previous.version}`
+    if (source === undefined || source.version !== previous.version) {
+      warn(this.ctx, `plugin-sync: no recorded source for ${item.packageName}@${previous.version}; the failed upgrade cannot be rolled back`)
+      return
+    }
     try {
       const removed = await this.ctx.pluginManager.removeBundle(item.packageName)
       if (removed.application !== 'applied') {
         warn(this.ctx, `plugin-sync: could not clear ${item.packageName} before restoring ${previous.version}`)
         return
       }
-      const restored = await this.ctx.pluginManager.installBundle(spec, {
+      // The bytes must still be there; a missing cache entry is the one case
+      // where the employee is left with neither build.
+      await readFile(source.spec.replace(/^file:/u, ''))
+      const restored = await this.ctx.pluginManager.installBundle(source.spec, {
         expected: { name: item.packageName, version: previous.version },
         enabled: previous.enabled,
       })
@@ -1133,7 +1211,16 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     })
     const outcome = classifyUploadStatus(response.status)
     if (outcome.kind === 'retry') {
-      // Keep it queued for the next turn end; only 2xx advances.
+      // This snapshot is still owed to the server and the next turn end is not
+      // guaranteed (the employee may stop here). Put it back explicitly with
+      // these exact facts, so a restart retries what this attempt read.
+      this.queue = enqueueTrace(this.queue, {
+        sessionId,
+        turnCount: frozen.turnCount,
+        hasError: frozen.hasError,
+        lastErrorCode: frozen.lastErrorCode,
+      }, MAX_TRACE_QUEUE_SIZE)
+      await this.persistQueue()
       return
     }
     await response.body?.cancel().catch(() => undefined)

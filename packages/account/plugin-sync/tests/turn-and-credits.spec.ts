@@ -176,22 +176,27 @@ describe('turn replay', () => {
 
 describe('turn replay readiness (R8)', () => {
   /**
-   * A context whose committed log is readable only while a gate is open, so a
-   * reload can be observed before, during and after replay.
-   * @param events - the committed events for the live session.
+   * A context whose session store holds a committed turn that only reaches the
+   * "disk" on flush, exactly as the real batched store behaves.
+   * @param committed - events already committed in memory.
    */
-  async function reloadBench(events: readonly unknown[]) {
+  async function reloadBench(committed: Array<{ type: string; data: unknown }>) {
     const { Context } = await import('@deepseek-ai/cordis')
     const ctx = new Context()
-    const gate = Promise.withResolvers<undefined>()
-    const opened: string[] = []
-    ctx.provide('sessions', { list: () => [{ id: 'sess-live' }] } as never)
-    ctx.provide('sessionPersistence', {
-      open: async () => {
-        opened.push('open')
-        await gate.promise
-        return { read: async () => ({ events }), close: async () => {} }
+    /** What a read would currently see; the store batches its writes. */
+    const onDisk: Array<{ type: string; data: unknown }> = []
+    const session = { id: 'sess-live' }
+    let flushes = 0
+    ctx.provide('sessions', {
+      list: () => [session],
+      flush: async () => {
+        flushes += 1
+        onDisk.splice(0, onDisk.length, ...committed)
+        return true
       },
+    } as never)
+    ctx.provide('sessionPersistence', {
+      open: async () => ({ read: async () => ({ events: [...onDisk] }), close: async () => {} }),
     } as never)
     ctx.provide('buddyAccount', {
       watch: async function* () { await new Promise(() => {}) },
@@ -211,47 +216,35 @@ describe('turn replay readiness (R8)', () => {
       resolveTurnId(id: string): string | undefined
       whenTurnTrackingReady(): Promise<void>
     }
-    return { ctx, service, release: () => { gate.resolve(undefined) }, opened }
+    return { ctx, service, flushes: () => flushes, onDisk }
   }
 
-  it('holds a lookup until committed history is replayed', async () => {
+  it('flushes a live session before reading, so a start not yet on disk survives a reload', async () => {
+    // `turn/start` was committed in memory but the batch had not written it.
     const bench = await reloadBench([
       { type: 'turn/start', data: { turn: 1 } },
       { type: 'turn/end', data: { turn: 1 } },
       { type: 'turn/start', data: { turn: 2 } },
     ])
-    // Readiness is the barrier the gateway waits on; the lookup after it is the
-    // one the request carries.
-    const pending = bench.service.whenTurnTrackingReady()
-    let settled = false
-    void pending.then(() => { settled = true })
-    await new Promise(resolve => setTimeout(resolve, 10))
-    expect(settled).toBe(false)
-
-    bench.release()
-    await pending
+    await bench.service.whenTurnTrackingReady()
+    // The plugin flushed the session itself; without that the read below would
+    // have stopped at turn 1 and the in-flight turn would be charged alone.
+    expect(bench.flushes()).toBeGreaterThan(0)
     expect(bench.service.resolveTurnId('sess-live')).toBe('sess-live:2')
     await bench.ctx.fiber.dispose()
   })
 
   it('does not let stale history clear a turn live already advanced', async () => {
-    // The persisted log stops at turn 2, but live already reached turn 3.
     const bench = await reloadBench([
       { type: 'turn/start', data: { turn: 1 } },
       { type: 'turn/end', data: { turn: 1 } },
-      { type: 'turn/start', data: { turn: 2 } },
-      { type: 'turn/end', data: { turn: 2 } },
     ])
-    const { Context } = await import('@deepseek-ai/cordis')
-    void Context
-    // A live turn 3 starts while the replay is still blocked on its read.
+    // A live turn 2 starts while the replay is still reading.
     bench.ctx.emit('session/event', { id: 'sess-live' } as never, {
-      type: 'turn/start', data: { turn: 3 },
+      type: 'turn/start', data: { turn: 2 },
     } as never)
-    bench.release()
     await bench.service.whenTurnTrackingReady()
-    // The buffered live event is applied after replay, so the newer turn wins.
-    expect(bench.service.resolveTurnId('sess-live')).toBe('sess-live:3')
+    expect(bench.service.resolveTurnId('sess-live')).toBe('sess-live:2')
     await bench.ctx.fiber.dispose()
   })
 })

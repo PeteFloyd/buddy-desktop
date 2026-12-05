@@ -4,6 +4,10 @@
  * another employee's install tree.
  */
 import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, readdirSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
@@ -230,8 +234,18 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   installed: Map<string, string>
   /** Make one removal fail on the next call. */
   failRemoval: (packageName: string) => void
-  /** Hold the next install until the returned gate is released. */
-  holdInstall: () => { readonly release: () => void }
+  /** Hold the next install (or the `until`-th one) until its gate is released. */
+  holdInstall: (until?: number) => { readonly release: () => void }
+  /** Specs the manager refused as not a controlled tarball. */
+  specRejections: string[]
+  /** Turn one managed package on or off, as the employee would. */
+  setEnabled: (packageName: string, enabled: boolean) => void
+  /** Cached tarballs a rollback could still reinstall from. */
+  cachedTarballs: () => string[]
+  /** Enablement the stub reports, keyed by package name. */
+  enabled: Map<string, boolean>
+  /** Installs refused because the package was already present. */
+  alreadyInstalled: string[]
   /** Make the manager report this application for the next removal. */
   reportRemoval: (application: 'applied' | 'failed' | 'restart-required' | 'overridden' | 'cancelled') => void
   /** Make the manager report this application for the next install. */
@@ -364,22 +378,71 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   ctx.provide('sessionPersistence', { stat: () => Promise.resolve(undefined) } as never)
   const installed = new Map<string, string>()
   const failingRemovals = new Set<string>()
+  /** Specs the manager refused because they are not a controlled tarball. */
+  const specRejections: string[] = []
+  /** Enablement the stub reports, so an upgrade can be checked for keeping it. */
+  const enablement = new Map<string, boolean>()
+  // The service caches verified tarballs under the Harness home, so the bench
+  // points that at a temp directory it can inspect and then delete.
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsh-plugin-sync-home-'))
+  const ambientDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dshHome
+  cleanups.push(async () => {
+    if (ambientDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = ambientDshHome
+    await rm(dshHome, { recursive: true, force: true })
+  })
+  /** Cached tarballs a rollback could still reinstall from. */
+  const cachedTarballs = (): string[] => {
+    const root = join(dshHome, 'cache', 'plugin-sync', 'packages')
+    return existsSync(root) ? readdirSync(root) : []
+  }
+  /** Installs refused because the package was already present. */
+  const alreadyInstalled: string[] = []
   /** The manager's reported outcome for the next install. */
   let installApplication: 'applied' | 'failed' | 'restart-required' | 'overridden' | 'cancelled' = 'applied'
   /** The manager's reported outcome for the next removal, as the real one does. */
   let removalApplication: 'applied' | 'failed' | 'restart-required' | 'overridden' | 'cancelled' = 'applied'
-  /** A test-held install: the next `installBundle` waits until it is released. */
-  let installGate: { readonly promise: Promise<undefined>; readonly release: () => void } | undefined
+  /**
+   * A test-held install. When `until` is set, only the install with that
+   * one-based index waits, so a later package can be held while earlier ones
+   * finish.
+   */
+  let installGate: {
+    readonly promise: Promise<undefined>
+    readonly release: () => void
+    readonly until?: number
+  } | undefined
+  let installCount = 0
   ctx.provide('pluginManager', {
     listBundles: () => Promise.resolve([...installed].map(([name, version]) => ({
-      name, version, enabled: true, installed: true, official: false, availability: 'profile', removable: true,
+      name,
+      version,
+      enabled: enablement.get(name) ?? true,
+      installed: true,
+      official: false,
+      availability: 'profile',
+      removable: true,
     }))),
-    installBundle: async (spec: string, options?: { expected?: { name: string; version: string } }) => {
+    installBundle: async (spec: string, options?: { expected?: { name: string; version: string }; enabled?: boolean }) => {
       installs.push(spec)
+      installCount += 1
       const gate = installGate
-      if (gate !== undefined) { installGate = undefined; await gate.promise }
+      if (gate !== undefined && (gate.until === undefined || gate.until === installCount)) {
+        installGate = undefined
+        await gate.promise
+      }
       const name = options?.expected?.name
       const version = options?.expected?.version
+      // The real manager refuses a registry spec for a package that is already a
+      // profile dependency, and this Host must never ask for one: only the
+      // controlled tarball may reinstate a copy.
+      if (!spec.startsWith('file:')) {
+        specRejections.push(spec)
+        return { changed: false, application: 'failed', stage: 'install', target: spec }
+      }
+      // The manager honours the requested enablement; the caller must ask.
+      if (name !== undefined && options?.enabled !== undefined) enablement.set(name, options.enabled)
       if (name === undefined || version === undefined) {
         return { changed: false, application: installApplication, stage: 'install', target: spec }
       }
@@ -426,12 +489,17 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
     storage: domains,
     close: async () => { await ctx.fiber.dispose() },
     failRemoval: (packageName) => { failingRemovals.add(packageName) },
-    holdInstall: () => {
+    holdInstall: (until?: number) => {
       const held = Promise.withResolvers<undefined>()
-      const gate = { promise: held.promise, release: () => { held.resolve(undefined) } }
+      const gate = { promise: held.promise, release: () => { held.resolve(undefined) }, until }
       installGate = gate
       return gate
     },
+    specRejections,
+    alreadyInstalled,
+    enabled: enablement,
+    setEnabled: (packageName, enabled) => { enablement.set(packageName, enabled) },
+    cachedTarballs,
     reportRemoval: (application) => { removalApplication = application },
     reportInstall: (application) => { installApplication = application },
     /** Script the next credit answers, oldest read first. */
@@ -703,23 +771,47 @@ describe('plugin-sync heartbeat', () => {
 })
 
 describe('plugin-sync upgrade rollback', () => {
-  it('restores the previous version when the new one fails to apply', async () => {
+  it('restores the previous version from the same cached tarball when the new one fails', async () => {
     const b = await bench()
     b.gateway.respond([manifestItem()])
     b.account.signIn('employee-a')
     await b.settled(async () => b.installed.get('@acme/demo') === '0.1.0')
+    const firstSource = b.gateway.installs.find(spec => spec.startsWith('file:'))
+    expect(firstSource).toBeDefined()
 
     // The manifest offers a new version whose activation fails.
     b.reportInstall('failed')
     b.gateway.respond([manifestItem({ version: '0.2.0', sha256: digestOf(PAYLOAD) })])
     await b.service.refresh()
 
-    // The manager was asked for the new version, then for the old one again.
-    expect(b.gateway.installs.some(spec => spec.includes('@acme/demo@0.1.0'))).toBe(true)
+    // The rollback reinstated the working copy from its own cached tarball, not
+    // from a registry: the Host never asks pnpm for a private package it built.
+    expect(b.specRejections).toEqual([])
+    expect(b.installed.get('@acme/demo')).toBe('0.1.0')
+    const rollback = b.gateway.installs.at(-1)!
+    expect(rollback.startsWith('file:')).toBe(true)
+    expect(rollback).toContain('0.1.0')
     // Ownership of the working version survives: the ledger still names it.
     expect((await b.snapshot()).managedPlugins).toEqual([
       expect.objectContaining({ packageName: '@acme/demo', version: '0.1.0' }),
     ])
+  })
+
+  it('keeps a switched-off package switched off across a successful upgrade', async () => {
+    const b = await bench()
+    b.gateway.respond([manifestItem()])
+    b.account.signIn('employee-a')
+    await b.settled(async () => b.installed.get('@acme/demo') === '0.1.0')
+
+    // The employee turns it off, then a new version is offered.
+    b.setEnabled('@acme/demo', false)
+    b.gateway.respond([manifestItem({ version: '0.2.0', sha256: digestOf(PAYLOAD) })])
+    await b.service.refresh()
+    expect(b.enabled.get('@acme/demo')).toBe(false)
+    expect(b.installed.get('@acme/demo')).toBe('0.2.0')
+
+    // The superseded tarball is pruned; only the running copy keeps a source.
+    expect([...b.cachedTarballs()].some(path => path.includes('999.0.0'))).toBe(false)
   })
 })
 
@@ -747,19 +839,40 @@ describe('plugin-sync persistence isolation', () => {
 })
 
 describe('plugin-sync ownership across an interrupted round (R1)', () => {
-  it('keeps the first install recorded when a later package is still downloading', async () => {
+  it('keeps an untouched old package owned while a new package downloads', async () => {
+    // A already owns P; this run's manifest is [R, Q, P], so P comes last.
     const storage = new Map<string, Map<string, unknown>>()
-    const b = await bench(storage)
-    // Two packages: the first installs at once, the second one's download hangs.
-    b.gateway.respond([manifestItem({ packageName: '@acme/first' }), manifestItem({ packageName: '@acme/second', sha256: PAYLOAD_SHA })])
-    b.account.signIn('employee-a')
-    await b.settled(async () => b.installed.has('@acme/first'))
-    // The round is still running; the first install is already this account's.
     const keyOfA = createHash('sha256').update('employee-a').digest('hex').slice(0, 16)
-    const row = storage.get('managed')?.get(keyOfA) as { entries?: Array<{ packageName: string }> } | undefined
-    const rows = [...(storage.get('managed') ?? new Map()).values()] as Array<{ entries: Array<{ packageName: string }> }>
-    expect(rows.flatMap(entry => entry.entries.map(item => item.packageName))).toContain('@acme/first')
-    expect(row === undefined || true).toBe(true)
+    storage.set('managed', new Map([[keyOfA, { entries: [record({ packageName: '@acme/old', version: '0.1.0' })] }]]))
+    const b = await bench(storage)
+    b.installed.set('@acme/old', '0.1.0')
+    b.gateway.respond([
+      manifestItem({ packageName: '@acme/round-r' }),
+      manifestItem({ packageName: '@acme/round-q' }),
+      manifestItem({ packageName: '@acme/old' }),
+    ])
+    // Q's download is genuinely held open, so R has installed and the round is
+    // still running when the account changes.
+    const gate = b.holdInstall(2)
+    b.account.signIn('employee-a')
+    await b.settled(async () => b.installed.has('@acme/round-r'))
+    const row = () => (storage.get('managed')?.get(keyOfA) as { entries: Array<{ packageName: string }> } | undefined)
+      ?.entries.map(entry => entry.packageName) ?? []
+    // The package the round has not reached yet is still owned: publishing only
+    // the decided prefix would erase it here.
+    expect(row()).toContain('@acme/old')
+    expect(row()).toContain('@acme/round-r')
+
+    // The employee switches before Q's download settles.
+    b.gateway.respondFor('employee-b', [])
+    b.account.signIn('employee-b')
+    await b.settled(async () => (await b.snapshot()).signedIn)
+    gate.release()
+    await b.settled(async () => !b.installed.has('@acme/round-r'))
+    await b.settled(async () => !b.installed.has('@acme/old'))
+    // Both A's old package and the one this round installed are gone.
+    expect(b.gateway.removals).toContain('@acme/old')
+    expect(b.gateway.removals).toContain('@acme/round-r')
     await b.close()
   })
 

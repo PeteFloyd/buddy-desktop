@@ -180,6 +180,10 @@ interface Harness {
   storePayload(bytes: Uint8Array): Promise<void>
   /** Fail the next flush, as an unwritable store would. */
   failFlush(): void
+  /** Make the next PUT answer this status. */
+  nextPutStatus(status: number): void
+  /** The durable rows, for a restart. */
+  rows: () => Map<string, Map<string, unknown>>
 }
 
 /** Let pending real I/O settle. `setImmediate` stays real under the fake clock. */
@@ -231,7 +235,9 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     if (init?.method === 'PUT') {
       puts.push({ url: new URL(String(input)), init })
-      return new Response('', { status: traceStatus })
+      const override = putOverride
+      putOverride = undefined
+      return new Response('', { status: override ?? traceStatus })
     }
     // Manifest and credit reads are not what this suite measures; a missing
     // endpoint keeps them out of the way.
@@ -239,6 +245,8 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
   }))
 
   let releaseFlush: (() => void) | undefined
+  /** One-shot status override for the next PUT. */
+  let putOverride: number | undefined
   let flushFailure: string | undefined
   const flush = vi.fn(async () => {
     if (flushFailure !== undefined) throw new Error(flushFailure)
@@ -338,6 +346,10 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
     failFlush() {
       flushFailure = 'flush failed'
     },
+    nextPutStatus(status) {
+      putOverride = status
+    },
+    rows: () => rows,
   }
 }
 
@@ -683,5 +695,44 @@ describe('trace retry and live share one chain', () => {
     await drain(40)
     expect(h.puts.some(call => call.url.pathname.includes('sess-manual'))).toBe(true)
     expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
+  })
+})
+
+describe('trace upload failure tail', () => {
+  it('keeps the newest snapshot queued when its live upload answers 5xx', async () => {
+    const h = await harness(200)
+    await h.adopt(signedIn('user-a'), 'token-a')
+    h.endTurn('sess-tail', 1)
+    await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS)
+    h.releaseFlush()
+    await drain(40)
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
+
+    // A second turn ends; its live upload hits a server error.
+    h.nextPutStatus(503)
+    h.endTurn('sess-tail', 2, { kind: 'error', error: { code: 'UPSTREAM' } })
+    await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS)
+    h.releaseFlush()
+    await drain(40)
+
+    // The snapshot this attempt read is still owed, so it is back in the queue
+    // with its own facts — not merely "some session", and not gone.
+    const queued = h.internals.queue.pending
+    expect(queued.map(item => item.sessionId)).toEqual(['sess-tail'])
+    expect(queued[0]).toMatchObject({ turnCount: 2, hasError: true, lastErrorCode: 'UPSTREAM' })
+
+    // A restart retries exactly that snapshot.
+    const restarted = await harness(200, h.rows())
+    await restarted.adopt(signedIn('user-a'), 'token-a')
+    for (let index = 0; index < 8; index++) {
+      await drain(10)
+      restarted.releaseFlush()
+    }
+    await drain(40)
+    const retried = restarted.puts.at(-1)!
+    const headers = retried.init.headers as Record<string, string>
+    expect(headers['x-buddy-has-error']).toBe('1')
+    expect(headers['x-buddy-turn-count']).toBe('2')
+    expect(restarted.internals.queue.pending).toEqual([])
   })
 })

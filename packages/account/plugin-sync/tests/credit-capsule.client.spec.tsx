@@ -265,9 +265,13 @@ describe('credit capsule in the Client composition', () => {
     expect(seat().button()?.className).toContain('plugin-sync-capsule--spent')
 
     // Idle across midnight, the capsule asks again instead of keeping yesterday.
-    const before = counts.getSnapshot + counts.refresh
+    // `getSnapshot` would only repeat the Host's cache, which still holds
+    // yesterday's 0: the rollover has to make the Host reconcile.
+    const snapshotsBefore = counts.getSnapshot
+    const refreshesBefore = counts.refresh
     await act(async () => { vi.advanceTimersByTime(CAPSULE_POLL_MS + CAPSULE_ROLLOVER_GRACE_MS) })
-    expect(counts.getSnapshot + counts.refresh).toBeGreaterThan(before)
+    expect(counts.refresh).toBeGreaterThan(refreshesBefore)
+    expect(counts.refresh).toBeGreaterThan(counts.getSnapshot - snapshotsBefore)
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 500, {
       usageDate: '2026-12-06',
       resetAt: new Date(Date.now() + 86_400_000).toISOString(),
