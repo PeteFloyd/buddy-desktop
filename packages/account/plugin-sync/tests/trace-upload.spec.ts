@@ -215,7 +215,7 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     if (init?.method === 'PUT') {
       puts.push({ url: new URL(String(input)), init })
-      return new Response(null, { status: traceStatus })
+      return new Response('', { status: traceStatus })
     }
     // Manifest and credit reads are not what this suite measures; a missing
     // endpoint keeps them out of the way.
