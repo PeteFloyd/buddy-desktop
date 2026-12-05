@@ -154,3 +154,21 @@ describe('credit capsule', () => {
     expect(creditsStillOwned(null, 'acct-a')).toBe(false)
   })
 })
+
+describe('turn replay', () => {
+  it('rebuilds the in-flight turn from committed events', () => {
+    const tracker = new TurnTracker()
+    // A reload of the plugin alone: no live events, only committed history.
+    tracker.replay('sess-1', [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'turn/end', data: { turn: 1 } },
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'user/message', data: { text: 'hi' } },
+    ])
+    // The second turn is still open, so its id is what the next step carries.
+    expect(tracker.resolve('sess-1')).toBe('sess-1:2')
+    expect(tracker.turnCount('sess-1')).toBe(2)
+    tracker.observe({ sessionId: 'sess-1', turn: 2, kind: 'end' })
+    expect(tracker.resolve('sess-1')).toBeUndefined()
+  })
+})

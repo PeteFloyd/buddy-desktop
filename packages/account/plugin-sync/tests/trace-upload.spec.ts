@@ -550,3 +550,45 @@ describe('trace queue durability', () => {
     expect(h.puts.some(call => call.url.pathname.includes('sess-restart'))).toBe(true)
   })
 })
+
+describe('trace restart metadata', () => {
+  it('uploads the queued error facts after a restart, not an empty success', async () => {
+    const store = new Map<string, Map<string, unknown>>()
+    const accountKey = createHash('sha256').update('employee-a').digest('hex').slice(0, 16)
+    store.set('pending', new Map([[accountKey, {
+      items: [{ sessionId: 'sess-err', turnCount: 3, hasError: true, lastErrorCode: 'UNKNOWN' }],
+    }]]))
+    const h = await harness(200, store)
+    await h.adopt(signedIn('employee-a'), 'bearer-a')
+    await drain(80)
+    const put = h.puts.find(call => call.url.pathname.includes('sess-err'))
+    expect(put).toBeDefined()
+    const headers = put!.init.headers as Record<string, string>
+    // The error an interrupted upload carried survives the restart.
+    expect(headers['x-buddy-has-error']).toBe('1')
+    expect(headers['x-buddy-error-code']).toBe('UNKNOWN')
+    expect(headers['x-buddy-turn-count']).toBe('3')
+  })
+})
+
+describe('trace upload ordering', () => {
+  it('drops a late answer for an older request without clearing the newer queue entry', async () => {
+    const h = await harness(200)
+    await h.adopt(signedIn('user-a'), 'token-a')
+    // Two turn ends for the same session: the second replaces the queued facts.
+    h.endTurn('sess-order', 1)
+    h.endTurn('sess-order', 2, { kind: 'error', error: { code: 'UPSTREAM' } })
+    await vi.advanceTimersByTimeAsync(TRACE_DEBOUNCE_MS)
+    await drain(20)
+    // The bench holds `flush` open; releasing it lets the read and the send run.
+    h.releaseFlush()
+    await drain(80)
+    // One serial chain, so only the newest snapshot is sent and the queue clears
+    // exactly once.
+    expect(h.puts).toHaveLength(1)
+    expect(h.internals.queue.pending.map(item => item.sessionId)).toEqual([])
+    const headers = h.puts[0]!.init.headers as Record<string, string>
+    expect(headers['x-buddy-has-error']).toBe('1')
+    expect(headers['x-buddy-turn-count']).toBe('2')
+  })
+})

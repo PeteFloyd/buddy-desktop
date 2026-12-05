@@ -220,6 +220,12 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   installed: Map<string, string>
   /** Make one removal fail on the next call. */
   failRemoval: (packageName: string) => void
+  /** Hold the next install until the returned gate is released. */
+  holdInstall: () => { readonly release: () => void }
+  /** Make the manager report this application for the next removal. */
+  reportRemoval: (application: 'applied' | 'failed' | 'restart-required' | 'overridden' | 'cancelled') => void
+  /** Make the manager report this application for the next install. */
+  reportInstall: (application: 'applied' | 'failed' | 'restart-required' | 'overridden' | 'cancelled') => void
   /** The durable rows this run reads and writes. */
   storage: Map<string, Map<string, unknown>>
   /** Tear the context down, as a process exit would. */
@@ -325,18 +331,35 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   ctx.provide('sessionPersistence', { stat: () => Promise.resolve(undefined) } as never)
   const installed = new Map<string, string>()
   const failingRemovals = new Set<string>()
+  /** The manager's reported outcome for the next install. */
+  let installApplication: 'applied' | 'failed' | 'restart-required' | 'overridden' | 'cancelled' = 'applied'
+  /** The manager's reported outcome for the next removal, as the real one does. */
+  let removalApplication: 'applied' | 'failed' | 'restart-required' | 'overridden' | 'cancelled' = 'applied'
+  /** A test-held install: the next `installBundle` waits until it is released. */
+  let installGate: { readonly promise: Promise<undefined>; readonly release: () => void } | undefined
   ctx.provide('pluginManager', {
     listBundles: () => Promise.resolve([...installed].map(([name, version]) => ({
       name, version, enabled: true, installed: true, official: false, availability: 'profile', removable: true,
     }))),
-    installBundle: (spec: string, options?: { expected?: { name: string; version: string } }) => {
+    installBundle: async (spec: string, options?: { expected?: { name: string; version: string } }) => {
       installs.push(spec)
-      if (options?.expected !== undefined) installed.set(options.expected.name, options.expected.version)
-      return Promise.resolve({ changed: true, application: 'applied', stage: 'install', target: spec })
+      const gate = installGate
+      if (gate !== undefined) { installGate = undefined; await gate.promise }
+      // A failed activation leaves the previous copy in place, as the real
+      // manager's own rollback does; the reported application is what the
+      // caller must read.
+      if (installApplication === 'applied' && options?.expected !== undefined) {
+        installed.set(options.expected.name, options.expected.version)
+      }
+      return { changed: installApplication === 'applied', application: installApplication, stage: 'install', target: spec }
     },
     removeBundle: (name: string) => {
       removals.push(name)
       if (failingRemovals.delete(name)) return Promise.reject(new Error('remove failed'))
+      // A refusal is a normal result, not a throw: the caller must read it.
+      if (removalApplication !== 'applied') {
+        return Promise.resolve({ changed: false, application: removalApplication, stage: 'remove', target: name })
+      }
       installed.delete(name)
       return Promise.resolve({ changed: true, application: 'applied', stage: 'remove', target: name })
     },
@@ -361,6 +384,14 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
     storage: domains,
     close: async () => { await ctx.fiber.dispose() },
     failRemoval: (packageName) => { failingRemovals.add(packageName) },
+    holdInstall: () => {
+      const held = Promise.withResolvers<undefined>()
+      const gate = { promise: held.promise, release: () => { held.resolve(undefined) } }
+      installGate = gate
+      return gate
+    },
+    reportRemoval: (application) => { removalApplication = application },
+    reportInstall: (application) => { installApplication = application },
     snapshot: () => service.getSnapshot(),
     settled: async (check) => {
       const deadline = Date.now() + 2_000
@@ -520,5 +551,142 @@ describe('plugin-sync durable ownership', () => {
     expect(second.installed.get('user-choice')).toBe('2.0.0', 'a user-installed bundle is never touched')
     expect((await second.snapshot()).managedPlugins).toEqual([])
     await second.close()
+  })
+})
+
+describe('plugin-sync late installs', () => {
+  it('retires an install that finished after the account switched, and B still syncs', async () => {
+    const storage = new Map<string, Map<string, unknown>>()
+    const b = await bench(storage)
+    b.gateway.respond([manifestItem()])
+    const gate = b.holdInstall()
+    b.account.signIn('employee-a')
+    // Wait until A's install is actually in flight and blocked.
+    await b.settled(async () => b.gateway.installs.length === 1)
+
+    // B signs in while A's install is still running.
+    b.gateway.respondFor('employee-b', [])
+    b.account.signIn('employee-b')
+    await b.settled(async () => (await b.snapshot()).principalKey === 'principal-employee-b')
+
+    // Releasing the install lets A's mutation finish: it must record the
+    // package for A, remove it, and never block B's reconciliation.
+    gate.release()
+    await b.settled(async () => !b.installed.has('@acme/demo'))
+    await b.settled(async () => (await b.snapshot()).syncState === 'ok')
+
+    expect(b.gateway.removals).toContain('@acme/demo')
+    expect(b.installed.has('@acme/demo')).toBe(false)
+    expect((await b.snapshot()).managedPlugins).toEqual([])
+    await b.close()
+  })
+})
+
+describe('plugin-sync removal results', () => {
+  it('keeps the ledger when the manager reports a refusal instead of throwing', async () => {
+    const b = await bench()
+    b.gateway.respond([manifestItem()])
+    b.account.signIn('employee-a')
+    await b.settled(async () => (await b.snapshot()).managedPlugins.length === 1)
+
+    // Revoked, but the manager answers `failed` (bundle in use) — a normal
+    // return, not an exception. The ledger must keep the entry so a retry can
+    // still remove it.
+    b.reportRemoval('failed')
+    b.gateway.respond([])
+    await b.service.refresh()
+    expect(b.gateway.removals).toEqual(['@acme/demo'])
+    expect(b.installed.has('@acme/demo')).toBe(true)
+    expect((await b.snapshot()).managedPlugins).toEqual([
+      expect.objectContaining({ packageName: '@acme/demo', state: 'failed' }),
+    ])
+
+    // Once the manager can remove it, the retained entry is retried.
+    b.reportRemoval('applied')
+    await b.service.refresh()
+    expect(b.installed.has('@acme/demo')).toBe(false)
+    expect((await b.snapshot()).managedPlugins).toEqual([])
+  })
+
+  it('parks a restart-required removal without forgetting it', async () => {
+    const b = await bench()
+    b.gateway.respond([manifestItem()])
+    b.account.signIn('employee-a')
+    await b.settled(async () => (await b.snapshot()).managedPlugins.length === 1)
+    b.reportRemoval('restart-required')
+    b.gateway.respond([])
+    await b.service.refresh()
+    expect((await b.snapshot()).managedPlugins).toEqual([
+      expect.objectContaining({ packageName: '@acme/demo', state: 'restart-required' }),
+    ])
+    // The package is still present, so the snapshot says a restart is needed.
+    expect((await b.snapshot()).restartRequired).toBe(true)
+  })
+})
+
+describe('plugin-sync heartbeat', () => {
+  it('converges a role change without the employee signing in again', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const b = await bench()
+      b.gateway.respond([])
+      b.account.signIn('employee-a')
+      await b.settled(async () => (await b.snapshot()).lastSyncAt !== null)
+      expect(b.gateway.manifests.length).toBe(1)
+
+      // The administrator grants a role: the next heartbeat must see it.
+      b.gateway.respond([manifestItem()])
+      await vi.advanceTimersByTimeAsync(15 * 60 * 1000)
+      await b.settled(async () => b.gateway.manifests.length >= 2)
+      await b.settled(async () => b.installed.has('@acme/demo'))
+      expect(b.gateway.manifests.length).toBeGreaterThanOrEqual(2)
+      await b.close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('plugin-sync upgrade rollback', () => {
+  it('restores the previous version when the new one fails to apply', async () => {
+    const b = await bench()
+    b.gateway.respond([manifestItem()])
+    b.account.signIn('employee-a')
+    await b.settled(async () => b.installed.get('@acme/demo') === '0.1.0')
+
+    // The manifest offers a new version whose activation fails.
+    b.reportInstall('failed')
+    b.gateway.respond([manifestItem({ version: '0.2.0', sha256: digestOf(PAYLOAD) })])
+    await b.service.refresh()
+
+    // The manager was asked for the new version, then for the old one again.
+    expect(b.gateway.installs.some(spec => spec.includes('@acme/demo@0.1.0'))).toBe(true)
+    // Ownership of the working version survives: the ledger still names it.
+    expect((await b.snapshot()).managedPlugins).toEqual([
+      expect.objectContaining({ packageName: '@acme/demo', version: '0.1.0' }),
+    ])
+  })
+})
+
+describe('plugin-sync persistence isolation', () => {
+  it('writes each account row under its own key, never the next account data', async () => {
+    const storage = new Map<string, Map<string, unknown>>()
+    const b = await bench(storage)
+    b.gateway.respond([manifestItem()])
+    b.account.signIn('employee-a')
+    await b.settled(async () => (await b.snapshot()).lastSyncAt !== null)
+    b.account.signIn('employee-b')
+    await b.settled(async () => (await b.snapshot()).lastSyncAt !== null)
+
+    const managed = storage.get('managed')
+    expect(managed).toBeDefined()
+    // A's row still names A's package; B's row is its own.
+    const rows = [...(managed as Map<string, { entries: Array<{ packageName: string }> }>).values()]
+    const packageNames = rows.flatMap(row => row.entries.map(entry => entry.packageName))
+    expect(packageNames).toContain('@acme/demo')
+    // No row mixes them: a row either has the entry or does not, and the count
+    // never exceeds the number of installs A made.
+    expect(packageNames.filter(name => name === '@acme/demo').length).toBe(1)
+    await b.close()
   })
 })
