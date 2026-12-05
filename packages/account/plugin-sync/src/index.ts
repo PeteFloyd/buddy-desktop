@@ -1,0 +1,788 @@
+/**
+ * Shanqiao's desktop platform foundation (`@deepseek-ai/dsh-plugin-sync`).
+ *
+ * Three duties, all scoped to the signed-in employee and all silent:
+ * 1. keep this account's role-granted plugins current from
+ *    `GET /api/plugins/manifest`, downloading and verifying each tarball before
+ *    a controlled local install;
+ * 2. upload each session's `.zstd` trace after a turn ends, once the file is
+ *    actually on disk;
+ * 3. answer the Turn-Id and credit questions `llm-buddy-account` and the
+ *    sidebar capsule ask.
+ *
+ * Everything crossing an `await` re-checks the account it started under, so a
+ * late response for the previous employee can never touch the new one's state.
+ *
+ * @module @deepseek-ai/dsh-plugin-sync
+ */
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-buddy-account'
+import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
+import type {} from '@deepseek-ai/dsh-plugin-manager'
+import type {} from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-persistence'
+import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import { pluginSyncDomain } from './domain.ts'
+import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import {
+  MAX_TITLE_OUTPUT_TOKENS,
+  MAX_TRACE_BYTES,
+  MAX_TRACE_QUEUE_SIZE,
+  PLUGIN_MANIFEST_SCHEMA_VERSION,
+} from './contracts.ts'
+import type {
+  CreditStatusSnapshot,
+  ManagedPluginEntry,
+  PluginManifestItem,
+  PluginManifestResponse,
+  PluginSyncSnapshot,
+  PluginSyncTurnLookup,
+  SyncHealthState,
+} from './contracts.ts'
+import { getDshRuntimeVersion } from '@deepseek-ai/dsh-app-boot'
+import { capsuleFor, isCreditSnapshot, type CapsuleState } from './credits.ts'
+import { reconcileManifest, verifyDigest, type ManagedRecord } from './manifest-sync.ts'
+import {
+  classifyUploadStatus,
+  dequeueTrace,
+  enqueueTrace,
+  isSettleablePayload,
+  isUploadableSessionId,
+  TRACE_DEBOUNCE_MS,
+  traceHeaders,
+  type TraceQueueState,
+} from './trace-uploader.ts'
+import { TurnTracker } from './turn-tracker.ts'
+import type { AppliedPlugin, InstalledPluginView, TraceSnapshot } from './types.ts'
+
+export type * from './types.ts'
+export {
+  capsuleFor, creditsStillOwned, isCreditSnapshot, quotaExhaustedMessage,
+} from './credits.ts'
+export { compareVersions, reconcileManifest, satisfiesMinimum, verifyDigest } from './manifest-sync.ts'
+export { classifyUploadStatus, isUploadableSessionId, traceHeaders } from './trace-uploader.ts'
+export { TurnTracker, turnIdOf } from './turn-tracker.ts'
+
+/** Cordis plugin name, as the profile row reports it. */
+export const name = 'plugin-sync'
+
+/** How long one manifest read may take before it counts as a degraded sync. */
+const MANIFEST_TIMEOUT_MS = 15_000
+/** Bound on one managed download; the server caps a tarball well below this. */
+const MAX_PLUGIN_BYTES = 32 * 1024 * 1024
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Host owner of plugin sync, trace upload, and credit presentation. */
+    pluginSync: PluginSyncService
+  }
+}
+
+/** One account's live state. Replaced wholesale on every transition. */
+interface AccountScope {
+  readonly accountKey: string
+  readonly principalKey: string
+  readonly loginName: string
+}
+
+/**
+ * Host half of plugin sync. Constructed once per profile; every remote answers
+ * for the account that is signed in when the call arrives.
+ */
+export class PluginSyncService extends TypertRemoteService implements PluginSyncTurnLookup {
+  static inject = ['buddyAccount', 'pluginManager', 'sessions', 'sessionPersistence', 'storageDomain']
+
+  private readonly turns = new TurnTracker()
+  /** Durable per-account state: the managed ledger and the trace queue. */
+  private readonly ready!: Promise<Domain<typeof pluginSyncDomain>>
+  private scope: AccountScope | undefined
+  /** Monotonic; every account transition and disposal advances it. */
+  private epoch = 0
+  private syncState: SyncHealthState = 'idle'
+  private lastSyncAt: string | null = null
+  private lastSyncError: string | null = null
+  private restartRequired = false
+  private managed: ManagedPluginEntry[] = []
+  /** The reconciliation in flight for one epoch, so a refresh cannot overlap it. */
+  private inFlight: { readonly epoch: number; readonly done: Promise<void> } | undefined
+  private credits: CreditStatusSnapshot | null = null
+  private creditsError: string | null = null
+  private queue: TraceQueueState = { accountKey: '', pending: [] }
+  /** One debounced read per session: a later turn end replaces the earlier one. */
+  private readonly pendingUploads = new Map<string, ReturnType<typeof setTimeout>>()
+  private closed = false
+
+  /**
+   * @param ctx - Host context carrying the account stream, plugin manager, sessions and storage.
+   */
+  constructor(ctx: Context) {
+    super(ctx, 'pluginSync', { namespace: 'pluginSync' })
+    this.ready = ctx.storageDomain.open(pluginSyncDomain)
+    ctx.effect(() => {
+      const controller = new AbortController()
+      void this.watchAccounts(controller.signal)
+      return () => { controller.abort() }
+    }, 'plugin-sync: account stream')
+    ctx.effect(() => ctx.on('session/event', (session, event) => {
+      this.onSessionEvent(session, event)
+    }), 'plugin-sync: turn tracking')
+    ctx.effect(() => async () => {
+      this.closed = true
+      this.cancelPendingUploads()
+      const domain = await this.ready.catch(() => undefined)
+      await domain?.close()
+    }, 'plugin-sync: teardown')
+  }
+
+  /**
+   * Follow the signed-in employee. The first snapshot is the current state, so a
+   * restored session syncs just like a fresh sign-in.
+   * @param signal - subscription lifetime.
+   */
+  private async watchAccounts(signal: AbortSignal): Promise<void> {
+    try {
+      for await (const state of this.ctx.buddyAccount.watch(signal)) {
+        if (signal.aborted || this.closed) return
+        this.applyAccount(state)
+      }
+    } catch (error) {
+      if (!signal.aborted) warn(this.ctx, `plugin-sync: account stream failed: ${String(error)}`)
+    }
+  }
+
+  /**
+   * Advance the account scope and start the work that belongs to it.
+   *
+   * The scope, epoch, and ledger are replaced synchronously and the network
+   * work is detached: awaiting a slow manifest here would delay the next
+   * sign-out behind the previous employee's request, letting that request's
+   * result land after the switch. The detached work re-checks the epoch after
+   * every await and drops itself once a newer account owns the state.
+   * @param state - latest account observation.
+   */
+  private applyAccount(state: BuddyAccountState): void {
+    this.epoch += 1
+    const epoch = this.epoch
+    // A trace read scheduled for the previous employee would upload that
+    // session under nobody's account: drop it with the scope it belongs to.
+    this.cancelPendingUploads()
+    if (state.status !== 'signed_in') {
+      // Every await downstream re-checks the epoch, so the previous employee's
+      // in-flight work stops at its next suspension.
+      this.scope = undefined
+      this.credits = null
+      this.creditsError = null
+      this.managed = []
+      this.syncState = 'idle'
+      this.lastSyncAt = null
+      this.lastSyncError = null
+      this.restartRequired = false
+      this.queue = { accountKey: '', pending: [] }
+      return
+    }
+    const accountKey = accountKeyOf(state.user.id)
+    this.scope = { accountKey, principalKey: '', loginName: state.user.username }
+    // A fresh account starts from zero credits and no managed plugins until the
+    // server answers for *this* employee. The previous employee's sync outcome
+    // must not leak into this one's snapshot.
+    this.credits = null
+    this.creditsError = null
+    this.managed = []
+    this.lastSyncAt = null
+    this.lastSyncError = null
+    this.restartRequired = false
+    this.queue = { accountKey, pending: [] }
+    // The stored ledger and queue belong to this account alone. Loading them
+    // before the first reconciliation is what lets a restart clean up a
+    // revoked role and retry an interrupted trace instead of forgetting them.
+    void this.loadAccount(accountKey, epoch).then(async (loaded) => {
+      if (!loaded || !this.owns(epoch)) return
+      await Promise.allSettled([this.syncNow(epoch), this.refreshCredits(epoch)])
+      if (this.owns(epoch)) await this.flushPendingTraces(epoch)
+    })
+  }
+
+  /**
+   * Restore one account's persisted ownership and queue.
+   * @param accountKey - hash of the signed-in account id.
+   * @param epoch - epoch captured for this account.
+   * @returns whether the rows belong to an account still in force.
+   */
+  private async loadAccount(accountKey: string, epoch: number): Promise<boolean> {
+    try {
+      const domain = await this.ready
+      if (!this.owns(epoch) || this.scope?.accountKey !== accountKey) return false
+      const managed = await domain.table('managed').get(accountKey)
+      if (!this.owns(epoch) || this.scope?.accountKey !== accountKey) return false
+      this.managed = managed === undefined ? [] : [...managed.entries] as ManagedPluginEntry[]
+      const pending = await domain.table('pending').get(accountKey)
+      if (!this.owns(epoch) || this.scope?.accountKey !== accountKey) return false
+      this.queue = { accountKey, pending: pending === undefined ? [] : [...pending.sessionIds] }
+      return true
+    } catch (error) {
+      warn(this.ctx, `plugin-sync: reading stored sync state failed: ${String(error)}`)
+      return true
+    }
+  }
+
+  /** Persist the managed ledger for the account currently in force. */
+  private async persistManaged(): Promise<void> {
+    const scope = this.scope
+    if (scope === undefined) return
+    try {
+      const domain = await this.ready
+      await domain.table('managed').put(scope.accountKey, { entries: this.managed })
+    } catch (error) {
+      warn(this.ctx, `plugin-sync: writing managed plugins failed: ${String(error)}`)
+    }
+  }
+
+  /** Persist the trace queue for the account currently in force. */
+  private async persistQueue(): Promise<void> {
+    const scope = this.scope
+    if (scope === undefined) return
+    try {
+      const domain = await this.ready
+      await domain.table('pending').put(scope.accountKey, { sessionIds: this.queue.pending })
+    } catch (error) {
+      warn(this.ctx, `plugin-sync: writing trace queue failed: ${String(error)}`)
+    }
+  }
+
+  /**
+   * Retry every still-queued session at start. The service cannot reconstruct a
+   * live `Session`, so the read goes through persistence's stored snapshot —
+   * which is exactly the file an interrupted upload was going to send.
+   * @param epoch - epoch captured for this account.
+   */
+  private async flushPendingTraces(epoch: number): Promise<void> {
+    const scope = this.scope
+    if (scope === undefined) return
+    for (const sessionId of [...this.queue.pending]) {
+      if (!this.owns(epoch) || this.scope?.accountKey !== scope.accountKey) return
+      await this.retryStoredTrace(sessionId, epoch).catch(() => undefined)
+    }
+  }
+
+  /**
+   * Upload one stored session snapshot after a restart.
+   * @param sessionId - session whose stored file to send.
+   * @param epoch - epoch captured for this account.
+   */
+  private async retryStoredTrace(sessionId: string, epoch: number): Promise<void> {
+    const scope = this.scope
+    if (scope === undefined || !this.owns(epoch) || !isUploadableSessionId(sessionId)) return
+    const headers = this.credentialHeaders()
+    if (headers === undefined) return
+    const snapshot = await this.ctx.sessionPersistence.stat(sessionId as SessionId)
+    if (!this.owns(epoch)) return
+    const location = snapshot?.location
+    if (location === undefined) {
+      this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
+      await this.persistQueue()
+      return
+    }
+    const bytes = new Uint8Array(await readFile(location.path))
+    if (!isSettleablePayload(bytes)) {
+      this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
+      await this.persistQueue()
+      return
+    }
+    const response = await fetch(new URL(`/api/sessions/${encodeURIComponent(sessionId)}/trace`, this.ctx.buddyAccount.originOf()), {
+      method: 'PUT',
+      redirect: 'error',
+      headers: { 'content-type': 'application/octet-stream', ...traceHeaders({
+        sessionId,
+        accountKey: scope.accountKey,
+        bytes,
+        appVersion: hostVersion(),
+        turnCount: snapshot?.eventCount ?? 0,
+        pluginsJson: JSON.stringify(this.managed.map(entry => entry.packageName)),
+        hasError: false,
+        lastErrorCode: '',
+      }), ...headers },
+      body: bytes,
+      signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS),
+    })
+    const outcome = classifyUploadStatus(response.status)
+    await response.body?.cancel().catch(() => undefined)
+    if (outcome.kind === 'retry' || !this.owns(epoch)) return
+    this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
+    await this.persistQueue()
+  }
+
+  /** Bearer headers for the signed-in account, or undefined when signed out. */
+  private credentialHeaders(): Record<string, string> | undefined {
+    const credential = this.ctx.buddyAccount.resolveRequestCredential()
+    return credential === undefined ? undefined : credential.headers
+  }
+
+  /** Whether the epoch captured before a request still owns the state. */
+  private owns(epoch: number): boolean {
+    return !this.closed && this.epoch === epoch
+  }
+
+  /**
+   * Read one server endpoint with the account credential and a bound.
+   * @param path - absolute path under the gateway origin.
+   * @param epoch - epoch captured before the request.
+   */
+  private async request(path: string, epoch: number): Promise<Response | undefined> {
+    const headers = this.credentialHeaders()
+    if (headers === undefined) return undefined
+    const origin = this.ctx.buddyAccount.originOf()
+    try {
+      const response = await fetch(new URL(path, origin), {
+        method: 'GET',
+        redirect: 'error',
+        headers: { accept: 'application/json', ...headers },
+        signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS),
+      })
+      if (!this.owns(epoch)) return undefined
+      return response
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Run this epoch's reconciliation, joining one already in flight.
+   *
+   * A refresh pressed while the sign-in sync is still waiting for its manifest
+   * must not start a second reconciliation against the same, not-yet-updated
+   * ledger: it would re-install what the first is about to record, or miss a
+   * removal the first is about to make.
+   * @param epoch - epoch captured before the first await.
+   */
+  private syncNow(epoch: number): Promise<void> {
+    const inFlight = this.inFlight
+    if (inFlight !== undefined && inFlight.epoch === epoch) return inFlight.done
+    const done = this.syncManifest(epoch).finally(() => {
+      if (this.inFlight === task) this.inFlight = undefined
+    })
+    const task: { readonly epoch: number; readonly done: Promise<void> } = { epoch, done }
+    this.inFlight = task
+    return done
+  }
+
+  /**
+   * Reconcile this account's managed plugins against the server manifest.
+   * @param epoch - epoch captured before the first await.
+   */
+  private async syncManifest(epoch: number): Promise<void> {
+    this.syncState = 'syncing'
+    const response = await this.request('/api/plugins/manifest', epoch)
+    if (!this.owns(epoch)) return
+    if (response === undefined || !response.ok) {
+      // A failed read keeps the last known state: never treat it as an empty
+      // manifest, which would uninstall everything this employee has.
+      this.syncState = 'degraded'
+      this.lastSyncError = response === undefined ? 'NETWORK' : `HTTP_${String(response.status)}`
+      return
+    }
+    let manifest: PluginManifestResponse
+    try {
+      manifest = await response.json() as PluginManifestResponse
+      if (manifest.schemaVersion !== PLUGIN_MANIFEST_SCHEMA_VERSION) throw new Error('schema')
+    } catch {
+      this.syncState = 'degraded'
+      this.lastSyncError = 'INVALID_MANIFEST'
+      return
+    }
+    if (!this.owns(epoch)) return
+    this.scope = {
+      accountKey: this.scope?.accountKey ?? accountKeyOf(manifest.principalKey),
+      principalKey: manifest.principalKey,
+      loginName: manifest.loginName,
+    }
+    const previous = new Map(this.managed.map(entry => [entry.packageName, entry]))
+    const decisions = reconcileManifest(
+      manifest.plugins,
+      this.managedRecords(),
+      await this.installedPlugins(),
+      hostVersion(),
+    )
+    if (!this.owns(epoch)) return
+    // Only packages this account owns are ever recorded. A `keep` for an entry
+    // this account does not manage is a user-installed or bundled package: it
+    // stays out of the ledger, so no later manifest can turn it into a removal.
+    const next: ManagedPluginEntry[] = []
+    for (const decision of decisions) {
+      if (!this.owns(epoch)) return
+      const owned = previous.get(decision.item.packageName)
+      if (decision.action === 'keep') {
+        if (owned !== undefined) next.push(owned)
+        continue
+      }
+      if (decision.action === 'remove') {
+        const applied = await this.removePlugin(decision.item, epoch)
+        // A failed removal keeps the record, so the next manifest retries it.
+        if (applied.state !== 'applied' && owned !== undefined) {
+          next.push({
+            ...owned,
+            state: applied.state,
+            ...applied.message === undefined ? {} : { message: applied.message },
+          })
+        }
+        continue
+      }
+      next.push(toManagedEntry(await this.installPlugin(decision.item, epoch)))
+    }
+    if (!this.owns(epoch)) return
+    // A managed package the manifest still offers but skipped for compatibility
+    // keeps its record: ownership must survive a host downgrade so a later
+    // revocation can still remove it.
+    const decided = new Set(decisions.map(decision => decision.item.packageName))
+    for (const [packageName, entry] of previous) {
+      if (decided.has(packageName)) continue
+      next.push({ ...entry, state: 'incompatible' })
+    }
+    this.managed = next
+    this.restartRequired = next.some(entry => entry.state === 'restart-required')
+    this.syncState = next.some(entry => entry.state === 'failed' || entry.state === 'incompatible')
+      ? 'degraded'
+      : 'ok'
+    this.lastSyncAt = new Date().toISOString()
+    this.lastSyncError = null
+    // The ledger is what makes these packages *this account's*, so it reaches
+    // storage before the snapshot claims a finished sync.
+    await this.persistManaged()
+  }
+
+  /** Packages this account owns from an earlier run. */
+  private managedRecords(): ManagedRecord[] {
+    return this.managed.map(entry => ({
+      packageName: entry.packageName,
+      version: entry.version,
+      sha256: entry.sha256,
+      state: entry.state,
+    }))
+  }
+
+  /**
+   * What the install tree currently holds. `listBundles` is the manager's own
+   * view of profile dependencies, so a package the user installed directly is
+   * seen here and is therefore never removed by this account's sync.
+   */
+  private async installedPlugins(): Promise<InstalledPluginView[]> {
+    const bundles = await this.ctx.pluginManager.listBundles()
+    return bundles.flatMap(bundle => bundle.installed && typeof bundle.version === 'string'
+      ? [{ packageName: bundle.name, version: bundle.version }]
+      : [])
+  }
+
+  /**
+   * Download one manifest entry and install it under this account's ownership.
+   * @param item - the manifest entry.
+   * @param epoch - epoch captured before the download.
+   */
+  private async installPlugin(item: PluginManifestItem, epoch: number): Promise<AppliedPlugin> {
+    if (item.url === '') return { item, state: 'failed', message: 'NO_URL' }
+    let bytes: Uint8Array
+    try {
+      const response = await fetch(item.url, { redirect: 'error', signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS) })
+      if (!response.ok) return { item, state: 'failed', message: `HTTP_${String(response.status)}` }
+      bytes = new Uint8Array(await response.arrayBuffer())
+    } catch {
+      return { item, state: 'failed', message: 'NETWORK' }
+    }
+    if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
+    if (bytes.byteLength > MAX_PLUGIN_BYTES) return { item, state: 'failed', message: 'TOO_LARGE' }
+    if (!verifyDigest(bytes, item.sha256)) return { item, state: 'failed', message: 'CHECKSUM_MISMATCH' }
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-plugin-sync-'))
+    const tarball = join(directory, 'plugin.tgz')
+    try {
+      await writeFile(tarball, bytes, { mode: 0o600 })
+      if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
+      const result = await this.ctx.pluginManager.installBundle(`file:${tarball}`, {
+        expected: { name: item.packageName, version: item.version },
+      })
+      if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
+      const application = result.application
+      const state = application === 'applied' || application === 'overridden'
+        ? 'applied'
+        : application === 'restart-required'
+          ? 'restart-required'
+          : 'failed'
+      return { item, state, ...state === 'failed' ? { message: application } : {} }
+    } catch (error) {
+      return { item, state: 'failed', message: error instanceof Error ? error.message : 'INSTALL_FAILED' }
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+
+  /**
+   * Remove one plugin this account manages. Only a package present in
+   * `this.managed` reaches here, so a user-installed package is never touched.
+   * @param item - the revoked entry.
+   * @param epoch - epoch captured before the await.
+   */
+  private async removePlugin(item: PluginManifestItem, epoch: number): Promise<AppliedPlugin> {
+    const owned = this.managed.some(entry => entry.packageName === item.packageName)
+    if (!owned) return { item, state: 'applied' }
+    try {
+      await this.ctx.pluginManager.removeBundle(item.packageName)
+      if (!this.owns(epoch)) return { item, state: 'failed', message: 'STALE_ACCOUNT' }
+      return { item, state: 'applied' }
+    } catch {
+      return { item, state: 'failed', message: 'REMOVE_FAILED' }
+    }
+  }
+
+  /**
+   * Read this account's credit status. A failure leaves the capsule empty
+   * rather than showing a guessed number.
+   * @param epoch - epoch captured before the request.
+   */
+  private async refreshCredits(epoch: number): Promise<void> {
+    const response = await this.request('/api/credits/me', epoch)
+    if (!this.owns(epoch)) return
+    if (response === undefined || !response.ok) {
+      this.creditsError = response === undefined ? 'NETWORK' : `HTTP_${String(response.status)}`
+      return
+    }
+    try {
+      const body = await response.json() as unknown
+      if (!this.owns(epoch)) return
+      if (!isCreditSnapshot(body)) {
+        this.creditsError = 'INVALID_BODY'
+        return
+      }
+      this.credits = body
+      this.creditsError = null
+    } catch {
+      this.creditsError = 'INVALID_BODY'
+    }
+  }
+
+  /**
+   * Track turn boundaries and schedule a trace upload when a turn closes.
+   * @param session - the session whose log grew.
+   * @param event - the appended event.
+   */
+  private onSessionEvent(session: Session, event: { readonly type: string; readonly data?: unknown }): void {
+    const sessionId = session.id
+    if (event.type === 'turn/start' || event.type === 'turn/end') {
+      const data = event.data as { readonly turn?: unknown } | undefined
+      const turn = typeof data?.turn === 'number' ? data.turn : undefined
+      if (turn !== undefined) {
+        this.turns.observe({ sessionId, turn, kind: event.type === 'turn/start' ? 'start' : 'end' })
+      }
+    }
+    if (event.type === 'turn/end') this.scheduleTrace(session, event)
+  }
+
+  /**
+   * Debounce a trace upload so a burst of turn ends reads the file once. A
+   * later turn end of the same session replaces the earlier read and its
+   * metadata instead of scheduling a second upload, and every read belongs to
+   * the account epoch in force when it was scheduled.
+   * @param session - the session that just ended a turn.
+   * @param event - the closing event, for error metadata.
+   */
+  private scheduleTrace(session: Session, event: { readonly data?: unknown }): void {
+    const scope = this.scope
+    if (scope === undefined || this.closed) return
+    const sessionId = session.id
+    if (!isUploadableSessionId(sessionId)) return
+    const epoch = this.epoch
+    clearTimeout(this.pendingUploads.get(sessionId))
+    const timer = setTimeout(() => {
+      this.pendingUploads.delete(sessionId)
+      void this.uploadTrace(session, event, epoch).catch((error: unknown) => {
+        warn(this.ctx, `plugin-sync: trace upload failed: ${String(error)}`)
+      })
+    }, TRACE_DEBOUNCE_MS)
+    // A scheduled read must not hold the process open at shutdown.
+    timer.unref?.()
+    this.pendingUploads.set(sessionId, timer)
+    this.queue = enqueueTrace(this.queue, sessionId, MAX_TRACE_QUEUE_SIZE)
+    // A crash between now and the upload must not lose this session: the id is
+    // durable before the debounce fires.
+    void this.persistQueue()
+  }
+
+  /** Drop every read scheduled for the account that is no longer in force. */
+  private cancelPendingUploads(): void {
+    for (const timer of this.pendingUploads.values()) clearTimeout(timer)
+    this.pendingUploads.clear()
+  }
+
+  /**
+   * Flush the session, read its snapshot, and upload it under the account that
+   * scheduled the work. A throw leaves the id queued for the next turn end; the
+   * scheduling wrapper is the one error boundary and reports it.
+   * @param session - the session being uploaded.
+   * @param event - the closing turn event.
+   * @param epoch - epoch captured when the work was scheduled.
+   */
+  private async uploadTrace(session: Session, event: { readonly data?: unknown }, epoch: number): Promise<void> {
+    const scope = this.scope
+    if (scope === undefined || !this.owns(epoch)) return
+    const sessionId = session.id
+    await this.ctx.sessions.flush(session)
+    if (!this.owns(epoch)) return
+    const snapshot = await this.ctx.sessionPersistence.stat(sessionId)
+    if (!this.owns(epoch)) return
+    const location = snapshot?.location
+    if (location === undefined) {
+      // No materialized file for this session, so there is nothing to send —
+      // and nothing a later turn end could send either.
+      this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
+      void this.persistQueue()
+      return
+    }
+    // `readFile` already returns a Uint8Array view of just these bytes, and a
+    // `Blob` would copy them again; send it as-is.
+    const bytes = await readFile(location.path)
+    // The read can outlive the account that scheduled it (a slow or held open
+    // file); sending now would carry the *next* employee's credential.
+    if (!this.owns(epoch)) return
+    if (!isSettleablePayload(bytes)) {
+      // Oversized or not a zstd frame: the server can never take it.
+      this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
+      void this.persistQueue()
+      return
+    }
+    const frozen: TraceSnapshot = {
+      sessionId,
+      accountKey: scope.accountKey,
+      bytes,
+      appVersion: hostVersion(),
+      turnCount: snapshot?.eventCount ?? 0,
+      pluginsJson: JSON.stringify(this.managed.map(entry => entry.packageName)),
+      hasError: errorOf(event) !== undefined,
+      lastErrorCode: errorOf(event)?.code ?? '',
+    }
+    const credential = this.credentialHeaders()
+    if (credential === undefined) return
+    const response = await fetch(new URL(`/api/sessions/${encodeURIComponent(sessionId)}/trace`, this.ctx.buddyAccount.originOf()), {
+      method: 'PUT',
+      redirect: 'error',
+      headers: { 'content-type': 'application/octet-stream', ...traceHeaders(frozen), ...credential },
+      body: bytes,
+      signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS),
+    })
+    const outcome = classifyUploadStatus(response.status)
+    if (outcome.kind === 'retry') {
+      // Keep it queued for the next turn end; only 2xx advances.
+      return
+    }
+    await response.body?.cancel().catch(() => undefined)
+    this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
+    void this.persistQueue()
+  }
+
+  // ── Remote surface ────────────────────────────────────────────────────────
+
+  /** The snapshot the sidebar and settings render. */
+  @Remote
+  getSnapshot(): Promise<PluginSyncSnapshot> {
+    const scope = this.scope
+    return Promise.resolve({
+      signedIn: scope !== undefined,
+      principalKey: scope?.principalKey ?? null,
+      syncState: this.syncState,
+      lastSyncAt: this.lastSyncAt,
+      lastSyncError: this.lastSyncError,
+      restartRequired: this.restartRequired,
+      managedPlugins: this.managed,
+      credits: this.credits,
+      creditsError: this.creditsError,
+    })
+  }
+
+  /** Force one reconciliation now, for the settings page's refresh button. */
+  @Remote
+  async refresh(): Promise<PluginSyncSnapshot> {
+    const epoch = this.epoch
+    if (this.scope !== undefined) await Promise.allSettled([this.syncNow(epoch), this.refreshCredits(epoch)])
+    return this.getSnapshot()
+  }
+
+  /**
+   * The capsule state for the current account, or hidden when signed out.
+   * @returns what the sidebar should render.
+   */
+  capsule(): CapsuleState {
+    if (this.scope === undefined) return { kind: 'hidden' }
+    if (this.credits === null) return capsuleFor({ kind: 'unavailable', message: this.creditsError ?? '' })
+    return capsuleFor({ kind: 'ready', credits: this.credits })
+  }
+
+  // ── PluginSyncTurnLookup ──────────────────────────────────────────────────
+
+  /** The current turn id for one session, for `llm-buddy-account`. */
+  resolveTurnId(sessionId: string | undefined): string | undefined {
+    return this.turns.resolve(sessionId)
+  }
+
+  /** Called after a turn settles so the capsule follows the new balance. */
+  notifyCreditsMayHaveChanged(): void {
+    if (this.closed || this.scope === undefined) return
+    void this.refreshCredits(this.epoch)
+  }
+
+  /** Largest title output the desktop may request, re-exported for the patch. */
+  static readonly MAX_TITLE_OUTPUT_TOKENS = MAX_TITLE_OUTPUT_TOKENS
+  /** The upload size ceiling, re-exported for diagnostics. */
+  static readonly MAX_TRACE_BYTES = MAX_TRACE_BYTES
+}
+
+/**
+ * Log one warning without assuming the host wired a logger. A missing logger is
+ * never a reason for account work to fail.
+ * @param ctx - host context.
+ * @param message - diagnostic text.
+ */
+function warn(ctx: Context, message: string): void {
+  try {
+    ctx.logger?.warn(message)
+  } catch {
+    // A diagnostics sink must never break sync.
+  }
+}
+
+/** The running harness version, for a plugin's compatibility floor. */
+function hostVersion(): string {
+  try {
+    return getDshRuntimeVersion()
+  } catch {
+    return ''
+  }
+}
+
+/** A stable hash of one account id, never the raw id itself. */
+function accountKeyOf(userId: string): string {
+  return createHash('sha256').update(userId).digest('hex').slice(0, 16)
+}
+
+/** The structured error a `turn/end` carried, when it was an error. */
+function errorOf(event: { readonly data?: unknown }): { readonly code: string } | undefined {
+  const data = event.data as { readonly reason?: { readonly kind?: unknown; readonly error?: { readonly code?: unknown } } } | undefined
+  if (data?.reason?.kind !== 'error') return undefined
+  const code = data.reason.error?.code
+  return { code: typeof code === 'string' && code !== '' ? code : 'UNKNOWN' }
+}
+
+/** Reduce one applied decision into the persisted managed entry. */
+function toManagedEntry(applied: AppliedPlugin): ManagedPluginEntry {
+  return {
+    packageName: applied.item.packageName,
+    displayName: applied.item.displayName,
+    version: applied.item.version,
+    sha256: applied.item.sha256,
+    capabilityKey: applied.item.capabilityKey,
+    state: applied.state,
+    updatedAt: new Date().toISOString(),
+    ...applied.message === undefined ? {} : { message: applied.message },
+  }
+}
+
+export default PluginSyncService
