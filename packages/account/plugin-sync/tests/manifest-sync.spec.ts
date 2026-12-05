@@ -262,6 +262,7 @@ async function bench(existing?: Map<string, Map<string, unknown>>): Promise<{
   const tableFor = (name: string) => ({
     get: async (key: string) => domains.get(name)?.get(key),
     put: async (key: string, value: unknown) => { domains.set(name, (domains.get(name) ?? new Map()).set(key, value)) },
+    keys: () => (domains.get(name) ?? new Map()).keys(),
   })
   ctx.provide('storageDomain', {
     open: async () => ({ table: (name: string) => tableFor(name), close: async () => {} }),
@@ -474,21 +475,30 @@ describe('plugin-sync durable ownership', () => {
     await second.close()
   })
 
-  it('does not resurrect a queue or ledger for a different employee', async () => {
+  it('removes the previous owner\'s plugins on switch and keeps a user-installed one', async () => {
     const storage = new Map<string, Map<string, unknown>>()
     const first = await bench(storage)
     first.gateway.respond([manifestItem()])
     first.account.signIn('employee-a')
     await first.settled(async () => (await first.snapshot()).lastSyncAt !== null)
+    expect(first.installed.get('@acme/demo')).toBe('0.1.0')
     await first.close()
 
-    // A different employee logs in against the same durable store.
+    // A restart keeps A's package installed, plus a bundle the user added by
+    // hand — which this plugin must never adopt or remove.
     const second = await bench(storage)
+    second.installed.set('@acme/demo', '0.1.0')
+    second.installed.set('user-choice', '2.0.0')
     second.gateway.respond([])
+    // B signs in on the same machine: A's plugin belongs to A and must leave.
     second.account.signIn('employee-b')
     await second.settled(async () => (await second.snapshot()).lastSyncAt !== null)
+    await second.settled(async () => !second.installed.has('@acme/demo'))
+
+    expect(second.gateway.removals).toEqual(['@acme/demo'])
+    expect(second.installed.has('@acme/demo')).toBe(false)
+    expect(second.installed.get('user-choice')).toBe('2.0.0', 'a user-installed bundle is never touched')
     expect((await second.snapshot()).managedPlugins).toEqual([])
-    expect(second.gateway.removals).toEqual([])
     await second.close()
   })
 })

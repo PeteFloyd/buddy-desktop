@@ -110,6 +110,13 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   private managed: ManagedPluginEntry[] = []
   /** The reconciliation in flight for one epoch, so a refresh cannot overlap it. */
   private inFlight: { readonly epoch: number; readonly done: Promise<void> } | undefined
+  /**
+   * One mutation chain for the shared plugin tree. A departing account's cleanup
+   * and the next account's installs both mutate the same on-disk bundles, so
+   * they must never interleave — a delayed removal would delete the package the
+   * new employee just installed under the same name.
+   */
+  private mutations: Promise<unknown> = Promise.resolve()
   private credits: CreditStatusSnapshot | null = null
   private creditsError: string | null = null
   private queue: TraceQueueState = { accountKey: '', pending: [] }
@@ -171,6 +178,17 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     // A trace read scheduled for the previous employee would upload that
     // session under nobody's account: drop it with the scope it belongs to.
     this.cancelPendingUploads()
+    // Whatever this account installed and still owns belongs to it alone: the
+    // next employee must not inherit those plugins. The cleanup is queued on the
+    // shared mutation chain before any of the next account's installs, so the
+    // UI switches immediately while the tree keeps one writer.
+    const leaving = this.scope
+    const nextKey = state.status === 'signed_in' ? accountKeyOf(state.user.id) : undefined
+    // Only a *different* account's packages leave: signing the same employee
+    // back in must keep the ledger this process already holds for them.
+    const released = leaving === undefined || leaving.accountKey === nextKey
+      ? Promise.resolve()
+      : this.releaseAccount(leaving.accountKey)
     if (state.status !== 'signed_in') {
       // Every await downstream re-checks the epoch, so the previous employee's
       // in-flight work stops at its next suspension.
@@ -202,9 +220,68 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     // revoked role and retry an interrupted trace instead of forgetting them.
     void this.loadAccount(accountKey, epoch).then(async (loaded) => {
       if (!loaded || !this.owns(epoch)) return
+      // The previous owner's packages leave before this account's sync decides
+      // what to install, so a same-named package cannot be removed after it.
+      await released
+      if (!this.owns(epoch)) return
       await Promise.allSettled([this.syncNow(epoch), this.refreshCredits(epoch)])
       if (this.owns(epoch)) await this.flushPendingTraces(epoch)
     })
+  }
+
+  /**
+   * Remove every package a departing account owns, then forget that ownership so
+   * a later sign-in of the same employee reinstalls from the manifest.
+   *
+   * Only packages in this account's ledger are removed: anything the user
+   * installed or the bundle shipped is not in it and is never touched.
+   * @param accountKey - hash of the account that just left.
+   */
+  private async releaseAccount(accountKey: string): Promise<void> {
+    try {
+      const domain = await this.ready
+      const stored = await domain.table('managed').get(accountKey)
+      const entries = stored?.entries ?? this.managed
+      if (entries.length === 0) return
+      // Queued behind any install the departing account already started, and
+      // ahead of the next account's installs, so the tree has one writer.
+      const kept = await this.mutate(async () => {
+        const installed = new Map((await this.installedPlugins()).map(entry => [entry.packageName, entry]))
+        const remaining = []
+        for (const entry of entries) {
+          if (!installed.has(entry.packageName)) continue
+          try {
+            await this.ctx.pluginManager.removeBundle(entry.packageName)
+          } catch (error) {
+            warn(this.ctx, `plugin-sync: removing ${entry.packageName} for the previous account failed: ${String(error)}`)
+            // Keep the record: the next start retries this removal instead of
+            // leaving an installed package nobody owns.
+            remaining.push(entry)
+          }
+        }
+        return remaining
+      })
+      await domain.table('managed').put(accountKey, { entries: kept })
+    } catch (error) {
+      warn(this.ctx, `plugin-sync: releasing the previous account failed: ${String(error)}`)
+    }
+  }
+
+  /**
+   * Remove packages that a ledger still names but no signed-in account owns.
+   *
+   * A restart forgets who installed what, so every ledger other than the current
+   * account's is orphaned: its packages sit on disk with nobody to uninstall
+   * them. Only ledger entries are removed, so a user-installed bundle is safe.
+   * @param domain - the opened sync domain.
+   * @param currentKey - the account now signing in.
+   */
+  private async releaseOrphans(domain: Domain<typeof pluginSyncDomain>, currentKey: string): Promise<void> {
+    const managed = domain.table('managed')
+    for (const key of [...managed.keys()]) {
+      if (key === currentKey) continue
+      await this.releaseAccount(key)
+    }
   }
 
   /**
@@ -216,6 +293,11 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   private async loadAccount(accountKey: string, epoch: number): Promise<boolean> {
     try {
       const domain = await this.ready
+      if (!this.owns(epoch) || this.scope?.accountKey !== accountKey) return false
+      // A restart has no memory of the previous employee, so any other account's
+      // ledger still naming an installed package is an orphan: that package is
+      // on disk but belongs to nobody who is signed in now.
+      await this.releaseOrphans(domain, accountKey)
       if (!this.owns(epoch) || this.scope?.accountKey !== accountKey) return false
       const managed = await domain.table('managed').get(accountKey)
       if (!this.owns(epoch) || this.scope?.accountKey !== accountKey) return false
@@ -351,6 +433,18 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   }
 
   /**
+   * Run one plugin-tree mutation after every queued one. Both a purchase and a
+   * cleanup use this, so the tree is only ever touched by one operation at a
+   * time and the order is the order they were requested.
+   * @param work - the operation to serialize.
+   */
+  private mutate<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.mutations.then(work, work)
+    this.mutations = run.catch(() => undefined)
+    return run
+  }
+
+  /**
    * Run this epoch's reconciliation, joining one already in flight.
    *
    * A refresh pressed while the sign-in sync is still waiting for its manifest
@@ -420,7 +514,7 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
         continue
       }
       if (decision.action === 'remove') {
-        const applied = await this.removePlugin(decision.item, epoch)
+        const applied = await this.mutate(() => this.removePlugin(decision.item, epoch, owned !== undefined))
         // A failed removal keeps the record, so the next manifest retries it.
         if (applied.state !== 'applied' && owned !== undefined) {
           next.push({
@@ -431,7 +525,7 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
         }
         continue
       }
-      next.push(toManagedEntry(await this.installPlugin(decision.item, epoch)))
+      next.push(toManagedEntry(await this.mutate(() => this.installPlugin(decision.item, epoch))))
     }
     if (!this.owns(epoch)) return
     // A managed package the manifest still offers but skipped for compatibility
@@ -523,8 +617,10 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
    * @param item - the revoked entry.
    * @param epoch - epoch captured before the await.
    */
-  private async removePlugin(item: PluginManifestItem, epoch: number): Promise<AppliedPlugin> {
-    const owned = this.managed.some(entry => entry.packageName === item.packageName)
+  private async removePlugin(item: PluginManifestItem, epoch: number, owned: boolean): Promise<AppliedPlugin> {
+    // Ownership comes from the reconciliation snapshot, not the live field: a
+    // concurrent account transition rewrites that field, and a package must only
+    // ever be removed for the account the decision was made for.
     if (!owned) return { item, state: 'applied' }
     try {
       await this.ctx.pluginManager.removeBundle(item.packageName)

@@ -274,6 +274,7 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
     put: async (key: string, value: unknown) => {
       rows.set(name, (rows.get(name) ?? new Map()).set(key, value))
     },
+    keys: () => (rows.get(name) ?? new Map()).keys(),
   })
   ctx.provide('storageDomain', {
     open: async () => ({ table: (name: string) => tableFor(name), close: async () => {} }),
