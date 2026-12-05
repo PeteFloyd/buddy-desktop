@@ -592,10 +592,11 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     const sessionId = session.id
     if (!isUploadableSessionId(sessionId)) return
     const epoch = this.epoch
+    const accountKey = scope.accountKey
     clearTimeout(this.pendingUploads.get(sessionId))
     const timer = setTimeout(() => {
       this.pendingUploads.delete(sessionId)
-      void this.uploadTrace(session, event, epoch).catch((error: unknown) => {
+      void this.uploadTrace(session, event, epoch, accountKey).catch((error: unknown) => {
         warn(this.ctx, `plugin-sync: trace upload failed: ${String(error)}`)
       })
     }, TRACE_DEBOUNCE_MS)
@@ -622,9 +623,13 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
    * @param event - the closing turn event.
    * @param epoch - epoch captured when the work was scheduled.
    */
-  private async uploadTrace(session: Session, event: { readonly data?: unknown }, epoch: number): Promise<void> {
-    const scope = this.scope
-    if (scope === undefined || !this.owns(epoch)) return
+  private async uploadTrace(
+    session: Session,
+    event: { readonly data?: unknown },
+    epoch: number,
+    accountKey: string,
+  ): Promise<void> {
+    if (!this.owns(epoch)) return
     const sessionId = session.id
     await this.ctx.sessions.flush(session)
     if (!this.owns(epoch)) return
@@ -634,7 +639,7 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     if (location === undefined) {
       // No materialized file for this session, so there is nothing to send —
       // and nothing a later turn end could send either.
-      this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
+      this.queue = dequeueTrace(this.queue, accountKey, sessionId)
       void this.persistQueue()
       return
     }
@@ -646,13 +651,13 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
     if (!this.owns(epoch)) return
     if (!isSettleablePayload(bytes)) {
       // Oversized or not a zstd frame: the server can never take it.
-      this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
+      this.queue = dequeueTrace(this.queue, accountKey, sessionId)
       void this.persistQueue()
       return
     }
     const frozen: TraceSnapshot = {
       sessionId,
-      accountKey: scope.accountKey,
+      accountKey,
       bytes,
       appVersion: hostVersion(),
       turnCount: snapshot?.eventCount ?? 0,
@@ -675,7 +680,7 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
       return
     }
     await response.body?.cancel().catch(() => undefined)
-    this.queue = dequeueTrace(this.queue, scope.accountKey, sessionId)
+    this.queue = dequeueTrace(this.queue, accountKey, sessionId)
     void this.persistQueue()
   }
 
