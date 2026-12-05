@@ -4,7 +4,7 @@
  * sign-out abort that ends an in-flight stream with the task count back at zero.
  */
 import { createServer } from 'node:http'
-import type { IncomingMessage, Server, ServerResponse } from 'node:http'
+import type { IncomingHttpHeaders, IncomingMessage, Server, ServerResponse } from 'node:http'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +13,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { LocalCredentialProvider } from '@deepseek-ai/dsh-credentials-local'
 import { BuddyAccount } from '@deepseek-ai/dsh-buddy-account'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { LlmError } from '@deepseek-ai/dsh-llm'
 import { BuddyAdapter } from '../src/index.ts'
 import { buildChatRequest, chunkDeltas, mapUsage, parseModelListing } from '../src/core.ts'
 
@@ -33,6 +34,12 @@ interface Gateway {
   readonly chatBodies: Array<Record<string, unknown>>
   readonly modelsCalls: string[]
   readonly chatAuth: Array<string | undefined>
+  /** Every header set the chat route received, for the Turn-Id/title assertions. */
+  readonly chatHeaders: Array<IncomingHttpHeaders>
+  /** Chat refusal body, when `chatStatus` is set. */
+  chatRefusal: Record<string, unknown>
+  /** Verbatim chat refusal body sent instead of `chatRefusal`, for an unreadable payload. */
+  chatRefusalRaw: string | undefined
 }
 
 function send(res: ServerResponse, status: number, body: unknown): void {
@@ -51,7 +58,8 @@ async function readBody(req: IncomingMessage): Promise<string> {
 async function gateway(): Promise<Gateway> {
   const state: Gateway = {
     origin: '', chatStatus: undefined, frames: [], release: undefined,
-    chatBodies: [], modelsCalls: [], chatAuth: [],
+    chatBodies: [], modelsCalls: [], chatAuth: [], chatHeaders: [], chatRefusal: { code: 'SESSION_INVALID' },
+    chatRefusalRaw: undefined,
   }
   const server: Server = createServer((req, res) => {
     void (async () => {
@@ -67,9 +75,15 @@ async function gateway(): Promise<Gateway> {
       }
       if (req.url === '/v1/chat/completions' && req.method === 'POST') {
         state.chatAuth.push(req.headers.authorization)
+        state.chatHeaders.push(req.headers)
         state.chatBodies.push(JSON.parse(body) as Record<string, unknown>)
         const status = state.chatStatus
-        if (status !== undefined) { send(res, status, { code: 'SESSION_INVALID' }); return }
+        if (status !== undefined) {
+          if (state.chatRefusalRaw === undefined) { send(res, status, state.chatRefusal); return }
+          res.writeHead(status, { 'content-type': 'text/plain', 'content-length': Buffer.byteLength(state.chatRefusalRaw) })
+          res.end(state.chatRefusalRaw)
+          return
+        }
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         for (const frame of state.frames) res.write(frame)
         if (state.release !== undefined) await state.release
@@ -91,7 +105,11 @@ async function gateway(): Promise<Gateway> {
 }
 
 /** Mount the account service and one adapter over it. */
-async function fixture(script: Gateway, modelsMaxAgeMs = 0) {
+async function fixture(
+  script: Gateway,
+  modelsMaxAgeMs = 0,
+  pluginSync?: () => { resolveTurnId(sessionId: string | undefined): string | undefined; notifyCreditsMayHaveChanged(): void } | undefined,
+) {
   const home = await mkdtemp(join(tmpdir(), 'dsh-llm-buddy-'))
   cleanups.push(() => rm(home, { recursive: true, force: true }))
   const ctx = new Context()
@@ -107,6 +125,7 @@ async function fixture(script: Gateway, modelsMaxAgeMs = 0) {
     }
   })({
     account: () => ctx.buddyAccount,
+    ...pluginSync === undefined ? {} : { pluginSync },
     target: () => ({ origin: script.origin, baseURL: `${script.origin}/v1` }),
     displayName: '山桥AI平台',
     modelsMaxAgeMs,
@@ -184,6 +203,88 @@ describe('buddy model route', () => {
       { role: 'user', content: 'Generate a title for this message.' },
     ])
     expect(user.content).toEqual([{ type: 'text', text: 'Generate a title for this message.' }])
+    expect(script.chatHeaders[0]?.['x-buddy-request-kind']).toBe('title')
+  })
+
+  it('stamps every request of one turn with that turn id and notifies the capsule after it settles', async () => {
+    const script = await gateway()
+    script.frames = ['data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\n']
+    let current: string | undefined = 'sess-1:3'
+    const notified: number[] = []
+    const f = await fixture(script, 0, () => ({
+      resolveTurnId: () => current,
+      notifyCreditsMayHaveChanged: () => { notified.push(notified.length) },
+    }))
+    await f.account.signIn('demo', 'secret')
+    const turn = { ...options(), sessionId: 'sess-1' as GenerateOptions<string>['sessionId'] }
+
+    // Two steps and one retry of the same turn share the id the tracker reports.
+    await collect(f.adapter.stream(turn))
+    await collect(f.adapter.stream(turn))
+    await collect(f.adapter.stream(turn))
+    expect(script.chatHeaders.map(headers => headers['x-buddy-turn-id'])).toEqual(['sess-1:3', 'sess-1:3', 'sess-1:3'])
+    expect(notified).toHaveLength(3)
+
+    // The next turn resolves to a different id without the adapter inventing one.
+    current = 'sess-1:4'
+    await collect(f.adapter.stream(turn))
+    expect(script.chatHeaders.at(-1)?.['x-buddy-turn-id']).toBe('sess-1:4')
+
+    // A second session running in parallel keeps its own turn.
+    current = 'sess-2:1'
+    await collect(f.adapter.stream({ ...turn, sessionId: 'sess-2' as GenerateOptions<string>['sessionId'] }))
+    expect(script.chatHeaders.at(-1)?.['x-buddy-turn-id']).toBe('sess-2:1')
+
+    // Between turns the tracker resolves nothing, so no id is sent rather than
+    // reusing the previous one or minting a fresh one per request.
+    current = undefined
+    await collect(f.adapter.stream(turn))
+    expect(script.chatHeaders.at(-1)?.['x-buddy-turn-id']).toBeUndefined()
+    expect(new Set(script.chatHeaders.map(headers => headers['x-buddy-turn-id'])).size).toBe(4)
+  })
+
+  it('notifies the capsule after a failed request too', async () => {
+    const script = await gateway()
+    script.chatStatus = 500
+    let notified = 0
+    const f = await fixture(script, 0, () => ({
+      resolveTurnId: () => undefined,
+      notifyCreditsMayHaveChanged: () => { notified++ },
+    }))
+    await f.account.signIn('demo', 'secret')
+    await expect(collect(f.adapter.stream(options()))).rejects.toThrow('HTTP 500')
+    expect(notified).toBe(1)
+  })
+
+  it('maps 402 onto the Chinese account-quota failure without retrying', async () => {
+    const script = await gateway()
+    script.chatStatus = 402
+    script.chatRefusal = {
+      code: 'CREDITS_EXHAUSTED', error: 'CREDITS_EXHAUSTED',
+      message: '今日积分已用完，请明日再试或联系管理员调整额度。',
+      resetAt: '2026-12-06T00:00:00.000+08:00', remaining: 0,
+    }
+    const f = await fixture(script)
+    await f.account.signIn('demo', 'secret')
+    const failure = await collect(f.adapter.stream(options())).catch((error: unknown) => error as LlmError)
+    expect(failure).toBeInstanceOf(LlmError)
+    expect((failure as LlmError).code).toBe('ACCOUNT_QUOTA')
+    expect((failure as LlmError).message).toBe(
+      '今日积分已用完，请明日再试或联系管理员调整额度。剩余积分 0。额度将于 2026-12-06T00:00:00.000+08:00 重置。',
+    )
+    // One attempt: a quota refusal is terminal for the turn, not retried.
+    expect(script.chatBodies).toHaveLength(1)
+  })
+
+  it('still states the quota sentence when the 402 body cannot be read', async () => {
+    const script = await gateway()
+    script.chatStatus = 402
+    script.chatRefusalRaw = '<html>402</html>'
+    const f = await fixture(script)
+    await f.account.signIn('demo', 'secret')
+    const failure = await collect(f.adapter.stream(options())).catch((error: unknown) => error as LlmError)
+    expect((failure as LlmError).code).toBe('ACCOUNT_QUOTA')
+    expect((failure as LlmError).message).toBe('今日积分已用完，请明日再试或联系管理员调整额度。')
   })
 
   it('returns to the sign-in window when the gateway rejects the credential', async () => {

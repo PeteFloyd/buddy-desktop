@@ -17,6 +17,19 @@ import {
   buildChatRequest, chunkDeltas, isChunkBody, parseModelListing, readStreamText, type StreamCarry,
 } from './core.ts'
 
+/**
+ * Structural view of the optional `plugin-sync` seam. The model route reads it
+ * through `ctx.get()` instead of importing the desktop package: an import would
+ * be a cycle, and augmenting `Context` here would collide with the required
+ * `pluginSync` member that package already declares.
+ */
+interface PluginSyncTurnLookup {
+  /** The turn one request belongs to, or nothing between turns. */
+  resolveTurnId(sessionId: string | undefined): string | undefined
+  /** Tell the capsule the balance may have moved. */
+  notifyCreditsMayHaveChanged(): void
+}
+
 export const name = 'llm-buddy-account'
 export const inject = ['llm', 'buddyAccount']
 
@@ -54,6 +67,8 @@ interface RouteTarget {
 export interface BuddyAdapterOptions {
   /** The mounted account service, read per operation so a remount is observed. */
   readonly account: () => BuddyAccount | undefined
+  /** The optional desktop seam, read per operation; absent routes charge per request. */
+  readonly pluginSync?: () => PluginSyncTurnLookup | undefined
   /** The route target for this operation. */
   readonly target: () => RouteTarget
   /** Provider label for selectors. */
@@ -122,40 +137,46 @@ export class BuddyAdapter extends LlmAdapter {
     const live = options.signal === undefined
       ? credential.revoked
       : AbortSignal.any([options.signal, credential.revoked])
-    const response = await this.open(origin, baseURL, credential, options, live)
-
-    const carry: StreamCarry = { open: new Map(), calls: new Map(), next: 0 }
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let finished = false
     try {
-      for await (const bytes of response.body) {
-        buffer += decoder.decode(bytes, { stream: true })
-        for (;;) {
-          const end = frameEnd(buffer)
-          if (end === undefined) break
-          const frame = buffer.slice(0, end.at)
-          buffer = buffer.slice(end.after)
-          for (const event of readStreamText(frame)) {
-            if (event.kind === 'done') { finished = true; break }
-            if (!isChunkBody(event.payload)) continue
-            for (const chunk of chunkDeltas(event.payload, carry)) {
-              if (chunk.type === 'finish') finished = true
-              yield chunk
+      const response = await this.open(origin, baseURL, credential, options, live)
+
+      const carry: StreamCarry = { open: new Map(), calls: new Map(), next: 0 }
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let finished = false
+      try {
+        for await (const bytes of response.body) {
+          buffer += decoder.decode(bytes, { stream: true })
+          for (;;) {
+            const end = frameEnd(buffer)
+            if (end === undefined) break
+            const frame = buffer.slice(0, end.at)
+            buffer = buffer.slice(end.after)
+            for (const event of readStreamText(frame)) {
+              if (event.kind === 'done') { finished = true; break }
+              if (!isChunkBody(event.payload)) continue
+              for (const chunk of chunkDeltas(event.payload, carry)) {
+                if (chunk.type === 'finish') finished = true
+                yield chunk
+              }
             }
+            if (finished) break
           }
           if (finished) break
         }
-        if (finished) break
+      } catch (error) {
+        if (live.aborted) throw signInRequired('The Buddy account signed out before this response finished.', error)
+        throw new LlmError('The Buddy gateway stream failed.', 'TRANSPORT', { cause: error })
+      } finally {
+        // Release the socket even when the consumer stopped before the terminal event.
+        await response.body.cancel().catch(() => undefined)
       }
-    } catch (error) {
-      if (live.aborted) throw signInRequired('The Buddy account signed out before this response finished.', error)
-      throw new LlmError('The Buddy gateway stream failed.', 'TRANSPORT', { cause: error })
+      if (!finished) throw new LlmError('The Buddy gateway stream ended without a terminal event.', 'TRANSPORT')
     } finally {
-      // Release the socket even when the consumer stopped before the terminal event.
-      await response.body.cancel().catch(() => undefined)
+      // The gateway settles the turn once the response ends, including the
+      // refund of a failed one; the capsule must follow that new balance.
+      this.options.pluginSync?.()?.notifyCreditsMayHaveChanged()
     }
-    if (!finished) throw new LlmError('The Buddy gateway stream ended without a terminal event.', 'TRANSPORT')
   }
 
   /** Post one streamed request, mapping every refusal to a typed failure. */
@@ -171,6 +192,9 @@ export class BuddyAdapter extends LlmAdapter {
       stop: options.stop,
       tools: options.tools,
     })
+    // Without an open turn the lookup yields nothing, so the gateway charges
+    // this request on its own; a title request is free under its own header.
+    const turnId = this.options.pluginSync?.()?.resolveTurnId(options.sessionId)
     let response: Response
     try {
       response = await fetch(new URL('/v1/chat/completions', new URL(baseURL, origin)), {
@@ -179,6 +203,8 @@ export class BuddyAdapter extends LlmAdapter {
         headers: {
           'content-type': 'application/json', accept: 'text/event-stream',
           ...credential.headers, ...attributionHeaders(),
+          ...turnId === undefined ? {} : { [TURN_ID_HEADER]: turnId },
+          ...options.purpose === 'session-title' ? { [REQUEST_KIND_HEADER]: REQUEST_KIND_TITLE } : {},
         },
         body: JSON.stringify(body),
         signal: live,
@@ -190,6 +216,12 @@ export class BuddyAdapter extends LlmAdapter {
     if (response.status === 401) {
       await credential.reject()
       throw signInRequired('The Buddy session expired. Sign in again.')
+    }
+    if (response.status === 402) {
+      // The gateway refuses to serve the turn rather than to retry it; the
+      // body names the reset instant and the balance left.
+      const refusal = await response.json().catch(() => undefined)
+      throw new LlmError(quotaExhaustedMessage(refusal), 'ACCOUNT_QUOTA', { status: 402 })
     }
     if (!response.ok) {
       throw new LlmError(`The Buddy gateway rejected this request with HTTP ${String(response.status)}.`, 'INVALID_REQUEST')
@@ -204,6 +236,33 @@ export class BuddyAdapter extends LlmAdapter {
 /** The failure a request reports when the account holds no usable session. */
 function signInRequired(message: string, cause?: unknown): LlmError {
   return new LlmError(message, 'ACCOUNT_SIGN_IN_REQUIRED', cause === undefined ? undefined : { cause })
+}
+
+/**
+ * Wire names this route stamps on a request. They mirror the frozen
+ * `@deepseek-ai/dsh-plugin-sync` contracts; duplicating the two strings here is
+ * what keeps the model route free of a dependency on the desktop package.
+ */
+const TURN_ID_HEADER = 'x-buddy-turn-id'
+const REQUEST_KIND_HEADER = 'x-buddy-request-kind'
+const REQUEST_KIND_TITLE = 'title'
+
+/**
+ * The Chinese copy a 402 shows. Mirrors `quotaExhaustedMessage` from
+ * `@deepseek-ai/dsh-plugin-sync` for the same reason as the header names: the
+ * gateway body carries the reset instant and the remaining balance, and the
+ * model route must not import the desktop package to read them.
+ * @param body - parsed 402 body, when it was readable.
+ */
+function quotaExhaustedMessage(body: unknown): string {
+  const record = typeof body === 'object' && body !== null ? body as Record<string, unknown> : {}
+  const resetAt = typeof record.resetAt === 'string' ? record.resetAt : ''
+  const remaining = typeof record.remaining === 'number' ? record.remaining : undefined
+  const base = '今日积分已用完，请明日再试或联系管理员调整额度。'
+  const parts = [base]
+  if (remaining !== undefined) parts.push(`剩余积分 ${String(remaining)}。`)
+  if (resetAt !== '') parts.push(`额度将于 ${resetAt} 重置。`)
+  return parts.join('')
 }
 
 /** Locate the first blank line ending one SSE frame. */
@@ -234,6 +293,9 @@ export function apply(ctx: Context, config: Config): void {
   let active = 0
   const adapter = new TrackingAdapter({
     account: () => ctx.get('buddyAccount'),
+    // Not part of this package's declared surface: the desktop bundle provides
+    // it, and a non-desktop composition resolves nothing here.
+    pluginSync: () => ctx.get('pluginSync') as PluginSyncTurnLookup | undefined,
     target,
     displayName: resolved.displayName,
     modelsMaxAgeMs: resolved.modelsMaxAgeMs,

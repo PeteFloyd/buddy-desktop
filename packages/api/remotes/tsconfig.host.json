@@ -103,6 +103,9 @@
     },
     {
       "path": "../../skill/skill-plaza/tsconfig.host.json"
+    },
+    {
+      "path": "../../account/plugin-sync/tsconfig.host.json"
     }
   ]
 }

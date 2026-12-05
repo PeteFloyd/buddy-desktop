@@ -173,6 +173,13 @@
       name: '@deepseek-ai/dsh-skill-plaza'
       disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
 
+    # Shanqiao's desktop platform foundation: role-driven silent plugin sync,
+    # session trace upload, and the sidebar credit capsule. Desktop only, since
+    # each duty talks to the company gateway for the signed-in employee.
+    - id: plugin-sync
+      name: '@deepseek-ai/dsh-plugin-sync'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
     # Shanqiao's own document search: the third-party mcp-local-rag server,
     # prepared on first use inside Shanqiao's home and anchored to the folder the
     # employee opened. Desktop only: it reads a local folder, and its install tree

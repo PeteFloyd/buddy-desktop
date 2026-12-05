@@ -72,8 +72,9 @@
         maxInputBytes: 4096
         # A ceiling against runaway output, not a length target: the prompt
         # keeps titles short, while reasoning a model cannot switch off also
-        # counts as output. Stays within common model output limits.
-        maxOutputTokens: 4096
+        # counts as output. Desktop caps it at the gateway's free-title limit
+        # (64 tokens) so a title request is never charged as a full turn.
+        maxOutputTokens: !!js "ctx.get('profileContext')?.name === 'desktop' ? 64 : 4096"
         timeoutMs: 60000
 
     - id: user-questions

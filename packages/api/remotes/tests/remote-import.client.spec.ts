@@ -33,6 +33,37 @@ const knowledgeLocalManifest = JSON.parse(readFileSync(knowledgeLocalManifestPat
 }
 const knowledgeLocalGenerated = join(dirname(knowledgeLocalManifestPath), 'lib', 'typert.remote-client.js')
 
+const pluginSyncManifestPath = require.resolve('@deepseek-ai/dsh-plugin-sync/package.json')
+const pluginSyncManifest = JSON.parse(readFileSync(pluginSyncManifestPath, 'utf8')) as {
+  exports?: Record<string, { types?: string; default?: string }>
+}
+const pluginSyncGenerated = join(dirname(pluginSyncManifestPath), 'lib', 'typert.remote-client.js')
+
+describe('plugin sync remote export map', () => {
+  it('declares the remote and typert subpaths for the generated modules', () => {
+    expect(pluginSyncManifest.exports?.['./remote']).toEqual({
+      types: './lib/typert.remote-client.d.ts',
+      default: './lib/typert.remote-client.js',
+    })
+    expect(pluginSyncManifest.exports?.['./typert']).toEqual({
+      types: './lib/typert.host.d.ts',
+      default: './lib/typert.host.js',
+    })
+    // The generated Remote references the public types subpath, so a missing
+    // export would resolve to no declarations at all.
+    expect(pluginSyncManifest.exports?.['./types']).toEqual({
+      types: './lib/types/types.d.ts',
+      default: './lib/types/types.js',
+    })
+  })
+
+  it.skipIf(!existsSync(pluginSyncGenerated))('imports the generated payload, not the declaration', async () => {
+    const { default: pluginSyncRemote } = await import('@deepseek-ai/dsh-plugin-sync/remote')
+    expect(pluginSyncRemote).toBeDefined()
+    expect(Object.keys(pluginSyncRemote as object)).toContain('spec')
+  })
+})
+
 describe('knowledge local remote export map', () => {
   it('declares the remote subpath for the generated runtime module', () => {
     expect(knowledgeLocalManifest.exports?.['./remote']).toEqual({

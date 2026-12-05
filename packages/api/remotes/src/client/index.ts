@@ -18,6 +18,8 @@ import officeKitRemote from '@deepseek-ai/dsh-office-kit/remote'
 import goalsRemote from '@deepseek-ai/dsh-goal/remote'
 import scheduleRemote from '@deepseek-ai/dsh-schedule/remote'
 import skillPlazaRemote from '@deepseek-ai/dsh-skill-plaza/remote'
+import pluginSyncRemote from '@deepseek-ai/dsh-plugin-sync/remote'
+export type {} from '@deepseek-ai/dsh-plugin-sync/remote'
 import llmRemote from '@deepseek-ai/dsh-llm/remote'
 import dynamicRemote from '@deepseek-ai/dsh-cordis-host-runner/remote'
 import pluginManagerRemote from '@deepseek-ai/dsh-plugin-manager/remote'
@@ -219,7 +221,7 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
       productAnalyticsRemote, agentPresetsRemote, commandsRemote, agentTeamsRemote, settingsControllerRemote, accountRemote,
       buddyAccountRemote,
       policySourceRemote, knowledgeLocalRemote,
-      goalsRemote, llmRemote, dynamicRemote, scheduleRemote, skillPlazaRemote,
+      goalsRemote, llmRemote, dynamicRemote, scheduleRemote, skillPlazaRemote, pluginSyncRemote,
       pluginInventoryRemote, pluginManagerRemote, mcpManagerRemote, pluginMarketRemote, pluginRegistryProbeRemote,
       connectorAccountsRemote,
       toolResultsRemote,

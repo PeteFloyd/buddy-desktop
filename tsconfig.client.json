@@ -181,6 +181,7 @@
     { "path": "./packages/api/workspace-files/tsconfig.client.json" },
     { "path": "./packages/client/web" },
     { "path": "./packages/context/file-reference" },
+    { "path": "./packages/account/plugin-sync/tsconfig.client.json" },
     { "path": "./apps/web" }
   ]
 }

@@ -135,6 +135,8 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'knowledgeLocal/getSnapshot': 'owner-only', // owner's personal libraries
   'skillPlaza/listSkills': 'owner-only', // owner's built-in skill switches
   'skillPlaza/setSkillEnabled': 'owner-only', // owner's built-in skill switches
+  'pluginSync/getSnapshot': 'owner-only', // owner's managed plugins and credit balance
+  'pluginSync/refresh': 'owner-only', // owner's managed plugins and credit balance
   'account/watchExpiry': 'owner-only', // owner account and sign-in; the served page never reads it
   'commands/execute': 'owner-only', // owner executes a slash command
   'job/kill': 'owner-only', // owner background jobs

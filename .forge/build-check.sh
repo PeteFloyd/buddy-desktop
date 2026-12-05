@@ -26,6 +26,7 @@ node_modules/.bin/tsc -b \
   packages/typert/protocol/tsconfig.json \
   packages/knowledge/knowledge-policy/tsconfig.json \
   packages/knowledge/knowledge-local/tsconfig.json \
+  packages/account/plugin-sync/tsconfig.json \
   packages/skill/skill-plaza/tsconfig.json
 
 echo "[build-gate] runtime subpath assertion"

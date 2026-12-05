@@ -666,6 +666,7 @@
     { "path": "./apps/cli" },
     { "path": "./apps/plugin-market-generator" },
     { "path": "./apps/desktop-host" },
+    { "path": "./packages/account/plugin-sync/tsconfig.host.json" },
     { "path": "./apps/desktop/tsconfig.host.json" }
   ]
 }
