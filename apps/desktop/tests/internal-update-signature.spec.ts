@@ -23,7 +23,7 @@ import {
   readInternalAppUpdateConfig,
   verifyInternalUpdate,
 } from '../src/updates/internal-signature.ts'
-import { readInternalUpdateSetup } from '../src/updates/internal-update-setup.ts'
+import { packagedAuthOriginOf, readInternalUpdateSetup } from '../src/updates/internal-update-setup.ts'
 
 const ORIGIN = 'http://10.43.5.1:8788'
 const dirs: string[] = []
@@ -270,5 +270,70 @@ describe('readInternalUpdateSetup', () => {
     const tampered = join(a.dir, 'tampered.exe')
     writeFileSync(tampered, Buffer.from('signed installeR'))
     expect(await setup.gate.verify(tampered, target)).toEqual({ ok: false, reason: 'sha512-mismatch' })
+  })
+})
+
+describe('the packaged origin is independent of the process environment (F2)', () => {
+  it('reads the packaged origin from the manifest alone', () => {
+    // This is the exact production resolver main uses.
+    expect(packagedAuthOriginOf({ dshBuddyAuthOrigin: `  ${ORIGIN}  ` })).toBe(ORIGIN)
+    expect(packagedAuthOriginOf({ dshBuddyAuthOrigin: '   ' })).toBeUndefined()
+    expect(packagedAuthOriginOf({ dshBuddyAuthOrigin: 42 })).toBeUndefined()
+    expect(packagedAuthOriginOf({})).toBeUndefined()
+  })
+
+  it('keeps the packaged origin usable whether or not the environment is set', async () => {
+    Object.defineProperty(process, 'resourcesPath', { value: join('/tmp', 'resources'), configurable: true })
+    const { publicKeyBase64 } = keys()
+    const manifest = { dshBuddyAuthOrigin: ORIGIN, dshBuddyUpdatePublicKey: publicKeyBase64 }
+    const feed = () => ({
+      provider: 'generic',
+      url: `${ORIGIN}/updates`,
+      channel: 'nightly',
+      publisherName: [INTERNAL_UPDATE_PUBLISHER_NAME],
+      updaterCacheDirName: 'shanqiao-ai-platform-updater',
+    })
+    // Environment absent: the packaged value is used.
+    delete process.env.BUDDY_AUTH_ORIGIN
+    expect(readInternalUpdateSetup(manifest, packagedAuthOriginOf(manifest), true, feed).kind).toBe('configured')
+    // Environment already set to the same origin: the packaged value is still
+    // read, which is exactly the path that used to lose it.
+    process.env.BUDDY_AUTH_ORIGIN = ORIGIN
+    try {
+      expect(packagedAuthOriginOf(manifest)).toBe(ORIGIN)
+      expect(readInternalUpdateSetup(manifest, packagedAuthOriginOf(manifest), true, feed).kind).toBe('configured')
+    } finally {
+      delete process.env.BUDDY_AUTH_ORIGIN
+    }
+  })
+
+  it('still refuses when the package itself carries no origin', () => {
+    expect(readInternalUpdateSetup({ dshBuddyUpdatePublicKey: keys().publicKeyBase64 }, packagedAuthOriginOf({}), true))
+      .toMatchObject({ kind: 'invalid', detail: expect.stringContaining('gateway origin') })
+  })
+})
+
+describe('top-level duplicates must agree with files (F7)', () => {
+  const base = {
+    version: '0.2.3-alpha.2',
+    files: [{ url: `${ORIGIN}/updates/a.exe`, size: 10, sha512: Buffer.alloc(64, 1).toString('base64') }],
+    [INTERNAL_UPDATE_SIGNATURE_FIELD]: Buffer.alloc(64, 2).toString('base64'),
+  }
+
+  it('accepts a feed whose duplicate fields match', () => {
+    const parsed = parseInternalUpdateTarget({ ...base, sha512: base.files[0].sha512, size: 10 }, 'nightly', ORIGIN)
+    expect('target' in parsed).toBe(true)
+  })
+
+  it('rejects a duplicate sha512 or size that describes another artifact', () => {
+    for (const info of [
+      { ...base, sha512: Buffer.alloc(64, 9).toString('base64') },
+      { ...base, size: 11 },
+      { ...base, size: 'ten' },
+    ]) {
+      const parsed = parseInternalUpdateTarget(info, 'nightly', ORIGIN)
+      expect('problem' in parsed).toBe(true)
+      if ('problem' in parsed) expect(parsed.problem).toContain('disagrees')
+    }
   })
 })

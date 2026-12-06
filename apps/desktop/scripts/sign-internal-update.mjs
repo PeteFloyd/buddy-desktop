@@ -165,6 +165,33 @@ export async function signInstaller(options) {
 }
 
 /**
+ * Read the manifest's `files:` entries, in order.
+ *
+ * The manifest this script writes has one entry with three fields; a hand-edited
+ * one may have more, and that is exactly what the caller must reject.
+ * @param manifest - YAML text of the channel manifest.
+ * @returns one entry per `- url:` line, with whatever fields follow it.
+ */
+export function parseFileEntries(manifest) {
+  const entries = []
+  const lines = manifest.split('\n')
+  let current
+  for (const line of lines) {
+    const start = /^\s+- url:\s*(.+)$/u.exec(line)
+    if (start !== null) {
+      current = { url: start[1].trim() }
+      entries.push(current)
+      continue
+    }
+    if (current === undefined) continue
+    if (/^\S/u.test(line)) { current = undefined; continue }
+    const field = /^\s+(sha512|size):\s*(.+)$/u.exec(line)
+    if (field !== null) current[field[1]] = field[2].trim()
+  }
+  return entries
+}
+
+/**
  * Verify a manifest against the installer it names, without the private key.
  *
  * This is the check an operator runs before publishing and the one CI runs
@@ -176,22 +203,47 @@ export async function verifyInstaller(options) {
   const manifestPath = join(options.out, `${options.channel}.yml`)
   const manifest = await readFile(manifestPath, 'utf8')
   const field = name => new RegExp(`^${name}: (.+)$`, 'mu').exec(manifest)?.[1]?.trim()
-  // `size` and the nested `sha512` live under `files[0]`; the top-level
-  // `sha512`/`path` are the legacy duplicates and must agree with them.
   const version = field('version')
-  const sha512 = /^files:\s*\n\s+- url: .+\n\s+sha512: (.+)$/mu.exec(manifest)?.[1]?.trim() ?? field('sha512')
-  const size = Number(/^files:\s*\n\s+- url: .+\n\s+sha512: .+\n\s+size: (\d+)$/mu.exec(manifest)?.[1])
   const signature = field(SIGNATURE_FIELD)
-  if (version === undefined || sha512 === undefined || signature === undefined || !Number.isSafeInteger(size)) {
+  const channel = field('channel')
+  if (version === undefined || signature === undefined) {
     throw new Error(`${manifestPath} is missing a required field`)
   }
+  // The channel is part of the signed payload, so it must be the one this check
+  // selected — a `stable.yml` signed as nightly must not pass as stable.
+  if (channel !== options.channel) throw new Error(`the manifest's channel is ${String(channel)}, not ${options.channel}`)
+
+  // The entry electron-updater actually downloads is `files[]`, not the legacy
+  // top-level `path`. Parse them and require exactly one EXE that the duplicate
+  // fields agree with; the regexes above never looked at the URL itself.
+  const files = parseFileEntries(manifest)
+  if (files.length !== 1) throw new Error(`the manifest must name exactly one file, found ${String(files.length)}`)
+  const entry = files[0]
+  if (!entry.url.toLowerCase().endsWith('.exe')) throw new Error('the manifest file is not an EXE')
+  const size = Number(entry.size)
+  const sha512 = entry.sha512
+  if (!Number.isSafeInteger(size) || size <= 0 || sha512 === undefined) {
+    throw new Error(`${manifestPath} is missing a required field`)
+  }
+  // The downloaded name is what gets signed, so it must be the file on disk.
+  const file = basename(options.exe)
+  const entryName = decodeURIComponent(entry.url)
+  if (entryName !== file) throw new Error('the manifest files entry names a different file')
+  if (field('path') !== undefined && field('path') !== entry.url) {
+    throw new Error('the manifest path disagrees with its files entry')
+  }
+  if (field('sha512') !== undefined && field('sha512') !== sha512) {
+    throw new Error('the manifest top-level sha512 disagrees with its files entry')
+  }
+  const topSize = field('size')
+  if (topSize !== undefined && Number(topSize) !== size) {
+    throw new Error('the manifest top-level size disagrees with its files entry')
+  }
+
   const digest = await digestFile(options.exe)
   if (digest.size !== size) throw new Error(`size mismatch: manifest ${size}, file ${digest.size}`)
   if (digest.sha512 !== sha512) throw new Error('sha512 mismatch: the file is not the one that was signed')
-  // `file=` was signed too, so a renamed artefact must not verify.
-  const file = basename(options.exe)
-  if (field('path') !== file) throw new Error('the manifest names a different file')
-  const payload = Buffer.from(updatePayload({ channel: options.channel, version, file, size, sha512 }), 'utf8')
+  const payload = Buffer.from(updatePayload({ channel, version, file, size, sha512 }), 'utf8')
   const publicKey = createPublicKey({ key: Buffer.from(publicKeyBase64(options.publicKey), 'base64'), format: 'der', type: 'spki' })
   if (publicKey.asymmetricKeyType !== 'ed25519') throw new Error('the public key is not Ed25519')
   if (!verify(null, payload, publicKey, Buffer.from(signature, 'base64'))) {

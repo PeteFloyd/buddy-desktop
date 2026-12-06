@@ -98,3 +98,21 @@ export function readInternalUpdateSetup(
 function defaultReadYaml(path: string): unknown {
   return parseYaml(readFileSync(path, 'utf8'))
 }
+
+/**
+ * Read the build's own gateway origin from its packaged manifest.
+ *
+ * This is deliberately independent of the process environment: an operator's
+ * `BUDDY_AUTH_ORIGIN` decides whether the Host needs this default, and must
+ * never make a packaged value look absent to the update check.
+ * @param manifest - parsed `app.asar/package.json`.
+ * @returns the trimmed origin, or undefined when the build carries none.
+ */
+export function packagedAuthOriginOf(manifest: unknown): string | undefined {
+  if (manifest === null || typeof manifest !== 'object') return undefined
+  if (!('dshBuddyAuthOrigin' in manifest)) return undefined
+  const value = (manifest as { dshBuddyAuthOrigin?: unknown }).dshBuddyAuthOrigin
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed === '' ? undefined : trimmed
+}

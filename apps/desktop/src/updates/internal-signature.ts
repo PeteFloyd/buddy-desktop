@@ -252,6 +252,20 @@ export function parseInternalUpdateTarget(
   if (!Number.isSafeInteger(size) || size <= 0) return { problem: 'installer size is not a positive integer' }
   const sha512 = typeof file.sha512 === 'string' ? file.sha512 : ''
   if (!isCanonicalBase64(sha512, 64)) return { problem: 'installer sha512 is not canonical base64' }
+  // The feed repeats these at the top level for older clients. When the
+  // duplicate is present it must describe the same artifact; a feed edited to
+  // carry two different digests is refused rather than resolved by preference.
+  if (record.sha512 !== undefined) {
+    if (typeof record.sha512 !== 'string' || record.sha512 !== sha512) {
+      return { problem: 'feed top-level sha512 disagrees with files' }
+    }
+  }
+  if (record.size !== undefined) {
+    const topSize = Number(record.size)
+    if (!Number.isSafeInteger(topSize) || topSize !== size) {
+      return { problem: 'feed top-level size disagrees with files' }
+    }
+  }
   const rawSignature = record[INTERNAL_UPDATE_SIGNATURE_FIELD]
   const signatureBase64 = typeof rawSignature === 'string' ? rawSignature : ''
   if (!isCanonicalBase64(signatureBase64, ED25519_SIGNATURE_LENGTH)) return { problem: 'feed carries no usable signature' }

@@ -64,14 +64,24 @@ function fixture(gateValue: InternalUpdateGate | undefined, cachedPath: string |
     events.emit('update-downloaded', { version: VERSION })
     return []
   })
+  // A real discard clears the library's own target, exactly as
+  // `discardDesktopUpdate` does; a no-op spy would let a broken retry pass.
+  const library: { updateInfoAndProvider: { info: { version: string } } | null; downloadedUpdateHelper: unknown } = {
+    updateInfoAndProvider: { info: { version: VERSION } },
+    downloadedUpdateHelper: { _file: cachedPath },
+  }
+  const discard = vi.fn(async () => {
+    library.updateInfoAndProvider = null
+    library.downloadedUpdateHelper = null
+  })
   const quitAndInstallSpy = vi.fn()
   const updater = Object.assign(events, {
     checkForUpdates,
     downloadUpdate,
     quitAndInstall: quitAndInstallSpy,
     downloadedUpdateHelper: cachedPath === NO_CACHE ? null : { _file: cachedPath, _packageFile: null },
+    updateInfoAndProvider: library.updateInfoAndProvider,
   }) as unknown as AppUpdater
-  const discard = vi.fn(async () => {})
   const states: DesktopUpdateState[] = []
   const coordinator = new DesktopUpdateCoordinator(
     (state) => { states.push(state); return state },
@@ -220,5 +230,72 @@ describe('the real NsisUpdater default seam', () => {
     expect(await verifySignature.call(receiver, '/tmp/cache/a.exe')).toBeNull()
     expect(seenNames).toEqual(['Shanqiao-Ed25519'])
     expect(g.verifyCalls).toBe(1)
+  })
+})
+
+describe('an invalid internal configuration cannot be cleared by a channel switch (F1)', () => {
+  it('refuses switching, download and install until a real gate exists', async () => {
+    const f = fixture(undefined)
+    f.coordinator.suspendInternalConfiguration('internal update build has no app-update.yml')
+
+    // The channel selection that used to clear a suspension must refuse here.
+    await expect(f.coordinator.switchChannel('stable', async () => {})).rejects.toThrow(/configuration is invalid/u)
+    expect(await f.coordinator.download(VERSION)).toEqual(f.coordinator.state)
+    await expect(f.coordinator.install(VERSION)).rejects.toThrow(/configuration is invalid/u)
+    expect(f.downloadUpdate).not.toHaveBeenCalled()
+    expect(f.quitAndInstallSpy).not.toHaveBeenCalled()
+    // It stays suspended across a later check too.
+    expect((await f.coordinator.check()).phase).toBe('error')
+    expect(f.checkForUpdates).not.toHaveBeenCalled()
+  })
+
+  it('still lets a real cleanup suspension be cleared by a switch', async () => {
+    const f = fixture(undefined)
+    f.coordinator.suspendConfiguration('could not retire the previous update', 'cleanup')
+    await expect(f.coordinator.switchChannel('stable', async () => {})).resolves.toBe('applied')
+    expect(f.checkForUpdates).toHaveBeenCalled()
+  })
+})
+
+describe('a channel switch during the disk check (F3)', () => {
+  it('does not publish the old ready when verify finishes after the generation moved', async () => {
+    const g = gate()
+    const f = fixture(g.value)
+    await f.coordinator.check()
+
+    // Hold the verification open, start the download, then switch channel while
+    // the bytes are still being checked.
+    const held = Promise.withResolvers<undefined>()
+    g.verify.mockImplementationOnce(async () => { await held.promise; return { ok: true as const } })
+    const downloading = f.coordinator.download(VERSION)
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+    const switching = f.coordinator.switchChannel('stable', async () => {})
+    await Promise.resolve()
+
+    // The old check completes successfully, but the generation has advanced.
+    held.resolve(undefined)
+    await downloading
+    expect(f.states.some(state => state.phase === 'ready' && state.version === VERSION)).toBe(false)
+    await switching.catch(() => undefined)
+  })
+})
+
+describe('a verification refusal stays retryable (F4)', () => {
+  it('drops the target so the next attempt re-checks instead of reusing it', async () => {
+    const g = gate({ verifyFails: true })
+    const f = fixture(g.value)
+    await f.coordinator.check()
+    const failed = await f.coordinator.download(VERSION)
+    expect(failed).toMatchObject({ phase: 'error', failedOperation: 'download' })
+    // The state no longer advertises a downloadable version.
+    expect(failed.phase === 'error' ? failed.version : undefined).toBeUndefined()
+
+    // A silent check is allowed again because the target was dropped, and it
+    // binds a fresh target for the retry.
+    g.verify.mockImplementation(async () => ({ ok: true as const }))
+    await f.coordinator.check()
+    expect(f.checkForUpdates).toHaveBeenCalledTimes(2)
+    const retried = await f.coordinator.download(VERSION)
+    expect(retried).toEqual({ phase: 'ready', version: VERSION })
   })
 })

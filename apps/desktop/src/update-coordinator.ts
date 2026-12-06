@@ -30,6 +30,12 @@ export class DesktopUpdateCoordinator {
   private switchTail: Promise<void> = Promise.resolve()
   private cancellation: UpdateCheckResult['cancellationToken']
   private configurationError: 'startup' | 'cleanup' | undefined
+  /**
+   * Set when the build's internal signing setup could not be assembled. Unlike
+   * `configurationError`, no channel selection may clear it: only a fixed
+   * package can, which means the next launch.
+   */
+  private internalConfigurationInvalid = false
   private checkOperation: Promise<DesktopUpdateState> | undefined
   private downloadOperation: Promise<DesktopUpdateState> | undefined
   private installOperation: Promise<DesktopUpdateState> | undefined
@@ -132,6 +138,20 @@ export class DesktopUpdateCoordinator {
   /** Selected runtime channel, including while a new feed is being checked. */
   get selectedChannel(): DesktopUpdateChannel { return this.channel }
 
+  /**
+   * Record that the build's internal signing configuration is unusable.
+   *
+   * This is deliberately separate from {@link suspendConfiguration}: a channel
+   * choice may legitimately clear a cleanup failure, but it can never make an
+   * invalid Ed25519 setup valid, so neither a switch nor a retry may resume
+   * updates while this holds.
+   * @param detail - safe diagnostic naming the problem, never document contents.
+   */
+  suspendInternalConfiguration(detail: string): void {
+    this.internalConfigurationInvalid = true
+    this.setState({ phase: 'error', failedOperation: 'configuration', message: detail })
+  }
+
   /** Revision captured by confirmations so channel changes invalidate old user actions. */
   get revision(): number { return this.generation }
 
@@ -158,6 +178,12 @@ export class DesktopUpdateCoordinator {
     this.assertLive()
     if (this.installOperation !== undefined || this.current.phase === 'installing' || this.release.kind === 'handed-off') {
       return Promise.reject(new Error('desktop update: installation is in progress'))
+    }
+    // A build whose internal signing configuration is unusable stays
+    // unusable whichever channel is chosen: the fix is the packaged file, not a
+    // setting. Refusing here also keeps every download and install gated.
+    if (this.internalConfigurationInvalid) {
+      return Promise.reject(new Error('desktop update: the internal update configuration is invalid'))
     }
     this.switching++
     const operation = this.switchTail.then(async () => {
@@ -193,9 +219,15 @@ export class DesktopUpdateCoordinator {
    */
   async check(manual = false): Promise<DesktopUpdateState> {
     this.assertLive()
+    // Nothing may replace the suspended state while the internal setup is broken.
+    if (this.internalConfigurationInvalid) return this.current
     if (this.configurationError !== undefined || this.switching > 0
       || this.downloadOperation !== undefined || this.installOperation !== undefined || this.downloaded) return this.current
-    if (!manual && this.current.phase === 'error' && this.current.failedOperation === 'download') return this.current
+    // A silent automatic retry does not repeat a failed download, but it must
+    // still re-check when that failure dropped the target: there is nothing
+    // left to download, so the only recovery is a new check.
+    if (!manual && this.current.phase === 'error' && this.current.failedOperation === 'download'
+      && this.internalTarget !== undefined) return this.current
     this.checkOperation ??= Promise.resolve().then(() => this.doCheck())
       .finally(() => { this.checkOperation = undefined })
     const result = await this.checkOperation
@@ -210,6 +242,7 @@ export class DesktopUpdateCoordinator {
    */
   async download(version: string, revision = this.generation): Promise<DesktopUpdateState> {
     this.assertLive()
+    if (this.internalConfigurationInvalid) return this.current
     if (revision !== this.generation || this.configurationError !== undefined || this.switching > 0) return this.current
     if (this.downloaded || this.installOperation !== undefined) return this.current
     const generation = this.generation
@@ -229,11 +262,21 @@ export class DesktopUpdateCoordinator {
         // calling `verifyUpdateCodeSignature`, so readiness is gated here on the
         // bytes actually on disk, not on the feed or on the library's own check.
         await this.assertInternalArtifact('download')
+        // The disk check can take a while for a large installer. If the user
+        // switched channel while it ran, this generation is stale and publishing
+        // ready now would show them a build from the channel they just left.
+        if (generation !== this.generation || this.disposed) return this.current
         this.downloadResult?.(true)
         return this.setState({ phase: 'ready', version })
       } catch (error) {
         if (generation !== this.generation || this.disposed) return this.current
-        this.release = { kind: 'checked', version }
+        // A refusal here may have dropped the library's target, which clears
+        // `updateInfoAndProvider`; offering a version the library can no longer
+        // download would make the retry fail forever. Only a target the library
+        // still holds stays retryable.
+        this.release = this.internalTarget === undefined && this.internalVerifier !== undefined
+          ? { kind: 'none' }
+          : { kind: 'checked', version }
         this.downloadResult?.(false, error instanceof DesktopUpdatePreparationError ? error.kind : 'download_failed')
         return this.setState(this.failure(error, 'download'))
       }
@@ -250,6 +293,7 @@ export class DesktopUpdateCoordinator {
   async install(version: string, revision = this.generation): Promise<DesktopUpdateState> {
     this.assertLive()
     if (revision !== this.generation) return this.current
+    if (this.internalConfigurationInvalid) throw new Error('desktop update: the internal update configuration is invalid')
     if (this.configurationError !== undefined || this.switching > 0) throw new Error('desktop update: channel selection is not ready')
     if (!this.downloaded || this.downloadOperation !== undefined || version !== this.candidate) throw new Error('desktop update: confirmed target is not ready')
     this.installOperation ??= Promise.resolve().then(async () => {
@@ -258,6 +302,9 @@ export class DesktopUpdateCoordinator {
         // A second gate: the cache directory is on disk between the download and
         // this confirmation, so the bytes are re-checked before they are run.
         await this.assertInternalArtifact('install')
+        // Same rule after the install-time check: a switch during the await
+        // invalidates this operation before anything is handed to the installer.
+        if (revision !== this.generation || this.disposed) return this.current
         this.assertLive()
         if (!await this.beforeRestart()) return this.setState({ phase: 'ready', version })
         this.assertLive()

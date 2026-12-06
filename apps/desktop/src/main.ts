@@ -45,7 +45,7 @@ import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLoc
 import type { DesktopMessages } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
 import { desktopUpdateChannel } from './update-channel.ts'
-import { readInternalUpdateSetup } from './updates/internal-update-setup.ts'
+import { packagedAuthOriginOf, readInternalUpdateSetup } from './updates/internal-update-setup.ts'
 import { DesktopUpdateCoordinator } from './update-coordinator.ts'
 import { prepareDesktopUpdateWindow } from './update-window.ts'
 import { DesktopCommandManager } from './command-management.ts'
@@ -712,20 +712,23 @@ async function main(): Promise<void> {
   }
 
   const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
-  if (app.isPackaged && process.env.BUDDY_AUTH_ORIGIN === undefined
-    && typeof manifest === 'object' && manifest !== null && 'dshBuddyAuthOrigin' in manifest
-    && typeof manifest.dshBuddyAuthOrigin === 'string' && manifest.dshBuddyAuthOrigin.trim() !== '') {
+  // The build's own gateway origin, read *independently* of the process
+  // environment: an operator-supplied `BUDDY_AUTH_ORIGIN` only decides whether
+  // the Host needs this default, and must never make the packaged value look
+  // absent to the update check below.
+  const manifestOrigin = packagedAuthOriginOf(manifest)
+  if (app.isPackaged && process.env.BUDDY_AUTH_ORIGIN === undefined && manifestOrigin !== undefined) {
     // Unsigned builds carry the deployment's gateway default in application metadata.
     // The account service validates the origin before using it.
-    packagedBuddyAuthOrigin = manifest.dshBuddyAuthOrigin
-    process.env.BUDDY_AUTH_ORIGIN = packagedBuddyAuthOrigin
+    packagedBuddyAuthOrigin = manifestOrigin
+    process.env.BUDDY_AUTH_ORIGIN = manifestOrigin
   }
   const packagedChannel = desktopUpdateChannel(manifest)
   // The internal channel's signing setup. A build that carries the public key
   // metadata promises the whole chain is signed; if the key, the feed config or
   // the origin does not hold together, updates are suspended rather than falling
   // back to the library's publisher-name check.
-  const internalUpdate = readInternalUpdateSetup(manifest, packagedBuddyAuthOrigin, app.isPackaged)
+  const internalUpdate = readInternalUpdateSetup(manifest, manifestOrigin, app.isPackaged)
   const channelSettings = new DesktopUpdateSettings(app.getPath('userData'), packagedChannel)
   const initialChannel = await channelSettings.load()
   channelState = { channel: initialChannel.kind === 'ready' ? initialChannel.channel : null,
@@ -797,7 +800,10 @@ async function main(): Promise<void> {
   )
 
   if (initialChannel.kind === 'error') updates.suspendConfiguration(initialChannel.error.path)
-  if (internalUpdate.kind === 'invalid') updates.suspendConfiguration(internalUpdate.detail, 'startup')
+  // An unusable internal signing setup is not a channel problem, so it is recorded
+  // separately: no channel selection may clear it, and every download/install
+  // stays refused until a fixed package supplies a real gate.
+  if (internalUpdate.kind === 'invalid') updates.suspendInternalConfiguration(internalUpdate.detail)
   const publishChannel = (state: DesktopChannelState): DesktopChannelState => {
     channelState = state
     for (const window of BrowserWindow.getAllWindows()) {

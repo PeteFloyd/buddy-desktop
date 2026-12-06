@@ -129,9 +129,13 @@ describe('sign-internal-update', () => {
     const changed = Buffer.from(a.bytes)
     changed[changed.length - 1] ^= 0xff
     writeFileSync(tampered, changed)
-    // Same name, different bytes: the digest must reject it.
+    // A different name is caught by the files entry; the same name with different
+    // bytes is caught by the digest.
     await expect(verifyInstaller({ verifyOnly: true, exe: tampered, out: a.out, channel: 'nightly', publicKey: k.publicBase64 }))
-      .rejects.toThrow(/sha512 mismatch/u)
+      .rejects.toThrow(/different file/u)
+    const sameName = join(a.dir, a.exe.split('/').pop())
+    await expect(verifyInstaller({ verifyOnly: true, exe: sameName, out: a.out, channel: 'nightly', publicKey: k.publicBase64 }))
+      .resolves.toMatchObject({ size: a.bytes.length })
   })
 
   it('--verify-only rejects a manifest signed by another key', async () => {
@@ -217,5 +221,50 @@ describe('signer and runtime agree on the wire', () => {
         server.closeAllConnections()
       })
     }
+  })
+})
+
+describe('--verify-only reads the files entry, not just the legacy path (F6)', () => {
+  /** A manifest written by the signer, then edited in one field. */
+  async function signedManifest(edit: (yaml: string) => string) {
+    const k = keypair()
+    vi.stubEnv('BUDDY_UPDATE_PRIVATE_KEY', k.privatePem)
+    const a = installer()
+    const { signInstaller } = await signer()
+    const result = await signInstaller({ verifyOnly: false, exe: a.exe, out: a.out, channel: 'nightly' })
+    const original = readFileSync(result.manifestPath, 'utf8')
+    writeFileSync(result.manifestPath, edit(original))
+    return { key: k, a, manifest: original }
+  }
+
+  it('rejects a manifest whose files url names a different EXE', async () => {
+    const { key, a } = await signedManifest(yaml =>
+      yaml.replace(/^(\s+- url: ).+$/mu, '$1other-name.exe'))
+    const { verifyInstaller } = await signer()
+    await expect(verifyInstaller({ verifyOnly: true, exe: a.exe, out: a.out, channel: 'nightly', publicKey: key.publicBase64 }))
+      .rejects.toThrow(/different file/u)
+  })
+
+  it('rejects a manifest that names more than one EXE', async () => {
+    const { key, a } = await signedManifest(yaml =>
+      yaml.replace(/^files:$/mu, 'files:\n  - url: second.exe\n    sha512: AAAA\n    size: 1'))
+    const { verifyInstaller } = await signer()
+    await expect(verifyInstaller({ verifyOnly: true, exe: a.exe, out: a.out, channel: 'nightly', publicKey: key.publicBase64 }))
+      .rejects.toThrow(/exactly one file/u)
+  })
+
+  it('rejects a manifest whose top-level duplicate disagrees with files', async () => {
+    const { key, a } = await signedManifest(yaml =>
+      yaml.replace(/^sha512: .+$/mu, `sha512: ${Buffer.alloc(64, 7).toString('base64')}`))
+    const { verifyInstaller } = await signer()
+    await expect(verifyInstaller({ verifyOnly: true, exe: a.exe, out: a.out, channel: 'nightly', publicKey: key.publicBase64 }))
+      .rejects.toThrow(/top-level sha512 disagrees/u)
+  })
+
+  it('rejects a manifest signed for another channel', async () => {
+    const { key, a } = await signedManifest(yaml => yaml.replace(/^channel: nightly$/mu, 'channel: stable'))
+    const { verifyInstaller } = await signer()
+    await expect(verifyInstaller({ verifyOnly: true, exe: a.exe, out: a.out, channel: 'nightly', publicKey: key.publicBase64 }))
+      .rejects.toThrow(/channel is stable/u)
   })
 })
