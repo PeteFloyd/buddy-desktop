@@ -121,7 +121,8 @@ describe('credit capsule', () => {
   it('marks a balance that cannot cover one request as exhausted', () => {
     expect(capsuleFor({ kind: 'ready', credits: snapshot({ remaining: 5 }) }))
       .toEqual({ kind: 'ready', text: '积分 5 / 500', exhausted: true })
-    expect(capsuleFor({ kind: 'ready', credits: snapshot({ remaining: 10 }) }).exhausted).toBe(false)
+    const affordable = capsuleFor({ kind: 'ready', credits: snapshot({ remaining: 10 }) })
+    expect(affordable.kind === 'ready' ? affordable.exhausted : undefined).toBe(false)
   })
 
   it('labels an exempt administrator instead of a number', () => {

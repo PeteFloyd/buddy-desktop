@@ -232,9 +232,9 @@ describe('the real NsisUpdater default seam', () => {
       _verifyUpdateCodeSignature?: unknown
       configOnDisk: { value: Promise<unknown> }
     }
-    receiver.verifyUpdateCodeSignature = async (names, path) => {
+    receiver.verifyUpdateCodeSignature = async (names, _path) => {
       seenNames = names
-      const result = await g.verifyValue(path, TARGET)
+      const result = await g.verifyValue()
       return result.ok ? null : result.reason
     }
     Object.defineProperty(receiver, 'configOnDisk', {
@@ -307,10 +307,16 @@ describe('a verification refusal stays retryable (F4)', () => {
     expect(failed.phase === 'error' ? failed.version : undefined).toBeUndefined()
 
     // The coordinator's own view of the updater lost its target and its cached
-    // path, not merely a parallel object the test happens to hold.
-    expect(f.updater.updateInfoAndProvider).toBeNull()
-    expect(f.updater.downloadedUpdateHelper).toBeNull()
-    await expect(f.updater.downloadUpdate()).rejects.toThrow(/check update first/u)
+    // path, not merely a parallel object the test happens to hold. Both fields
+    // are `protected` on AppUpdater, so they are read through a structural view.
+    const view = f.updater as unknown as {
+      updateInfoAndProvider: unknown
+      downloadedUpdateHelper: unknown
+      downloadUpdate: (version?: string, token?: unknown) => Promise<unknown>
+    }
+    expect(view.updateInfoAndProvider).toBeNull()
+    expect(view.downloadedUpdateHelper).toBeNull()
+    await expect(view.downloadUpdate()).rejects.toThrow(/check update first/u)
 
     // A silent check is allowed again because the target was dropped, and the
     // download republishes the helper path it wrote before the disk check runs.
@@ -319,6 +325,6 @@ describe('a verification refusal stays retryable (F4)', () => {
     expect(f.checkForUpdates).toHaveBeenCalledTimes(2)
     const retried = await f.coordinator.download(VERSION)
     expect(retried).toEqual({ phase: 'ready', version: VERSION })
-    expect(f.updater.downloadedUpdateHelper).toMatchObject({ _file: '/tmp/cache/a.exe' })
+    expect(view.downloadedUpdateHelper).toMatchObject({ _file: '/tmp/cache/a.exe' })
   })
 })

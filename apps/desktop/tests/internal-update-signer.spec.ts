@@ -90,7 +90,7 @@ describe('sign-internal-update', () => {
 
     const parsed = parseInternalUpdateTarget({
       version: signed.version,
-      files: [{ url: `http://10.43.5.1:8788/updates/${encodeURIComponent(a.exe.split('/').pop())}`, size: signed.size, sha512: signed.sha512 }],
+      files: [{ url: `http://10.43.5.1:8788/updates/${encodeURIComponent(a.exe.split('/').pop()!)}`, size: signed.size, sha512: signed.sha512 }],
       [INTERNAL_UPDATE_SIGNATURE_FIELD]: signed.signature,
     }, 'nightly', 'http://10.43.5.1:8788')
     expect('target' in parsed).toBe(true)
@@ -127,13 +127,14 @@ describe('sign-internal-update', () => {
 
     const tampered = join(a.dir, 'tampered.exe')
     const changed = Buffer.from(a.bytes)
-    changed[changed.length - 1] ^= 0xff
+    const last = changed.length - 1
+    changed[last] = changed[last]! ^ 0xff
     writeFileSync(tampered, changed)
     // A different name is caught by the files entry; the same name with different
     // bytes is caught by the digest.
     await expect(verifyInstaller({ verifyOnly: true, exe: tampered, out: a.out, channel: 'nightly', publicKey: k.publicBase64 }))
       .rejects.toThrow(/different file/u)
-    const sameName = join(a.dir, a.exe.split('/').pop())
+    const sameName = join(a.dir, a.exe.split('/').pop()!)
     await expect(verifyInstaller({ verifyOnly: true, exe: sameName, out: a.out, channel: 'nightly', publicKey: k.publicBase64 }))
       .resolves.toMatchObject({ size: a.bytes.length })
   })
@@ -177,7 +178,7 @@ describe('signer and runtime agree on the wire', () => {
     // A feed shaped like the auth-server's `/updates/` directory.
     const dir = mkdtempSync(join(tmpdir(), 'internal-feed-'))
     dirs.push(dir)
-    const name = a.exe.split('/').pop()
+    const name = a.exe.split('/').pop()!
     writeFileSync(join(dir, name), a.bytes)
     writeFileSync(join(dir, 'nightly.yml'), manifest)
     const server = createServer((req, res) => {

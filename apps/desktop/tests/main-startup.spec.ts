@@ -1114,7 +1114,7 @@ describe('desktop main startup', () => {
   it.each([
     ['download', 'a verification refusal dropped the download target'],
     ['install', 'a pre-install refusal dropped the install target'],
-  ] as const)('re-checks and retries from the user entry after %s leaves no version', async (failedOperation) => {
+  ] as const)('re-checks and retries from the user entry after %s leaves no version', async (failedOperation, _title) => {
     await readyForUpdate()
     await vi.advanceTimersByTimeAsync(0)
     // The disk check refused after the target was cleared: an error state that

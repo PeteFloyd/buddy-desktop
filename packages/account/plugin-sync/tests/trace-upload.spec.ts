@@ -284,7 +284,7 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
         }
         await new Promise<void>((resolve) => {
           wake = resolve
-          signal.addEventListener('abort', resolve, { once: true })
+          signal.addEventListener('abort', () => { resolve() }, { once: true })
         })
       }
     },

@@ -321,7 +321,7 @@ describe('top-level duplicates must agree with files (F7)', () => {
   }
 
   it('accepts a feed whose duplicate fields match', () => {
-    const parsed = parseInternalUpdateTarget({ ...base, sha512: base.files[0].sha512, size: 10 }, 'nightly', ORIGIN)
+    const parsed = parseInternalUpdateTarget({ ...base, sha512: base.files[0]!.sha512, size: 10 }, 'nightly', ORIGIN)
     expect('target' in parsed).toBe(true)
   })
 

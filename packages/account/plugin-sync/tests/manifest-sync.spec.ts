@@ -299,7 +299,7 @@ async function bench(
       hold = new Set([...hold, id])
       return () => {
         hold = new Set([...hold].filter(entry => entry !== id))
-        resolve()
+        resolve(undefined)
       }
     },
   }
@@ -447,7 +447,7 @@ async function bench(
   let installGate: {
     readonly promise: Promise<undefined>
     readonly release: () => void
-    readonly until?: number
+    readonly until: number | undefined
   } | undefined
   let installCount = 0
   ctx.provide('pluginManager', {
@@ -547,7 +547,6 @@ async function bench(
     writes,
     reads,
     installEvents,
-    pendingHolds: () => [...downloadGates.keys()],
     reportRemoval: (application) => { removalApplication = application },
     reportInstall: (application) => { installApplication = application },
     /** Script the next credit answers, oldest read first. */
@@ -721,7 +720,8 @@ describe('plugin-sync durable ownership', () => {
 
     expect(second.gateway.removals).toEqual(['@acme/demo'])
     expect(second.installed.has('@acme/demo')).toBe(false)
-    expect(second.installed.get('user-choice')).toBe('2.0.0', 'a user-installed bundle is never touched')
+    // A user-installed bundle is never touched.
+    expect(second.installed.get('user-choice')).toBe('2.0.0')
     expect((await second.snapshot()).managedPlugins).toEqual([])
     await second.close()
   })

@@ -216,7 +216,7 @@ describe('buddy model route', () => {
       notifyCreditsMayHaveChanged: () => { notified.push(notified.length) },
     }))
     await f.account.signIn('demo', 'secret')
-    const turn = { ...options(), sessionId: 'sess-1' as GenerateOptions<string>['sessionId'] }
+    const turn = { ...options(), sessionId: 'sess-1' as NonNullable<GenerateOptions<string>['sessionId']> }
 
     // Two steps and one retry of the same turn share the id the tracker reports.
     await collect(f.adapter.stream(turn))
@@ -232,7 +232,7 @@ describe('buddy model route', () => {
 
     // A second session running in parallel keeps its own turn.
     current = 'sess-2:1'
-    await collect(f.adapter.stream({ ...turn, sessionId: 'sess-2' as GenerateOptions<string>['sessionId'] }))
+    await collect(f.adapter.stream({ ...turn, sessionId: 'sess-2' as NonNullable<GenerateOptions<string>['sessionId']> }))
     expect(script.chatHeaders.at(-1)?.['x-buddy-turn-id']).toBe('sess-2:1')
 
     // Between turns the tracker resolves nothing, so no id is sent rather than
