@@ -20,6 +20,11 @@ on:
         type: string
         default: ''
         required: false
+      buddy_update_public_key:
+        description: 'Optional 44-byte Ed25519 SPKI (base64) to build the internal signed-update channel. Public, not a secret.'
+        type: string
+        default: ''
+        required: false
 
 permissions:
   contents: read
@@ -82,6 +87,7 @@ jobs:
         env:
           DSH_DESKTOP_UNSIGNED: '1'
           BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
+          BUDDY_UPDATE_PUBLIC_KEY: ${{ inputs.buddy_update_public_key }}
           BUILD_VERSION: ${{ inputs.build_version }}
         run: |
           $versionArgs = @()
@@ -103,6 +109,7 @@ jobs:
           BUDDY_NSIS_ARCHIVE: ${{ runner.temp }}/nsis-3.0.4.1.7z
           DSH_DESKTOP_UNSIGNED: '1'
           BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
+          BUDDY_UPDATE_PUBLIC_KEY: ${{ inputs.buddy_update_public_key }}
           BUILD_VERSION: ${{ inputs.build_version }}
         run: |
           $versionArgs = @()

@@ -11,6 +11,11 @@ import { DesktopUpdatePreparationError, downloadFailureDetails } from './update-
 import type { DesktopUpdateChannel } from './update-channel.ts'
 import { selectUpdateChannel } from './updates/electron-updater/channel.ts'
 import { discardDesktopUpdate } from './updates/electron-updater/discard.ts'
+import { downloadedUpdatePath, type ParsedInternalUpdateTarget } from './updates/internal-signature.ts'
+import {
+  INTERNAL_UPDATE_PUBLISHER_NAME,
+  type InternalUpdateVerificationTarget,
+} from './updates/internal-update-contracts.ts'
 
 const { autoUpdater } = electronUpdater
 
@@ -28,6 +33,13 @@ export class DesktopUpdateCoordinator {
   private checkOperation: Promise<DesktopUpdateState> | undefined
   private downloadOperation: Promise<DesktopUpdateState> | undefined
   private installOperation: Promise<DesktopUpdateState> | undefined
+  /**
+   * The signed target of the update being downloaded, bound to the generation
+   * that started the check. Every later stage re-verifies the bytes on disk
+   * against it, so a cache hit that never reached the library's own callback is
+   * still authenticated.
+   */
+  private internalTarget: { readonly generation: number; readonly target: InternalUpdateVerificationTarget } | undefined
 
   private readonly onProgress = (progress: ProgressInfo): void => {
     if (this.downloadGeneration !== this.generation || this.downloadOperation === undefined || this.downloaded) return
@@ -66,6 +78,12 @@ export class DesktopUpdateCoordinator {
     private readonly downloadResult?: (success: boolean, reason?: string) => void,
     private channel: DesktopUpdateChannel = 'nightly',
     private readonly discard: (updater: AppUpdater) => Promise<void> = discardDesktopUpdate,
+    /**
+     * Extra gate for internal (unsigned-installer) builds. When present, every
+     * path that could publish `ready` or install must re-verify the bytes on
+     * disk against the signed target. Absent for the public chain.
+     */
+    private readonly internalVerifier?: InternalUpdateGate,
   ) {
     if (updater === autoUpdater) {
       // electron-updater omits this internal transport property from its public declarations.
@@ -75,6 +93,27 @@ export class DesktopUpdateCoordinator {
         Number(process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS ?? 60_000),
         (authInfo, callback) => { updater.emit('login', authInfo, callback) },
       )
+    }
+    if (internalVerifier !== undefined) {
+      // The pinned `NsisUpdater` verifies the downloaded EXE with Windows
+      // Authenticode by default, using `publisherName` from `app-update.yml`. An
+      // internal installer has no certificate, so that check would reject every
+      // genuine update before this coordinator ever sees it. The seam it exposes
+      // is replaced with the Ed25519 check, bound to the target the current check
+      // produced — and it refuses outright when no target is bound yet.
+      const signatureSeam = this.updater as AppUpdater & {
+        verifyUpdateCodeSignature?: (publisherNames: string[], path: string) => Promise<string | null>
+      }
+      signatureSeam.verifyUpdateCodeSignature = async (publisherNames, path) => {
+        // The publisher marker must be the one this design writes.
+        if (publisherNames.length !== 1 || publisherNames[0] !== INTERNAL_UPDATE_PUBLISHER_NAME) {
+          return `unexpected publisher name ${JSON.stringify(publisherNames)}`
+        }
+        const bound = this.internalTarget
+        if (bound === undefined || bound.generation !== this.generation) return 'no signed target for this update'
+        const result = await internalVerifier.verify(path, bound.target)
+        return result.ok ? null : result.reason
+      }
     }
     this.updater.autoDownload = false
     this.updater.autoInstallOnAppQuit = false
@@ -186,6 +225,10 @@ export class DesktopUpdateCoordinator {
         await this.updater.downloadUpdate(this.cancellation)
         if (generation !== this.generation || this.disposed) return this.current
         if (!this.downloaded) throw new Error('desktop update: platform preparation did not report readiness')
+        // The library emits `update-downloaded` from a cache hit without ever
+        // calling `verifyUpdateCodeSignature`, so readiness is gated here on the
+        // bytes actually on disk, not on the feed or on the library's own check.
+        await this.assertInternalArtifact('download')
         this.downloadResult?.(true)
         return this.setState({ phase: 'ready', version })
       } catch (error) {
@@ -212,6 +255,10 @@ export class DesktopUpdateCoordinator {
     this.installOperation ??= Promise.resolve().then(async () => {
       this.setState({ phase: 'installing', version })
       try {
+        // A second gate: the cache directory is on disk between the download and
+        // this confirmation, so the bytes are re-checked before they are run.
+        await this.assertInternalArtifact('install')
+        this.assertLive()
         if (!await this.beforeRestart()) return this.setState({ phase: 'ready', version })
         this.assertLive()
         this.release = { kind: 'handed-off', version }
@@ -233,6 +280,40 @@ export class DesktopUpdateCoordinator {
     // Pending updater promises can still emit EventEmitter errors during shutdown.
     void Promise.allSettled([this.checkOperation, this.downloadOperation, this.installOperation, this.switchTail])
       .then(() => { this.updater.off('error', this.onError) })
+  }
+
+  /**
+   * Re-verify the downloaded artifact while it is still the live target.
+   *
+   * Any failure discards the target and its cached bytes, so the next check
+   * starts clean instead of retrying a file that cannot pass.
+   * @param stage - which gate rejected it, for the failure state.
+   */
+  private async assertInternalArtifact(stage: 'download' | 'install'): Promise<void> {
+    const gate = this.internalVerifier
+    if (gate === undefined) return
+    const bound = this.internalTarget
+    if (bound === undefined || bound.generation !== this.generation) {
+      await this.dropInternalTarget()
+      throw new Error('desktop update: no signed target for this update')
+    }
+    const path = downloadedUpdatePath(this.updater)
+    if (path === undefined) {
+      await this.dropInternalTarget()
+      throw new Error(`desktop update: the downloaded artifact is not on disk (${stage})`)
+    }
+    const result = await gate.verify(path, bound.target)
+    if (!result.ok) {
+      await this.dropInternalTarget()
+      throw new Error(`desktop update: ${result.reason}`)
+    }
+  }
+
+  /** Retire the library's target and the bytes it cached. */
+  private async dropInternalTarget(): Promise<void> {
+    this.release = { kind: 'none' }
+    this.internalTarget = undefined
+    try { await this.discard(this.updater) } catch { /* the failure above is what the user sees */ }
   }
 
   private get candidate(): string | undefined { return this.release.kind === 'none' ? undefined : this.release.version }
@@ -276,12 +357,48 @@ export class DesktopUpdateCoordinator {
       this.cancellation = result.cancellationToken
       const version = result.updateInfo.version
       if (valid(version) === null) throw new Error('desktop update: feed version is invalid')
-      this.release = result.isUpdateAvailable && gt(version, this.currentVersion())
-        ? { kind: 'checked', version } : { kind: 'none' }
+      const available = result.isUpdateAvailable && gt(version, this.currentVersion())
+      this.release = available ? { kind: 'checked', version } : { kind: 'none' }
+      this.internalTarget = undefined
+      if (available && this.internalVerifier !== undefined) {
+        // The feed itself must be one signed artifact, and the signed facts
+        // become the immutable target for every later stage.
+        const parsed = this.internalVerifier.readTarget(result.updateInfo, this.channel)
+        if ('problem' in parsed) throw new Error(`desktop update: ${parsed.problem}`)
+        this.internalTarget = { generation, target: parsed.target }
+      }
       return this.setState(this.candidate === undefined ? { phase: 'idle' } : { phase: 'available', version })
     } catch (error) {
       if (generation !== this.generation || this.disposed) return this.current
       return this.failure(error, 'check')
     }
   }
+}
+
+/**
+ * The internal-channel gate the coordinator consults on every path that could
+ * run the downloaded installer.
+ *
+ * It is injected rather than imported so the public chain keeps its exact
+ * current behaviour and the tests can drive a refusal deterministically.
+ */
+export interface InternalUpdateGate {
+  /**
+   * Read the signed target out of one feed entry for the channel in force.
+   * @param info - the update the library reported.
+   * @param channel - the channel this check selected; the signature must name it.
+   */
+  readTarget: (
+    info: unknown,
+    channel: DesktopUpdateChannel,
+  ) => ParsedInternalUpdateTarget | { readonly problem: string }
+  /**
+   * Verify one file on disk against that target.
+   * @param path - the artifact the library downloaded.
+   * @param target - the signed facts bound at check time.
+   */
+  verify: (
+    path: string,
+    target: InternalUpdateVerificationTarget,
+  ) => Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }>
 }

@@ -45,6 +45,7 @@ import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLoc
 import type { DesktopMessages } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
 import { desktopUpdateChannel } from './update-channel.ts'
+import { readInternalUpdateSetup } from './updates/internal-update-setup.ts'
 import { DesktopUpdateCoordinator } from './update-coordinator.ts'
 import { prepareDesktopUpdateWindow } from './update-window.ts'
 import { DesktopCommandManager } from './command-management.ts'
@@ -720,6 +721,11 @@ async function main(): Promise<void> {
     process.env.BUDDY_AUTH_ORIGIN = packagedBuddyAuthOrigin
   }
   const packagedChannel = desktopUpdateChannel(manifest)
+  // The internal channel's signing setup. A build that carries the public key
+  // metadata promises the whole chain is signed; if the key, the feed config or
+  // the origin does not hold together, updates are suspended rather than falling
+  // back to the library's publisher-name check.
+  const internalUpdate = readInternalUpdateSetup(manifest, packagedBuddyAuthOrigin, app.isPackaged)
   const channelSettings = new DesktopUpdateSettings(app.getPath('userData'), packagedChannel)
   const initialChannel = await channelSettings.load()
   channelState = { channel: initialChannel.kind === 'ready' ? initialChannel.channel : null,
@@ -786,9 +792,12 @@ async function main(): Promise<void> {
     undefined, undefined, undefined,
     (success, reason) => { void track('desktop_upgrade_download_result', { is_success: success, ...reason === undefined ? {} : { error_reason: reason } }) },
     updateChannel,
+    undefined,
+    internalUpdate.kind === 'configured' ? internalUpdate.gate : undefined,
   )
 
   if (initialChannel.kind === 'error') updates.suspendConfiguration(initialChannel.error.path)
+  if (internalUpdate.kind === 'invalid') updates.suspendConfiguration(internalUpdate.detail, 'startup')
   const publishChannel = (state: DesktopChannelState): DesktopChannelState => {
     channelState = state
     for (const window of BrowserWindow.getAllWindows()) {

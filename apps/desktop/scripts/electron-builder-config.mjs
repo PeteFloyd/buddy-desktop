@@ -29,6 +29,11 @@ import { installWindowsDirectoryInstaller } from './windows-directory-installer.
 import { preserveWindowsRuntimeSignature, signWindowsCode } from './windows-runtime-signature.mjs'
 import { prepareWindowsAsarUnpack, verifyWindowsAsarUnpack } from './windows-asar-unpack.mjs'
 import { recordPackagingEvent } from './packaging-run.mjs'
+import {
+  INTERNAL_UPDATE_PUBLIC_KEY_FIELD,
+  resolveInternalUpdateRequest,
+  writeInternalAppUpdateConfig,
+} from './internal-app-update-config.mjs'
 import { PRODUCT_NAME, PRODUCT_PACKAGE_NAME, PRODUCT_SCHEME, desktopArtifactBasename } from './desktop-product-identity.mjs'
 import {
   resolveMacOSAppUpdateFeed,
@@ -102,6 +107,11 @@ export function createElectronBuilderConfig(
     installWindowsNsisBootstrapSigner({ sign: windowsSigner })
   }
   const update = unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
+  // The internal channel is an unsigned Windows build that additionally names an
+  // Ed25519 key: it writes its own `app-update.yml` in `afterPack` and keeps
+  // `publish: null`, so electron-builder's publish manager never writes one.
+  const internal = resolveInternalUpdateRequest(env, { platform: resolvedPlatform })
+  if (internal.kind === 'invalid') throw new Error(`desktop package: ${internal.reason}`)
   if (preparedRuntime !== undefined) buildPaths.dsh = preparedRuntime
   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
   // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
@@ -121,6 +131,7 @@ export function createElectronBuilderConfig(
       dshDesktopAppId: appId,
       dshDesktopUpdateChannel: update?.channel ?? 'nightly',
       ...(buddyAuthOrigin === undefined || buddyAuthOrigin === '' ? {} : { dshBuddyAuthOrigin: buddyAuthOrigin }),
+      ...(internal.kind === 'internal' ? { [INTERNAL_UPDATE_PUBLIC_KEY_FIELD]: internal.publicKey } : {}),
       ...(policy === undefined ? {} : { dshMandatoryUpdatePolicy: policy }),
       ...buildVersion === productVersion ? {} : { version: buildVersion },
       ...packaged === undefined ? {} : { dshBuildCommit: packaged.commit, dshBuildDirty: packaged.dirty },
@@ -218,6 +229,9 @@ export function createElectronBuilderConfig(
       if (resolvedPlatform === 'darwin' && update !== undefined) {
         await writeMacOSAppUpdateConfig(resourcesDir, resolveMacOSAppUpdateFeed(context.packager.config.publish),
           context.packager.appInfo.updaterCacheDirName)
+      }
+      if (internal.kind === 'internal') {
+        await writeInternalAppUpdateConfig(resourcesDir, internal, context.packager.appInfo.updaterCacheDirName)
       }
       // The bundled runtime declares whichever version prepared it: the product version for an ordinary
       // release, and a rewritten one for installed-update qualification.
