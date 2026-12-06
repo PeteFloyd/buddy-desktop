@@ -1111,6 +1111,40 @@ describe('desktop main startup', () => {
     expect(testAuth.login).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['download', 'a verification refusal dropped the download target'],
+    ['install', 'a pre-install refusal dropped the install target'],
+  ] as const)('re-checks and retries from the user entry after %s leaves no version', async (failedOperation) => {
+    await readyForUpdate()
+    await vi.advanceTimersByTimeAsync(0)
+    // The disk check refused after the target was cleared: an error state that
+    // names no version, so there is nothing left to download.
+    harness.updateState = { phase: 'error', failedOperation }
+    // Ignore the automatic startup check; only what the entry does counts.
+    harness.updateCheck.mockClear()
+    harness.updateCheck.mockImplementation(async () => {
+      harness.updateState = { phase: 'available', version: '1.0.1' }
+      return harness.updateState
+    })
+    await invoke(DESKTOP_IPC.updatesOpen, 'app')
+    // The entry itself asked for a new check, bound a fresh target and then
+    // followed the ordinary download confirmation; no manual check in the test.
+    expect(harness.updateCheck).toHaveBeenCalledTimes(1)
+    expect(harness.updateDownload).toHaveBeenCalledWith('1.0.1', 0)
+  })
+
+  it('keeps the plain retry for a network failure that still names a version', async () => {
+    await readyForUpdate()
+    await vi.advanceTimersByTimeAsync(0)
+    harness.updateState = { phase: 'error', failedOperation: 'download', version: '1.0.1' }
+    harness.updateCheck.mockClear()
+    await invoke(DESKTOP_IPC.updatesOpen, 'app')
+    // A version survives the failure, so this is a transient download problem:
+    // retry that version instead of spending another metadata check on it.
+    expect(harness.updateCheck).not.toHaveBeenCalled()
+    expect(harness.updateDownload).toHaveBeenCalledWith('1.0.1', 0)
+  })
+
   it('retains the embedded block and running Host after expired test login is cancelled', async () => {
     configureTestAuthPopup(true)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],

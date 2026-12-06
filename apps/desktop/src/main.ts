@@ -1084,7 +1084,14 @@ async function main(): Promise<void> {
       try {
         let state = updates.state
         const revision = updates.revision
-        if (manual || state.phase === 'idle' || (state.phase === 'error' && state.failedOperation === 'check')) {
+        // A download or install refusal that carries no version was a failed
+        // disk check: the library's target is gone, so the entry must check again
+        // to bind a new one. An ordinary network failure keeps its version and
+        // retries as before.
+        const droppedTarget = state.phase === 'error'
+          && (state.failedOperation === 'download' || state.failedOperation === 'install')
+          && state.version === undefined
+        if (manual || droppedTarget || state.phase === 'idle' || (state.phase === 'error' && state.failedOperation === 'check')) {
           controller = new AbortController()
           ordinaryDialogs.add(controller)
           const parent = currentDialogWindow()

@@ -54,33 +54,43 @@ const NO_CACHE = Symbol('no cached path')
 
 function fixture(gateValue: InternalUpdateGate | undefined, cachedPath: string | typeof NO_CACHE = '/tmp/cache/a.exe') {
   const events = new EventEmitter()
-  const checkForUpdates = vi.fn(async () => ({
-    isUpdateAvailable: true,
-    updateInfo: { version: VERSION, files: [{ url: 'http://10.43.5.1:8788/updates/a.exe', size: 10, sha512: TARGET.expectedSha512 }] },
-  }))
+  // A real `checkForUpdates` installs the resolved target on the library; the
+  // scripted one does the same through the same field, so a discard is
+  // observable exactly as it is in production.
+  const library: { updateInfoAndProvider: unknown; downloadedUpdateHelper: unknown } = {
+    updateInfoAndProvider: { info: { version: VERSION } },
+    downloadedUpdateHelper: cachedPath === NO_CACHE ? null : { _file: cachedPath, _packageFile: null },
+  }
+  const checkForUpdates = vi.fn(async () => {
+    library.updateInfoAndProvider = { info: { version: VERSION } }
+    return {
+      isUpdateAvailable: true,
+      updateInfo: { version: VERSION, files: [{ url: 'http://10.43.5.1:8788/updates/a.exe', size: 10, sha512: TARGET.expectedSha512 }] },
+    }
+  })
   // A cache hit: the library reports the download without ever calling a
   // signature callback, exactly like AppUpdater's own cached branch.
-  const downloadUpdate = vi.fn(async () => {
-    events.emit('update-downloaded', { version: VERSION })
-    return []
-  })
-  // A real discard clears the library's own target, exactly as
-  // `discardDesktopUpdate` does; a no-op spy would let a broken retry pass.
-  const library: { updateInfoAndProvider: { info: { version: string } } | null; downloadedUpdateHelper: unknown } = {
-    updateInfoAndProvider: { info: { version: VERSION } },
-    downloadedUpdateHelper: { _file: cachedPath },
-  }
+  const quitAndInstallSpy = vi.fn()
+  // The library's own fields, on the object the coordinator actually sees. A
+  // real discard clears exactly these, so clearing a sibling copy would leave
+  // the coordinator able to "download" from a target that no longer exists.
   const discard = vi.fn(async () => {
     library.updateInfoAndProvider = null
     library.downloadedUpdateHelper = null
   })
-  const quitAndInstallSpy = vi.fn()
+  // `AppUpdater.downloadUpdate` refuses without a target; the scripted one must
+  // too, or a retry over a discarded target would silently look successful.
+  const downloadUpdate = vi.fn(async () => {
+    if (library.updateInfoAndProvider === null) throw new Error('Please check update first')
+    events.emit('update-downloaded', { version: VERSION })
+    return []
+  })
   const updater = Object.assign(events, {
     checkForUpdates,
     downloadUpdate,
     quitAndInstall: quitAndInstallSpy,
-    downloadedUpdateHelper: cachedPath === NO_CACHE ? null : { _file: cachedPath, _packageFile: null },
-    updateInfoAndProvider: library.updateInfoAndProvider,
+    get downloadedUpdateHelper() { return library.downloadedUpdateHelper },
+    get updateInfoAndProvider() { return library.updateInfoAndProvider },
   }) as unknown as AppUpdater
   const states: DesktopUpdateState[] = []
   const coordinator = new DesktopUpdateCoordinator(
