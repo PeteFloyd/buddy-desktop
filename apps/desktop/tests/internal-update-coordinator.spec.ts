@@ -68,30 +68,36 @@ function fixture(gateValue: InternalUpdateGate | undefined, cachedPath: string |
       updateInfo: { version: VERSION, files: [{ url: 'http://10.43.5.1:8788/updates/a.exe', size: 10, sha512: TARGET.expectedSha512 }] },
     }
   })
-  // A cache hit: the library reports the download without ever calling a
-  // signature callback, exactly like AppUpdater's own cached branch.
   const quitAndInstallSpy = vi.fn()
-  // The library's own fields, on the object the coordinator actually sees. A
-  // real discard clears exactly these, so clearing a sibling copy would leave
-  // the coordinator able to "download" from a target that no longer exists.
+  // `AppUpdater.downloadUpdate` refuses without a target; the scripted one must
+  // too, or a retry over a discarded target would silently look successful —
+  // and it republishes the helper path its download produced, so a retry that
+  // never re-downloaded cannot reach the disk check.
+  const downloadUpdate = vi.fn(async () => {
+    if (library.updateInfoAndProvider === null) throw new Error('Please check update first')
+    if (cachedPath !== NO_CACHE) library.downloadedUpdateHelper = { _file: cachedPath, _packageFile: null }
+    events.emit('update-downloaded', { version: VERSION })
+    return []
+  })
+  // The library's own fields, cleared exactly as `discardDesktopUpdate` clears
+  // them; the coordinator observes them through the accessors defined below.
   const discard = vi.fn(async () => {
     library.updateInfoAndProvider = null
     library.downloadedUpdateHelper = null
-  })
-  // `AppUpdater.downloadUpdate` refuses without a target; the scripted one must
-  // too, or a retry over a discarded target would silently look successful.
-  const downloadUpdate = vi.fn(async () => {
-    if (library.updateInfoAndProvider === null) throw new Error('Please check update first')
-    events.emit('update-downloaded', { version: VERSION })
-    return []
   })
   const updater = Object.assign(events, {
     checkForUpdates,
     downloadUpdate,
     quitAndInstall: quitAndInstallSpy,
-    get downloadedUpdateHelper() { return library.downloadedUpdateHelper },
-    get updateInfoAndProvider() { return library.updateInfoAndProvider },
   }) as unknown as AppUpdater
+  // `Object.assign` copies a source getter's *value*, not its descriptor, which
+  // left the coordinator reading the construction-time snapshot while `discard`
+  // cleared a sibling object. Defining the accessors on the final object makes
+  // both sides share one piece of state.
+  Object.defineProperties(updater, {
+    downloadedUpdateHelper: { get: () => library.downloadedUpdateHelper, configurable: true },
+    updateInfoAndProvider: { get: () => library.updateInfoAndProvider, configurable: true },
+  })
   const states: DesktopUpdateState[] = []
   const coordinator = new DesktopUpdateCoordinator(
     (state) => { states.push(state); return state },
@@ -300,12 +306,19 @@ describe('a verification refusal stays retryable (F4)', () => {
     // The state no longer advertises a downloadable version.
     expect(failed.phase === 'error' ? failed.version : undefined).toBeUndefined()
 
-    // A silent check is allowed again because the target was dropped, and it
-    // binds a fresh target for the retry.
+    // The coordinator's own view of the updater lost its target and its cached
+    // path, not merely a parallel object the test happens to hold.
+    expect(f.updater.updateInfoAndProvider).toBeNull()
+    expect(f.updater.downloadedUpdateHelper).toBeNull()
+    await expect(f.updater.downloadUpdate()).rejects.toThrow(/check update first/u)
+
+    // A silent check is allowed again because the target was dropped, and the
+    // download republishes the helper path it wrote before the disk check runs.
     g.verify.mockImplementation(async () => ({ ok: true as const }))
     await f.coordinator.check()
     expect(f.checkForUpdates).toHaveBeenCalledTimes(2)
     const retried = await f.coordinator.download(VERSION)
     expect(retried).toEqual({ phase: 'ready', version: VERSION })
+    expect(f.updater.downloadedUpdateHelper).toMatchObject({ _file: '/tmp/cache/a.exe' })
   })
 })
