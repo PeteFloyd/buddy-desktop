@@ -67,7 +67,7 @@ if (( ${#TARGETS[@]} == 0 )); then
 fi
 
 echo "[fast-gate] targets: ${TARGETS[*]}"
-node_modules/.bin/vitest run "${TARGETS[@]}"
+node_modules/.bin/vitest run --maxWorkers=4 "${TARGETS[@]}"
 
 ELAPSED=$(( $(date +%s) - START_TS ))
 echo "[fast-gate][deepseek-harness] PASS in ${ELAPSED}s"
