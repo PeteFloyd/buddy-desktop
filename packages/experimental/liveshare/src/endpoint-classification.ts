@@ -125,16 +125,9 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'buddyAccount/signOut': 'owner-only', // owner Buddy session; the served page never reads it
   'buddyAccount/watchState': 'owner-only', // owner Buddy session; the served page never reads it
   'account/watch': 'owner-only', // owner account and sign-in; the served page never reads it
-  // Shanqiao's own personal surfaces: each account's libraries and switches
-  // belong to that employee alone, and a share viewer never reads them.
-  'knowledgeLocal/addDocumentByPath': 'owner-only', // owner's personal libraries
-  'knowledgeLocal/addDocumentUpload': 'owner-only', // owner's personal libraries
-  'knowledgeLocal/createLibrary': 'owner-only', // owner's personal libraries
-  'knowledgeLocal/deleteDocument': 'owner-only', // owner's personal libraries
-  'knowledgeLocal/deleteLibrary': 'owner-only', // owner's personal libraries
-  'knowledgeLocal/getSnapshot': 'owner-only', // owner's personal libraries
-  'skillPlaza/listSkills': 'owner-only', // owner's built-in skill switches
-  'skillPlaza/setSkillEnabled': 'owner-only', // owner's built-in skill switches
+  // Shanqiao's own desktop platform surfaces: one employee's managed plugins and
+  // their credit balance belong to that employee alone, and a share viewer never
+  // reads them.
   'pluginSync/getSnapshot': 'owner-only', // owner's managed plugins and credit balance
   'pluginSync/refresh': 'owner-only', // owner's managed plugins and credit balance
   'account/watchExpiry': 'owner-only', // owner account and sign-in; the served page never reads it

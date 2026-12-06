@@ -47,15 +47,9 @@ it('keeps desktop direct sign-in endpoints unavailable to share viewers', () => 
 })
 
 it('keeps Shanqiao’s personal surfaces owner-only', () => {
-  // An employee's own libraries and built-in skill switches are never a share
-  // viewer's to read, whatever the viewer holds.
+  // The desktop platform surface: one employee's managed plugins and their own
+  // credit balance are never a share viewer's to read or refresh.
   for (const endpoint of [
-    'knowledgeLocal/getSnapshot', 'knowledgeLocal/createLibrary',
-    'knowledgeLocal/deleteLibrary', 'knowledgeLocal/deleteDocument',
-    'knowledgeLocal/addDocumentByPath', 'knowledgeLocal/addDocumentUpload',
-    'skillPlaza/listSkills', 'skillPlaza/setSkillEnabled',
-    // The desktop platform surface: one employee's managed plugins and their
-    // own credit balance are never a share viewer's to read or refresh.
     'pluginSync/getSnapshot', 'pluginSync/refresh',
   ]) {
     expect(VIEWER_ENDPOINT_CLASSES[endpoint as keyof typeof VIEWER_ENDPOINT_CLASSES]).toBe('owner-only')

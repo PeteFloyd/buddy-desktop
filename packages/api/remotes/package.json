@@ -58,7 +58,6 @@
     "@deepseek-ai/dsh-deque": "workspace:*",
     "@deepseek-ai/dsh-knowledge-policy": "workspace:*",
     "@deepseek-ai/dsh-util-values": "workspace:*",
-    "@deepseek-ai/dsh-knowledge-local": "workspace:*",
     "@deepseek-ai/dsh-plugin-sync": "workspace:*"
   },
   "peerDependencies": {
@@ -112,7 +111,6 @@
     "@deepseek-ai/dsh-user-approval": "workspace:*",
     "@deepseek-ai/dsh-user-questions": "workspace:*",
     "@deepseek-ai/dsh-web": "workspace:*",
-    "zod": "4.6.6",
-    "@deepseek-ai/dsh-skill-plaza": "workspace:*"
+    "zod": "4.6.6"
   }
 }

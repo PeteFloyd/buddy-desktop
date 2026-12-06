@@ -203,7 +203,7 @@ function Get-DurableHomeFiles {
     while ($directories.Count -gt 0) {
         foreach ($item in Get-ChildItem -LiteralPath $directories.Pop() -Force) {
             $relative = [IO.Path]::GetRelativePath($env:SHANQIAO_HOME, $item.FullName)
-            if ($relative -match '^(dsh-runtimes|cache)(\\|/|$)|(^|[\\/])node_modules([\\/]|$)|^data[\\/]knowledge-local[\\/](package|models)([\\/]|$)') { continue }
+            if ($relative -match '^(dsh-runtimes|cache)(\\|/|$)|(^|[\\/])node_modules([\\/]|$)') { continue }
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Durable product data must not escape through a link or junction.' }
             if ($item.PSIsContainer) { $directories.Push($item.FullName) }
             else { $item.FullName }
@@ -448,7 +448,7 @@ public static class ValidationKnownFolders {
                     $files.Add($path)
                 }
             }
-            # Include real settings, account state and knowledge index even when UI lists only projects.
+            # Include real settings and account state even when UI lists only projects.
             foreach ($path in Get-DurableHomeFiles) { $files.Add($path) }
             $script:preserveSnapshot = @(Snapshot-Files $files.ToArray())
             Write-Evidence 'preservation-baseline.json' $preserveSnapshot
@@ -516,7 +516,7 @@ public static class ValidationKnownFolders {
         if ($internalInstaller) {
             Invoke-Stage 'single-exe-configuration-removed-with-application-data' {
                 if (Test-Path -LiteralPath $ssoConfig) { throw 'Uninstall left the application-owned SSO configuration behind.' }
-                Write-Evidence 'configuration-after-uninstall.json' @{ scope = 'Application-owned AppData credentials are removed; SHANQIAO_HOME, accounts and knowledge data have separate preservation checks'; configuration_removed = $true }
+                Write-Evidence 'configuration-after-uninstall.json' @{ scope = 'Application-owned AppData credentials are removed; SHANQIAO_HOME and account data have separate preservation checks'; configuration_removed = $true }
             }
         }
         Invoke-Stage 'legacy-isolation-after-uninstall' { Assert-Snapshot 'legacy-after-uninstall' $legacySnapshot }

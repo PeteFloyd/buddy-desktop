@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { mkdir, readFile, writeFile, appendFile, readdir, copyFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile, appendFile, copyFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -39,7 +39,6 @@ const report = {
 let gateway, child, browser, page, launchNumber = 0
 let offline = false
 let sessionA
-let personalLibraryId
 let blankSessionKey
 let sessionB
 let processWatch
@@ -243,9 +242,9 @@ async function openBlankHome() {
 }
 
 /**
- * Leave a full-page main panel (the personal knowledge base, the plaza) and
- * return to the conversation, where the composer and the model menu live.
- * The panel tabs stay mounted, so clicking the session row is what selects chat.
+ * Leave a full-page main panel (a plugin's page) and return to the
+ * conversation, where the composer and the model menu live. The panel tabs stay
+ * mounted, so clicking the session row is what selects chat.
  */
 async function returnToChat() {
   const composer = page.locator('[data-composer-input][contenteditable="true"]')
@@ -288,13 +287,6 @@ async function ask(id, text, steps, timeout = 90_000) {
   return { ...plan, modelSelection }
 }
 const tool = (match, args = {}) => ({ match, args })
-const prepare = () => tool('prepare_personal_documents')
-const query = text => tool('mcp__local-knowledge__query_documents', { query: text })
-function queryContent(plan) {
-  const calls = plan.results.filter(result => result.name === 'mcp__local-knowledge__query_documents')
-  assert.ok(calls.length, 'No real query_documents tool result')
-  return calls.map(result => typeof result.content === 'string' ? result.content : JSON.stringify(result.content)).join('\n')
-}
 async function expandTools() {
   // Only published disclosure buttons are activated, never DOM/state injection.
   for (let n = 0; n < 30; n++) {
@@ -302,77 +294,6 @@ async function expandTools() {
     if (!await closed.count()) return
     await closed.first().click()
   }
-}
-async function localCitation(name, expected) {
-  await expandTools()
-  // The citation view renders ToolDetails directly, without ToolRow's data-tool
-  // wrapper. Select its real visible file control; verify the opened path/body below.
-  const link = page.getByRole('button', { name, exact: true }).first()
-  await link.click()
-  const preview = page.locator('[data-textpreview-path]').last()
-  await preview.waitFor()
-  assert.ok((await preview.innerText()).includes(name), 'Preview path does not match citation')
-  // Each media kind owns its own body: a spreadsheet renders [data-excel-preview],
-  // a PDF its page canvases, everything else the text renderer.
-  if (/\.xlsx$/iu.test(name)) {
-    // The spreadsheet renders through a canvas, so cell text is not in the DOM.
-    // Acceptance is the real workbook surface: a live grid plus its sheet tab.
-    const workbook = page.locator('[data-excel-preview]').last()
-    await workbook.waitFor({ timeout: 120_000 })
-    const grid = workbook.locator('canvas, .fortune-sheet-container, [class*="luckysheet"]').first()
-    await grid.waitFor({ timeout: 120_000 })
-    const tabs = (await workbook.innerText()).trim()
-    assert.ok(tabs.length > 0, 'Excel preview rendered no sheet tab')
-    assert.ok(await workbook.locator('canvas').count() > 0, 'Excel preview rendered no canvas grid')
-    assert.ok(!(await workbook.locator('[role="alert"]').count()), 'Excel preview reported an error state')
-    return { filename: name, previewPath: await preview.innerText(), kind: 'excel', sheets: tabs.split('\n').filter(Boolean), internalPreview: true }
-  }
-  if (/\.pdf$/iu.test(name)) {
-    await page.locator('[data-textpreview-content]').last().locator('[data-pdf-page="1"] canvas').waitFor({ timeout: 120_000 })
-  }
-  await poll(async () => (await page.locator('[data-textpreview-content]').last().innerText()).includes(expected), 120_000)
-  return { filename: name, previewPath: await preview.innerText(), nativeOpen: false, internalPreview: true }
-}
-async function findStoredLibraryId(name) {
-  // Library ids are directory names under the account root; resolve the one whose
-  // manifest carries this title instead of guessing from naming.
-  const accountRoot = join(home, 'data', 'knowledge-local', 'libraries')
-  if (!existsSync(accountRoot)) return undefined
-  for (const account of await readdir(accountRoot, { withFileTypes: true })) {
-    if (!account.isDirectory()) continue
-    const manifestPath = join(accountRoot, account.name, 'manifest.json')
-    if (!existsSync(manifestPath)) continue
-    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
-    const match = (manifest.libraries ?? []).find(library => library.name === name)
-    if (match) return match.id
-  }
-  return undefined
-}
-async function findStoredFile(name, libraryId) {
-  // Uploads copy into `<libraries>/<accountKey>/<libraryId>/<name>`, and the same
-  // file name can exist in several libraries, so the library id is part of the
-  // lookup instead of matching the first hit anywhere under the account root.
-  const accountRoot = join(home, 'data', 'knowledge-local', 'libraries')
-  if (!existsSync(accountRoot)) return undefined
-  for (const account of await readdir(accountRoot, { withFileTypes: true })) {
-    if (!account.isDirectory()) continue
-    const libraryRoot = join(accountRoot, account.name, libraryId)
-    if (!existsSync(libraryRoot)) continue
-    const stack = [libraryRoot]
-    while (stack.length > 0) {
-      const current = stack.pop()
-      for (const entry of await readdir(current, { withFileTypes: true })) {
-        const path = join(current, entry.name)
-        if (entry.isDirectory()) stack.push(path)
-        else if (entry.name === name) return path
-      }
-    }
-  }
-  return undefined
-}
-async function indexDirectories(path = join(home, 'state', 'knowledge-local', 'index')) {
-  if (!existsSync(path)) return []
-  return (await readdir(path, { withFileTypes: true })).filter(d => d.isDirectory()).map(d => d.name).sort()
 }
 async function processSnapshot(name) {
   await native('snapshot', ['-Executable', executable, '-Output', join(evidence, `${name}.processes.json`)])
@@ -445,7 +366,6 @@ try {
     await page.getByRole('button', { name: '选择工作区', exact: true }).waitFor()
     assert.equal(await page.locator('[data-row-key^="workspace:"]').count(), 0)
     assert.equal(await page.locator('[data-row-key^="session:"]').count(), 0)
-    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package')), false)
   }, ['welcome-default-sso'])
   await scenario('password-restart-persistence', async () => {
     await stop(); await start()
@@ -530,12 +450,9 @@ try {
       modelEvidence: 'Actual ordinary request received by the controlled upstream through the real gateway',
       ordinaryRequestModels: plan.requests.map(request => request.model), ordinaryAssistantReply: true }
     await writeFile(join(evidence, 'default-model.json'), JSON.stringify(defaultModel, null, 2))
-    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package')), false)
-    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'package.staging')), false)
-    assert.equal(existsSync(join(home, 'data', 'knowledge-local', 'models')), false)
     sessionA = await page.locator('[data-row-key^="session:"][aria-selected="true"]').getAttribute('data-row-key')
     assert.ok(sessionA, 'No selected real session after UI submission')
-    return { nativeDialog: true, ordinaryChatTools: 0, noPersonalResourcesCreated: true, defaultModel }
+    return { nativeDialog: true, ordinaryChatTools: 0, defaultModel }
   }, ['password-login-and-blank-workspace'])
   await scenario('policy-match-and-citation-readback', async () => {
     gateway.control.hq('match')
@@ -564,7 +481,7 @@ try {
     }, ['native-workspace-and-ordinary-chat'])
   }
   gateway.control.hq('match')
-  // ---- Phase 3: brand + Skill Plaza (S2 / S3) --------------------------------
+  // ---- Phase 3: brand and sidebar order (S2) ---------------------------------
   await scenario('phase3-brand-and-sidebar-order', async () => {
     // The policy scenarios above leave a non-blank session, and the hero shell is
     // rendered only for a blank one, so enter the blank home through the public
@@ -587,7 +504,7 @@ try {
     const whale = page.locator('img[class*="fish"]:not([class*="_heroMark"]), svg[class*="fish"]:not([class*="_heroMark"])')
     assert.equal(await whale.count(), 0, `Official whale mark still painted alongside the branded hero (${await whale.count()} node(s))`)
     const order = []
-    for (const label of ['个人知识库', '技能广场', '插件', '自动化任务']) {
+    for (const label of ['插件', '自动化任务']) {
       const button = page.getByRole('button', { name: label, exact: true }).first()
       assert.ok(await button.count(), `Sidebar entry missing: ${label}`)
       order.push({ label, y: (await button.boundingBox()).y })
@@ -601,131 +518,6 @@ try {
     await selectSession(sessionA, a.directory)
     return { brand: '山桥AI平台', headline: '领路先行 尽善尽美', markAlt: '三峰党建', blankSessionKey, order: order.map(entry => entry.label) }
   }, ['native-workspace-and-ordinary-chat'])
-  await scenario('phase3-skill-plaza-toggle', async () => {
-    await page.getByRole('button', { name: '技能广场', exact: true }).first().click()
-    const heading = page.getByRole('heading', { name: '技能广场', exact: true }).last()
-    await heading.waitFor()
-    const cards = page.locator('[class*="_grid"] button[class*="_card"]')
-    await poll(async () => await cards.count() === 6, 60_000)
-    assert.equal(await cards.count(), 6, 'Skill Plaza must list the six built-in skills')
-    const summary = await page.locator('[class*="_sectionCount"]').first().innerText()
-    assert.match(summary, /6 项/, summary)
-    // Disable one skill through its detail dialog, then re-enable it.
-    const pick = cards.filter({ hasText: '会议纪要' }).first()
-    await pick.click()
-    const dialog = page.getByRole('dialog')
-    await dialog.waitFor()
-    const action = dialog.getByRole('button', { name: /停用技能|启用技能/ })
-    const before = await action.innerText()
-    await action.click()
-    await poll(async () => (await action.innerText()) !== before, 60_000)
-    const afterToggle = await action.innerText()
-    await action.click()
-    await poll(async () => (await action.innerText()) === before, 60_000)
-    await dialog.getByRole('button', { name: '关闭', exact: true }).click()
-    await returnToChat()
-    return { cards: 6, summary: summary.trim(), toggle: { before, afterToggle, restored: before } }
-  }, ['phase3-brand-and-sidebar-order'])
-  // ---- Phase 3: personal knowledge base (S4 / S5) ---------------------------
-  await scenario('phase3-personal-library-upload', async () => {
-    await page.getByRole('button', { name: '个人知识库', exact: true }).first().click()
-    const pageRoot = page.locator('section[aria-label="个人知识库"]').first()
-    await pageRoot.waitFor()
-    const libraryName = `验收库-${Date.now()}`
-    await pageRoot.getByRole('button', { name: '新建知识库', exact: true }).click()
-    const create = page.getByRole('dialog')
-    await create.waitFor()
-    await create.getByPlaceholder('例如：技术工艺库').fill(libraryName)
-    await create.getByRole('button', { name: '创建', exact: true }).click()
-    await poll(async () => (await pageRoot.locator('button[class*="_libraryCard"]').filter({ hasText: libraryName }).count()) === 1, 120_000)
-    const card = pageRoot.locator('[class*="_libraryCard"]').filter({ hasText: libraryName }).first()
-    await card.click()
-    // Upload the three real fixtures through the page's own file dialog.
-    for (const file of [a.docx, a.pdf, a.xlsx]) {
-      await pageRoot.getByRole('button', { name: '添加资料', exact: true }).click()
-      const add = page.getByRole('dialog')
-      await add.waitFor()
-      await add.locator('input[type="file"]').setInputFiles(file)
-      await add.getByRole('button', { name: '添加到知识库', exact: true }).click()
-      await poll(async () => (await pageRoot.locator('[class*="_rowName"]').filter({ hasText: file.split(/[\\/]/).at(-1).replace(/\.[^.]+$/u, '') }).count()) > 0, 300_000)
-    }
-    const rows = await pageRoot.locator('[class*="_rowName"]').count()
-    assert.ok(rows >= 3, `Expected three uploaded documents, saw ${rows}`)
-    // Every upload must reach the index: the row's own status label proves it,
-    // and the page-level "runtime preparing" notice must be gone.
-    await poll(async () => {
-      const labels = await pageRoot.locator('[class*="_rowMeta"]').allInnerTexts()
-      return labels.length >= 3 && labels.every(label => label.includes('已入库'))
-    }, 10 * 60_000)
-    const bodyText = await pageRoot.innerText()
-    assert.ok(!bodyText.includes('检索运行时尚未就绪'), 'Runtime still reported as not ready after upload')
-    const scopes = await indexDirectories()
-    assert.ok(scopes.length >= 1, 'No account index directory after upload')
-    // Later scenarios address this library by id, read from the account root.
-    personalLibraryId = await findStoredLibraryId(libraryName)
-    assert.ok(personalLibraryId, `No account library directory for ${libraryName}`)
-    return { library: libraryName, documents: rows, indexScopes: scopes, libraryId: personalLibraryId }
-  }, ['phase3-brand-and-sidebar-order'])
-  await scenario('phase3-personal-eager-tools', async () => {
-    // Eager registration: these tools exist without any on-demand loader call.
-    const plan = await ask('personal-eager', '查我的个人知识库：项目周报约定及差旅材料，分别返回编号。', [
-      prepare(), tool('mcp__local-knowledge__status'), query('项目周报约定与差旅报销编号'),
-    ], 8 * 60_000)
-    await writeFile(join(evidence, 'personal-eager-tools.json'), JSON.stringify(plan, null, 2))
-    const names = plan.requests.flatMap(request => (request.tools ?? []).map(entry => entry.function?.name ?? entry.name))
-    assert.ok(names.includes('prepare_personal_documents'), 'prepare_personal_documents missing from the model tool list')
-    assert.ok(names.some(name => /^mcp__local-knowledge__query_documents$/.test(name ?? '')), 'query_documents missing from the model tool list')
-    assert.ok(!names.includes('mcp__local-knowledge__load_tools'), 'Legacy on-demand loader must not be registered')
-    const content = queryContent(plan)
-    assert.ok(content.includes('A-DOCX-701'), content)
-    assert.ok(content.includes('A-PDF-802'), content)
-    assert.ok(content.includes('A-XLSX-903'), content)
-    return { eagerTools: true, verified: ['A-DOCX-701', 'A-PDF-802', 'A-XLSX-903'] }
-  }, ['phase3-personal-library-upload'])
-  await scenario('phase3-personal-xlsx-preview', async () => {
-    // A headless renderer cannot settle the right-hand dock's track width, so the
-    // preview is only decided by this scenario on a real Electron window. The
-    // failure message carries the measured state to make that verdict actionable.
-    const preview = await localCitation('差旅预算.xlsx', 'A-XLSX-903')
-    assert.equal(preview.kind, 'excel', 'Citation did not open the spreadsheet preview')
-    assert.ok(preview.sheets.includes('预算'), `Sheet tab missing: ${JSON.stringify(preview.sheets)}`)
-    return { filename: '差旅预算.xlsx', nativeExcelPreview: true, sheets: preview.sheets }
-  }, ['phase3-personal-eager-tools'])
-  await scenario('phase3-personal-delete', async () => {
-    await page.getByRole('button', { name: '个人知识库', exact: true }).first().click()
-    const pageRoot = page.locator('section[aria-label="个人知识库"]').first()
-    await pageRoot.waitFor()
-    const before = await indexDirectories()
-    const target = '差旅办法.pdf'
-    // Upload copies the bytes into the library, so the original fixture stays
-    // put forever. Assert the library's own copy, found under the account root.
-    const stored = await findStoredFile(target, personalLibraryId)
-    assert.ok(stored, `No stored library copy of ${target} before deletion`)
-    const row = pageRoot.locator('li').filter({ hasText: target.replace(/\.[^.]+$/u, '') }).first()
-    await row.getByRole('button', { name: '删除资料', exact: true }).click()
-    const confirm = page.getByRole('dialog')
-    await confirm.waitFor()
-    await confirm.getByRole('button', { name: /^(删除|确认)/ }).click()
-    await poll(async () => (await pageRoot.locator('li').filter({ hasText: target.replace(/\.[^.]+$/u, '') }).count()) === 0, 180_000)
-    assert.ok(!existsSync(stored), 'Deleted document file still exists in the library')
-    return { deleted: target, deletedLibraryCopy: stored, originalFixtureKept: existsSync(a.pdf), indexScopes: before }
-  }, ['phase3-personal-eager-tools'])
-  await scenario('phase3-personal-account-isolation', async () => {
-    const before = await indexDirectories()
-    await signOut()
-    await passwordLogin(gateway.users[1])
-    await page.getByRole('button', { name: '个人知识库', exact: true }).first().click()
-    const pageRoot = page.locator('section[aria-label="个人知识库"]').first()
-    await pageRoot.waitFor()
-    await poll(async () => /还没有知识库/.test(await pageRoot.innerText()), 120_000)
-    const body = await pageRoot.innerText()
-    assert.ok(!body.includes('验收库-'), 'The previous employee libraries leaked into this account')
-    await signOut()
-    await passwordLogin(gateway.users[0])
-    const after = await indexDirectories()
-    assert.deepEqual(after, before, 'Account index directories changed across an employee switch')
-    return { isolation: 'library list empty for the second employee; index scopes unchanged' }
-  }, ['phase3-personal-library-upload'])
   await scenario('install-command-from-application-menu', async () => {
     const activation = command('pwsh', ['-NoProfile', '-STA', '-File', join(script, 'cli-menu.ps1'),
       '-ProductPid', String(child.pid), '-Output', join(evidence, 'cli-menu.json')], 60_000)

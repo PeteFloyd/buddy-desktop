@@ -126,12 +126,6 @@
     },
     {
       "path": "../../web/web"
-    },
-    {
-      "path": "../../knowledge/knowledge-local/tsconfig.host.json"
-    },
-    {
-      "path": "../../skill/skill-plaza/tsconfig.host.json"
     }
   ]
 }
