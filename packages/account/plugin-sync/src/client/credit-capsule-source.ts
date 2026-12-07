@@ -24,6 +24,7 @@ export type CapsulePhase =
     readonly kind: 'balance'
     readonly remaining: number
     readonly limit: number
+    readonly requestCost: number
   }
 
 /** One capsule render state. */
@@ -137,11 +138,12 @@ export function createCapsuleSource(remote: CapsuleRemoteFace): CapsuleSource {
     // balance body names the principal its numbers belong to. They are the same
     // dimension, so a disagreement means this answer is not one employee's.
     if (named !== null && named !== '' && credits !== null && credits.principalKey !== named) return HIDDEN
-    if (credits === null) return value.creditsError === null ? HIDDEN : UNAVAILABLE
+    if (value.creditsError !== null) return UNAVAILABLE
+    if (credits === null) return HIDDEN
     if (!credits.enabled) return HIDDEN
     if (credits.exempt) return EXEMPT
     return {
-      phase: { kind: 'balance', remaining: credits.remaining, limit: credits.dailyLimit },
+      phase: { kind: 'balance', remaining: credits.remaining, limit: credits.dailyLimit, requestCost: credits.requestCost },
       exhausted: credits.remaining < credits.requestCost,
       resetAt: credits.resetAt,
     }
@@ -243,5 +245,5 @@ function sameSnapshot(left: CapsuleSnapshot, right: CapsuleSnapshot): boolean {
   const b = right.phase
   if (a.kind !== b.kind) return false
   if (a.kind !== 'balance' || b.kind !== 'balance') return true
-  return a.remaining === b.remaining && a.limit === b.limit
+  return a.remaining === b.remaining && a.limit === b.limit && a.requestCost === b.requestCost
 }

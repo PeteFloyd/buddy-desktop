@@ -1,6 +1,6 @@
 import { readInstallerLocales } from '../scripts/installer-locales.mjs'
 import { tmpdir } from 'node:os'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { Arch, Platform } from 'electron-builder'
 import { AppInfo, Packager } from 'app-builder-lib'
 import { expandMacro } from 'app-builder-lib/out/util/macroExpander.js'
@@ -18,6 +18,22 @@ vi.mock('node:fs/promises', async importOriginal => ({
 }))
 
 describe('installer preparation preserves application dependencies', () => {
+  it('keeps native wide strings independent of the compiler code page', () => {
+    const directory = new URL('../installer/', import.meta.url)
+    const files = readdirSync(directory).filter(name => /\.(?:h|cpp)$/u.test(name))
+    expect(files.length).toBeGreaterThan(0)
+    const nonAscii: string[] = []
+    for (const file of files) {
+      const source = readFileSync(new URL(file, directory), 'utf8')
+      for (const literal of source.matchAll(/L"(?:\\[\s\S]|[^"\\])*"/gu)) {
+        if (/[^\x00-\x7f]/u.test(literal[0])) nonAscii.push(file)
+      }
+    }
+    expect(nonAscii).toEqual([])
+    const compiler = readFileSync(new URL('../scripts/prepare-windows-installer.ps1', import.meta.url), 'utf8')
+    expect(compiler).toMatch(/cl \/nologo \/utf-8 /u)
+  })
+
   it.each(['win32', 'darwin'] as const)('rejects a missing production policy before signing on %s', async (platform) => {
     const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
     expect(() => createElectronBuilderConfig({ DSH_DESKTOP_APP_ID: 'com.example.installer',

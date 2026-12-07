@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { ShanqiaoHeroHeadline, ShanqiaoHeroMark, ShanqiaoSidebarMark, ShanqiaoSidebarName } from './Brand.tsx'
+import { ShanqiaoHeroHeadline, ShanqiaoHeroMark, ShanqiaoHeroNotice, ShanqiaoSidebarMark, ShanqiaoSidebarName } from './Brand.tsx'
 import { de, en, es, fr, ja, pt, ru, zh, type BrandShanqiaoKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -26,13 +26,15 @@ export const inject = ['slots', 'locale']
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-brand-shanqiao: dictionaries')
   // The headline and both marks register together: a half-branded home would
-  // show the party slogan above the official whale.
+  // show the platform slogan above the official whale.
   ctx.slots.inject('conversation.hero.headline', () =>
-    ctx.slots.inject('sidebar.brand.mark', () =>
-      ctx.slots.inject('sidebar.brand.name', function* () {
-        yield ctx.slots.register({ name: 'sidebar.brand.mark' }, ShanqiaoSidebarMark)
-        yield ctx.slots.register({ name: 'sidebar.brand.name', locale: NS }, ShanqiaoSidebarName)
-        yield ctx.slots.register({ name: 'conversation.hero.brand.mark', locale: NS }, ShanqiaoHeroMark)
-        yield ctx.slots.register({ name: 'conversation.hero.headline', locale: NS }, ShanqiaoHeroHeadline)
-      })))
+    ctx.slots.inject('conversation.hero.notice', () =>
+      ctx.slots.inject('sidebar.brand.mark', () =>
+        ctx.slots.inject('sidebar.brand.name', function* () {
+          yield ctx.slots.register({ name: 'sidebar.brand.mark' }, ShanqiaoSidebarMark)
+          yield ctx.slots.register({ name: 'sidebar.brand.name', locale: NS }, ShanqiaoSidebarName)
+          yield ctx.slots.register({ name: 'conversation.hero.brand.mark', locale: NS }, ShanqiaoHeroMark)
+          yield ctx.slots.register({ name: 'conversation.hero.headline', locale: NS }, ShanqiaoHeroHeadline)
+          yield ctx.slots.register({ name: 'conversation.hero.notice', locale: NS }, ShanqiaoHeroNotice)
+        }))))
 }

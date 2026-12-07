@@ -445,6 +445,7 @@ describe('Hero chrome', () => {
     expect(renderSlot.mock.calls.map(call => call[0])).toEqual([
       'conversation.hero.brand.mark',
       'conversation.hero.headline',
+      'conversation.hero.notice',
     ])
     const brandMarkOwner = renderSlot.mock.calls[0]?.[1]
     if (brandMarkOwner === undefined || !('size' in brandMarkOwner) || !('className' in brandMarkOwner)) {
@@ -460,10 +461,10 @@ describe('Hero chrome', () => {
 
   it('renders an occupied headline slot in place of the default copy and keeps the badge', () => {
     const renderSlot = vi.fn<(key: string, owner: object, opts?: { fallback?: ReactNode }) => ReactNode>(
-      (key, _owner, opts) => key === 'conversation.hero.headline' ? <span>领路先行 尽善尽美</span> : opts?.fallback ?? null,
+      (key, _owner, opts) => key === 'conversation.hero.headline' ? <span>创造 质量 品牌</span> : opts?.fallback ?? null,
     )
     const view = render(<HeroShell t={makeTranslate(en, commonEn)} renderSlot={renderSlot as never} />)
-    expect(view.getByText('领路先行 尽善尽美')).toBeTruthy()
+    expect(view.getByText('创造 质量 品牌')).toBeTruthy()
     expect(view.queryByText('Into the Unknown')).toBeNull()
     // The product badge still rides the branded headline.
     expect(view.getByText('Preview')).toBeTruthy()
@@ -596,6 +597,7 @@ describe('ConversationRoot resident composer', () => {
     expect(host?.contains(header)).toBe(false)
     expect(host?.contains(seat)).toBe(true)
     expect(seat?.contains(textarea)).toBe(true)
+    expect(b.slotCalls).not.toContain('conversation.hero.notice')
     expect(b.slotCalls).toContain('conversation.session.header.lineage')
     expect(b.slotCalls).toContain('conversation.header.leading')
     expect(b.slotCalls).toContain('conversation.session.header.actions')
@@ -633,6 +635,7 @@ describe('ConversationRoot resident composer', () => {
     expect(b.slotCalls).not.toContain('conversation.session.header.utilities')
     expect(b.headerFactory).not.toHaveBeenCalled()
     expect(b.slotCalls).not.toContain('conversation.session.header.actions')
+    expect(b.slotCalls).toContain('conversation.hero.notice')
     expect(b.view.getByText('探索未至之境')).toBeTruthy()
     expect(b.view.getByText('预览版')).toBeTruthy()
     expect(b.view.queryByTestId('view-chat')).toBeNull()

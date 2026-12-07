@@ -2,6 +2,11 @@
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import { cleanup, render } from '@testing-library/react'
+import { SlotTestRuntime, makeTranslate, usePinnedBrowserLanguages } from '@deepseek-ai/dsh-client-test-runtime'
+import { HeroShell } from '../../ui-conversation/src/client/skeleton/EmptyHero.tsx'
+import type { HeroShellProps } from '../../ui-conversation/src/client/skeleton/EmptyHero.tsx'
+import { zh as conversationZh } from '../../ui-conversation/src/client/locales.ts'
+import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { apply, inject } from '../src/client/index.ts'
@@ -10,6 +15,8 @@ import {
 } from '../src/client/Brand.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { apply as hostApply } from '../src/index.ts'
+
+usePinnedBrowserLanguages('zh-CN')
 
 afterEach(() => {
   cleanup()
@@ -20,6 +27,7 @@ const HOLES = [
   'sidebar.brand.name',
   'conversation.hero.brand.mark',
   'conversation.hero.headline',
+  'conversation.hero.notice',
 ] as const
 
 async function bench(declare = true) {
@@ -41,7 +49,7 @@ describe('Shanqiao brand plugin', () => {
     expect(inject).toEqual(['slots', 'locale'])
   })
 
-  it('fills all four brand holes and removes every occupant on teardown', async () => {
+  it('fills the brand and notice holes and removes every occupant on teardown', async () => {
     const before = await bench()
     const fiber = before.ctx.plugin({ inject: [...inject], apply })
     await fiber.await()
@@ -70,7 +78,7 @@ describe('Shanqiao brand plugin', () => {
   it('renders the slogan and the mark with localized alt text', () => {
     const tZh = ((key: keyof typeof zh) => zh[key]) as never
     const headline = render(<ShanqiaoHeroHeadline t={tZh} />)
-    expect(headline.getByText('领路先行 尽善尽美')).toBeTruthy()
+    expect(headline.getByText('创造 质量 品牌')).toBeTruthy()
     headline.unmount()
 
     const enT = ((key: keyof typeof en) => en[key]) as never
@@ -83,6 +91,29 @@ describe('Shanqiao brand plugin', () => {
 
     const sidebar = render(<ShanqiaoSidebarMark size={24} />)
     expect(sidebar.container.querySelector('img')?.getAttribute('width')).toBe('24')
+  })
+
+  it('places the security notice below the complete brand row in the real empty hero', async () => {
+    const runtime = await SlotTestRuntime.create()
+    const locale = new LocaleRuntime(runtime.ctx)
+    runtime.ctx.provide('locale', locale)
+    runtime.slots.installLocale(locale)
+    try {
+      await runtime.root.declare({
+        'sidebar.brand.mark': { kind: 'single', scope: 'root' },
+        'sidebar.brand.name': { kind: 'single', scope: 'root' },
+        'conversation.hero.brand.mark': { kind: 'single', scope: 'root' },
+        'conversation.hero.headline': { kind: 'single', scope: 'root' },
+        'conversation.hero.notice': { kind: 'single', scope: 'root' },
+      }, props => <HeroShell t={makeTranslate(conversationZh, commonZh)} renderSlot={props.renderSlot as HeroShellProps['renderSlot']} />)
+      await runtime.mount({ inject: [...inject], apply })
+      const view = runtime.renderRoot()
+      expect(view.getByText('创造 质量 品牌')).toBeTruthy()
+      const notice = view.getByText('温馨提示：当前办公网络处于非涉密网络，严禁传输处理涉密信息！')
+      const row = notice.closest('[data-slot="conversation.hero.notice"]')?.previousElementSibling
+      expect(row?.textContent).toContain('创造 质量 品牌')
+      expect(row?.querySelector('img')).toBeTruthy()
+    } finally { await runtime.dispose() }
   })
 
   it('keeps both dictionaries complete', () => {

@@ -6,7 +6,7 @@
 
 namespace uninstall_report {
 struct Session {
-    std::wstring text = L"山桥AI平台 uninstall report\r\n";
+    std::wstring text = L"\u5C71\u6865AI\u5E73\u53F0 uninstall report\r\n";
     std::wstring path;
     bool issues = false;
     bool mainBlocked = false;

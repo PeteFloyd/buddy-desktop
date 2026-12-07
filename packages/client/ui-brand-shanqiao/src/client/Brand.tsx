@@ -44,10 +44,19 @@ export function ShanqiaoHeroMark({ size, className, t }: HeroBrandMarkOwnerProps
 }
 
 /**
- * The party slogan in place of the default hero headline.
+ * The platform slogan in place of the default hero headline.
  * @param props.t - brand dictionary translator.
  * @returns the hero headline text.
  */
 export function ShanqiaoHeroHeadline({ t }: BrandLocale) {
   return <span className={css.heroHeadline}>{t('slogan')}</span>
+}
+
+/**
+ * The public-network reminder shown only in the blank-home hero.
+ * @param props.t - brand dictionary translator.
+ * @returns the localized reminder beneath the brand row.
+ */
+export function ShanqiaoHeroNotice({ t }: BrandLocale) {
+  return <p className={css.securityNotice}>{t('securityNotice')}</p>
 }

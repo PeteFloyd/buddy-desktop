@@ -171,8 +171,8 @@ async function bench() {
     return mounted
   }
   const handle = await mount()
-  const seat = () => {
-    const container = runtime.renderSlot('sidebar.footer.action', { wide: true }).container
+  const seat = (wide = true) => {
+    const container = runtime.renderSlot('sidebar.footer.action', { wide }).container
     return {
       text: () => container.textContent ?? '',
       button: () => container.querySelector('button'),
@@ -193,6 +193,104 @@ async function signIn(accounts: ReturnType<typeof accountChannel>, user: typeof 
 }
 
 describe('credit capsule in the Client composition', () => {
+  it('renders the scheme A credit card with an accessible progress track', async () => {
+    const { accounts, reads, seat } = await bench()
+    await signIn(accounts, ALICE)
+    reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 480)))
+    await settle()
+    const button = seat().button()!
+    expect(button.dataset.state).toBe('normal')
+    expect(button.textContent).toContain('积分余额')
+    expect(button.textContent).toContain('480 / 500')
+    const progress = button.querySelector('[role="progressbar"]')!
+    expect(progress.getAttribute('aria-valuenow')).toBe('480')
+    expect(progress.getAttribute('aria-valuemax')).toBe('500')
+    expect(button.getAttribute('aria-label')).toContain('刷新积分')
+  })
+
+  it('warns at the low-water mark and follows a changed request cost without a spend', async () => {
+    const { accounts, reads, seat } = await bench()
+    await signIn(accounts, ALICE)
+    reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 300)))
+    await settle()
+    const view = seat()
+    expect(view.button()?.dataset.state).toBe('normal')
+    await act(async () => { vi.advanceTimersByTime(CAPSULE_POLL_MS) })
+    reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 300, { requestCost: 100 })))
+    await settle()
+    expect(view.button()?.dataset.state).toBe('low')
+    expect(view.text()).toContain('余额偏低')
+  })
+
+  it('fits the collapsed rail with a numeric ring and click-to-refresh feedback', async () => {
+    const { accounts, reads, counts, seat } = await bench()
+    await signIn(accounts, ALICE)
+    reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 480)))
+    await settle()
+    const button = seat(false).button()!
+    const progress = button.querySelector('svg[role="progressbar"]')!
+    expect(progress).not.toBeNull()
+    expect(progress.getAttribute('aria-valuenow')).toBe('480')
+    expect(Number(progress.querySelector('[stroke-dashoffset]')!.getAttribute('stroke-dashoffset'))).toBeCloseTo(4)
+    expect(button.textContent).toBe('480')
+    const refreshes = counts.refresh
+    fireEvent.click(button)
+    expect(counts.refresh).toBe(refreshes + 1)
+    expect(button.dataset.refreshing).toBe('true')
+    const icon = button.querySelector('[data-refresh-icon]')!
+    // React selects the prefixed event because jsdom has no AnimationEvent constructor.
+    fireEvent(icon, new Event('webkitAnimationEnd', { bubbles: true }))
+    await settle()
+    expect(button.dataset.refreshing).toBe('false')
+  })
+
+  it.each([
+    { state: 'normal', remaining: 480, exempt: false, badge: null },
+    { state: 'low', remaining: 100, exempt: false, badge: '余额偏低' },
+    { state: 'exhausted', remaining: 5, exempt: false, badge: '今日积分已用完' },
+    { state: 'exempt', remaining: 500, exempt: true, badge: '免扣积分' },
+    { state: 'unavailable', remaining: null, exempt: false, badge: '暂不可用' },
+  ])('renders $state in both sidebar widths without losing refresh access', async ({ state, remaining, exempt, badge }) => {
+    const { accounts, reads, counts, seat } = await bench()
+    await signIn(accounts, ALICE)
+    reads.at(-1)!.resolve(snapshotOf('company:alice', remaining === null ? null : creditsOf('company:alice', remaining, { exempt }), remaining === null ? 'network error' : null))
+    await settle()
+    for (const wide of [true, false]) {
+      const button = seat(wide).button()!
+      expect(button.dataset.state).toBe(state)
+      expect(button.disabled).toBe(false)
+      expect(button.getAttribute('aria-label')).toContain('刷新积分')
+      if (wide && badge !== null) expect(button.textContent).toContain(badge)
+      if (!wide) {
+        expect(button.querySelector('svg[role="progressbar"]')).not.toBeNull()
+        expect(button.textContent).toBe(remaining === null ? '—' : exempt ? '∞' : String(remaining))
+      }
+      const before = counts.refresh
+      fireEvent.click(button)
+      expect(counts.refresh).toBe(before + 1)
+    }
+  })
+
+  it('replaces a cached balance with unavailable after a failed read and recovers on refresh', async () => {
+    const { accounts, reads, seat } = await bench()
+    await signIn(accounts, ALICE)
+    const credits = creditsOf('company:alice', 480)
+    reads.at(-1)!.resolve(snapshotOf('company:alice', credits))
+    await settle()
+    const view = seat()
+    fireEvent.click(view.button()!)
+    reads.at(-1)!.resolve(snapshotOf('company:alice', credits, 'HTTP_502'))
+    await settle()
+    expect(view.button()?.dataset.state).toBe('unavailable')
+    expect(view.text()).toContain('暂不可用')
+    expect(view.text()).not.toContain('480')
+    fireEvent.click(view.button()!)
+    reads.at(-1)!.resolve(snapshotOf('company:alice', credits))
+    await settle()
+    expect(view.button()?.dataset.state).toBe('normal')
+    expect(view.text()).toContain('480 / 500')
+  })
+
   it('paints the balance the Host answers with after mount, keyed by its principal', async () => {
     const { accounts, reads, counts, seat } = await bench()
     const view = seat()
@@ -208,8 +306,8 @@ describe('credit capsule in the Client composition', () => {
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 480)))
     await settle()
     // `company:alice` is a principal key, not the employee id: it still paints.
-    expect(view.text()).toContain('积分 480 / 500')
-    expect(view.button()?.className).not.toContain('plugin-sync-capsule--spent')
+    expect(view.text()).toContain('480 / 500')
+    expect(view.button()?.dataset.state).not.toBe('exhausted')
   })
 
   it('follows the balance down on a spend and back up on a refund', async () => {
@@ -217,20 +315,20 @@ describe('credit capsule in the Client composition', () => {
     await signIn(accounts, ALICE)
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 480)))
     await settle()
-    expect(seat().text()).toContain('积分 480 / 500')
+    expect(seat().text()).toContain('480 / 500')
 
     // One turn spends twice the request cost and the poll follows it.
     await act(async () => { vi.advanceTimersByTime(CAPSULE_POLL_MS) })
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 460)))
     await settle()
-    expect(seat().text()).toContain('积分 460 / 500')
+    expect(seat().text()).toContain('460 / 500')
 
     // An administrator adjustment refunds it.
     await act(async () => { vi.advanceTimersByTime(CAPSULE_POLL_MS) })
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 500)))
     await settle()
-    expect(seat().text()).toContain('积分 500 / 500')
-    expect(seat().button()?.className).not.toContain('plugin-sync-capsule--spent')
+    expect(seat().text()).toContain('500 / 500')
+    expect(seat().button()?.dataset.state).not.toBe('exhausted')
   })
 
   it('keeps the newest balance when an older read answers last', async () => {
@@ -247,12 +345,12 @@ describe('credit capsule in the Client composition', () => {
     await act(async () => { vi.advanceTimersByTime(CAPSULE_POLL_MS) })
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 490)))
     await settle()
-    expect(seat().text()).toContain('积分 490 / 500')
+    expect(seat().text()).toContain('490 / 500')
 
     // R1 finally answers with the pre-turn 500 and must lose.
     slow.resolve(snapshotOf('company:alice', creditsOf('company:alice', 500)))
     await settle()
-    expect(seat().text()).toContain('积分 490 / 500')
+    expect(seat().text()).toContain('490 / 500')
   })
 
   it('shows the new day after the Shanghai midnight rollover while idle', async () => {
@@ -261,8 +359,8 @@ describe('credit capsule in the Client composition', () => {
     await signIn(accounts, ALICE)
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 0, { resetAt })))
     await settle()
-    expect(seat().text()).toContain('积分 0 / 500')
-    expect(seat().button()?.className).toContain('plugin-sync-capsule--spent')
+    expect(seat().text()).toContain('0 / 500')
+    expect(seat().button()?.dataset.state).toBe('exhausted')
 
     // Idle across midnight, the capsule asks again instead of keeping yesterday.
     // `getSnapshot` would only repeat the Host's cache, which still holds
@@ -277,8 +375,8 @@ describe('credit capsule in the Client composition', () => {
       resetAt: new Date(Date.now() + 86_400_000).toISOString(),
     })))
     await settle()
-    expect(seat().text()).toContain('积分 500 / 500')
-    expect(seat().button()?.className).not.toContain('plugin-sync-capsule--spent')
+    expect(seat().text()).toContain('500 / 500')
+    expect(seat().button()?.dataset.state).not.toBe('exhausted')
   })
 
   it('clears on sign-out and shows the next employee their own balance', async () => {
@@ -286,7 +384,7 @@ describe('credit capsule in the Client composition', () => {
     await signIn(accounts, ALICE)
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 480)))
     await settle()
-    expect(seat().text()).toContain('积分 480 / 500')
+    expect(seat().text()).toContain('480 / 500')
 
     // Signing out clears the row at once, with no answer needed.
     accounts.push({ status: 'signed_out', reason: 'manual_logout' })
@@ -297,7 +395,7 @@ describe('credit capsule in the Client composition', () => {
     expect(seat().text()).toBe('')
     reads.at(-1)!.resolve(snapshotOf('company:bob', creditsOf('company:bob', 300)))
     await settle()
-    expect(seat().text()).toContain('积分 300 / 500')
+    expect(seat().text()).toContain('300 / 500')
   })
 
   it('drops a late answer issued for the employee who already left', async () => {
@@ -305,7 +403,7 @@ describe('credit capsule in the Client composition', () => {
     await signIn(accounts, ALICE)
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 480)))
     await settle()
-    expect(seat().text()).toContain('积分 480 / 500')
+    expect(seat().text()).toContain('480 / 500')
 
     // Alice's own read is still in flight when Bob takes over.
     fireEvent.click(seat().button()!)
@@ -314,12 +412,12 @@ describe('credit capsule in the Client composition', () => {
     await act(async () => { vi.advanceTimersByTime(CAPSULE_POLL_MS) })
     reads.at(-1)!.resolve(snapshotOf('company:bob', creditsOf('company:bob', 300)))
     await settle()
-    expect(seat().text()).toContain('积分 300 / 500')
+    expect(seat().text()).toContain('300 / 500')
 
     // Alice's answer lands last: it belongs to nobody on screen.
     aliceSlow.resolve(snapshotOf('company:alice', creditsOf('company:alice', 480)))
     await settle()
-    expect(seat().text()).toContain('积分 300 / 500')
+    expect(seat().text()).toContain('300 / 500')
   })
 
   it('turns an invalid answer for the previous employee into no error for the new one', async () => {
@@ -338,7 +436,7 @@ describe('credit capsule in the Client composition', () => {
 
     reads.at(-1)!.resolve(snapshotOf('company:bob', creditsOf('company:bob', 300)))
     await settle()
-    expect(seat().text()).toContain('积分 300 / 500')
+    expect(seat().text()).toContain('300 / 500')
   })
 
   it('paints again after the slot entry was torn down and remounted', async () => {
@@ -346,7 +444,7 @@ describe('credit capsule in the Client composition', () => {
     await signIn(accounts, ALICE)
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 480)))
     await settle()
-    expect(seat().text()).toContain('积分 480 / 500')
+    expect(seat().text()).toContain('480 / 500')
 
     // Unloading the plugin retires the entry, its account stream, its timers and
     // the row it painted.
@@ -364,6 +462,6 @@ describe('credit capsule in the Client composition', () => {
     expect(reads.length).toBeGreaterThan(before)
     reads.at(-1)!.resolve(snapshotOf('company:alice', creditsOf('company:alice', 480)))
     await settle()
-    expect(seat().text()).toContain('积分 480 / 500')
+    expect(seat().text()).toContain('480 / 500')
   })
 })

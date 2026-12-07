@@ -161,6 +161,7 @@ export function HeroShell({ t, renderSlot, headline, children }: HeroShellProps)
             {headline === undefined && <span className={css.previewBadge}>{t('hero.preview')}</span>}
           </span>
         </div>
+        {headline === undefined && renderSlot('conversation.hero.notice', {})}
         <div className={css.body}>
           {/* The composer remains mounted outside this component. */}
         </div>

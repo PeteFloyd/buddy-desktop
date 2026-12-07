@@ -46,3 +46,15 @@
 .heroHeadline {
   color: var(--dsw-alias-label-primary);
 }
+
+.securityNotice {
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 400;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
