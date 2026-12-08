@@ -27,6 +27,7 @@ for p in \
   packages/client/ui-tool/tests/policy-citation-row.client.spec.tsx \
   packages/client/ui-tool/tests/assembly-surfaces.client.spec.tsx \
   packages/client/ui-brand-shanqiao/tests/brand.client.spec.tsx \
+  packages/client/remote-connection/tests/section.client.spec.tsx \
   packages/client/ui-conversation/tests/skeleton.client.spec.tsx \
   packages/client/ui-tool/tests/local-citation-row.client.spec.tsx \
   packages/api/remotes/tests/remote-import.client.spec.ts \
@@ -43,6 +44,8 @@ for p in \
   apps/desktop/tests/installer-locales.spec.ts \
   apps/desktop/tests/tray-icon.spec.ts \
   apps/desktop/tests/product-identity.spec.ts \
+  apps/desktop/tests/locale.spec.ts \
+  apps/desktop/tests/command-management.spec.ts \
   apps/desktop/tests/data-root.spec.ts \
   apps/desktop/tests/installer-packaging.spec.ts \
   apps/desktop/tests/internal-update-signature.spec.ts \

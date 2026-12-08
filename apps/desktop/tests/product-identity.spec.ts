@@ -8,11 +8,22 @@ import { expect, it } from 'vitest'
 import { PRODUCT_APP_ID, PRODUCT_NAME, PRODUCT_SCHEME } from '../scripts/desktop-product-identity.mjs'
 import { resolveDesktopAppId } from '../scripts/desktop-release-environment.mjs'
 import { createElectronBuilderConfig } from '../scripts/electron-builder-config.mjs'
+import sharp from 'sharp'
 
 /** Assets the NSIS welcome/uninstall pages rasterize into the installer UI. */
 const BITMAP_ASSETS = ['brand', 'brand-2x', 'brand-dark', 'brand-dark-2x', 'uninstaller-sidebar']
 
 const WORKFLOW = new URL('../../../.github/workflows/buddy-windows-unsigned.yml', import.meta.url)
+
+it('ships a 164×314 opaque white uninstaller sidebar without text', async () => {
+  const image = sharp(readFileSync(new URL('../installer/assets/uninstaller-sidebar.png', import.meta.url)))
+  const metadata = await image.metadata()
+  expect(metadata.format).toBe('png')
+  expect([metadata.width, metadata.height]).toEqual([164, 314])
+  const pixels = await image.ensureAlpha().raw().toBuffer()
+  expect(pixels.length).toBe(164 * 314 * 4)
+  expect(pixels.every(value => value === 255)).toBe(true)
+})
 
 it('publishes one Shanqiao identity for installer, shortcuts and protocol', () => {
   expect(PRODUCT_NAME).toBe('山桥AI平台')

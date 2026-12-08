@@ -3,6 +3,15 @@ import { describe, expect, it } from 'vitest'
 import { en, formatDesktopMessage, resolveDesktopLocale, resolveDesktopStartupLocale, ja, zh, es, fr, de, ru, pt } from '../src/locale.ts'
 
 describe('desktop locale dictionaries', () => {
+  it('uses platform command wording in all shipped languages', () => {
+    expect(zh.cliCommandMenu).toBe('管理平台命令…')
+    expect(zh.cliCommandTitle).toBe('管理平台命令')
+    for (const dictionary of [en, zh, ja, es, fr, de, ru, pt]) {
+      for (const [key, value] of Object.entries(dictionary)) {
+        if (key.startsWith('cliCommand')) expect(value, key).not.toMatch(/\bdsh\b|desktop/iu)
+      }
+    }
+  })
   it('uses the same concise Chinese configuration error in the toast and details', () => {
     for (const message of [zh.updateConfigurationRead, zh.updateConfigurationFormat, zh.updateConfigurationChannel]) {
       expect(message).toBe('配置文件异常，更新已暂停')

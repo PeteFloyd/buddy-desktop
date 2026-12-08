@@ -11,10 +11,19 @@ import type { RemoteConnectionState } from '../src/client/remote-connection-cont
 import type { LoginLinkState } from '../src/client/login-link-controller.ts'
 import type { RemoteLoginId } from '../src/types.ts'
 import { en, zh } from '../src/client/locales.ts'
+import * as remoteLocales from '../src/client/locales.ts'
 import type {} from '../src/client/index.ts'
 import { PairingApproval } from '../src/client/pairing-approval.ts'
 
 afterEach(cleanup)
+
+it('names the enterprise platform in remote connection copy for every language', () => {
+  expect(zh.addressDescription).toContain('企业AI平台')
+  expect(en.addressDescription).toContain('Enterprise AI Platform')
+  for (const locale of Object.values(remoteLocales)) {
+    expect(locale.addressDescription).not.toContain('DeepSeek Harness')
+  }
+})
 
 const ready: RemoteConnectionState = {
   deployment: { url: 'https://host.example/app/', availability: 'available', loginUrlAllowed: true, ticket: 'none', pollIntervalMs: 1000 },

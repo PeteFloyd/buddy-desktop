@@ -14,6 +14,7 @@ import {
   ShanqiaoHeroHeadline, ShanqiaoHeroMark, ShanqiaoSidebarMark, ShanqiaoSidebarName,
 } from '../src/client/Brand.tsx'
 import { en, zh } from '../src/client/locales.ts'
+import * as brandLocales from '../src/client/locales.ts'
 import { apply as hostApply } from '../src/index.ts'
 
 usePinnedBrowserLanguages('zh-CN')
@@ -70,9 +71,9 @@ describe('Shanqiao brand plugin', () => {
   it('renders the platform name without the local-build version stamp', () => {
     const t = ((key: keyof typeof zh) => zh[key]) as never
     const view = render(<ShanqiaoSidebarName t={t} />)
-    expect(view.getByText('山桥AI平台')).toBeTruthy()
+    expect(view.getByText('企业AI平台')).toBeTruthy()
     expect(view.queryByText('DSH 本地构建')).toBeNull()
-    expect(view.container.textContent).toBe('山桥AI平台')
+    expect(view.container.textContent).toBe('企业AI平台')
   })
 
   it('renders the slogan and the mark with localized alt text', () => {
@@ -119,5 +120,12 @@ describe('Shanqiao brand plugin', () => {
   it('keeps both dictionaries complete', () => {
     expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
     for (const key of Object.keys(zh) as Array<keyof typeof zh>) expect(en[key]).not.toBe('')
+  })
+
+  it('uses the enterprise platform name in all shipped languages', () => {
+    expect(en.platform).toBe('Enterprise AI Platform')
+    for (const locale of Object.values(brandLocales)) expect(locale.platform).not.toMatch(/shanqiao|山桥|山橋/iu)
+    expect(zh.slogan).toBe('创造 质量 品牌')
+    expect(zh.securityNotice).toBe('温馨提示：当前办公网络处于非涉密网络，严禁传输处理涉密信息！')
   })
 })
