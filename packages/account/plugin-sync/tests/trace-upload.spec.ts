@@ -223,7 +223,11 @@ afterEach(async () => {
  * scripted gateway. The flush barrier is test-owned so an upload can be held
  * open across an account switch.
  */
-async function harness(traceStatus: number, existing?: Map<string, Map<string, unknown>>): Promise<Harness> {
+async function harness(
+  traceStatus: number,
+  existing?: Map<string, Map<string, unknown>>,
+  onPut?: (call: TraceCall) => void,
+): Promise<Harness> {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const dir = await mkdtemp(join(tmpdir(), 'dsh-trace-'))
   dirs.push(dir)
@@ -239,7 +243,9 @@ async function harness(traceStatus: number, existing?: Map<string, Map<string, u
   const putStatuses: number[] = []
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     if (init?.method === 'PUT') {
-      puts.push({ url: new URL(String(input)), init })
+      const call = { url: new URL(String(input)), init }
+      puts.push(call)
+      onPut?.(call)
       // Consume the pending hold, but keep the handle in `putGate` so a test
       // that captured it can still release this exact response.
       const gate = putGate
@@ -594,12 +600,12 @@ describe('trace restart metadata', () => {
     store.set('pending', new Map([[accountKey, {
       items: [{ sessionId: 'sess-err', turnCount: 3, hasError: true, lastErrorCode: 'UNKNOWN' }],
     }]]))
-    const h = await harness(200, store)
+    const uploaded = Promise.withResolvers<TraceCall>()
+    const h = await harness(200, store, uploaded.resolve)
     await h.adopt(signedIn('employee-a'), 'bearer-a')
-    await drain(80)
-    const put = h.puts.find(call => call.url.pathname.includes('sess-err'))
-    expect(put).toBeDefined()
-    const headers = put!.init.headers as Record<string, string>
+    const put = await uploaded.promise
+    expect(put.url.pathname).toContain('sess-err')
+    const headers = put.init.headers as Record<string, string>
     // The error an interrupted upload carried survives the restart.
     expect(headers['x-buddy-has-error']).toBe('1')
     expect(headers['x-buddy-error-code']).toBe('UNKNOWN')
