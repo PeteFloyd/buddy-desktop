@@ -1,6 +1,7 @@
 import { readInstallerLocales, renderInstallerStrings } from './installer-locales.mjs'
 import { officePackageDirectories } from '../../../scripts/libreoffice-packages.mjs'
 import { X509Certificate } from 'node:crypto'
+import { decodeInternalCa } from '../src/internal-ca-certificate.ts'
 import { readFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
@@ -119,6 +120,7 @@ export function createElectronBuilderConfig(
   const buildVersion = resolveDesktopBuildVersion(env, productVersion)
   const packaged = resolveDesktopBuildCommit(env)
   const buddyAuthOrigin = env.BUDDY_AUTH_ORIGIN?.trim()
+  const internalCa = decodeInternalCa(env.BUDDY_INTERNAL_CA_PEM_B64)
   return {
     appId,
     protocols: [{ name: PRODUCT_NAME, schemes: [PRODUCT_SCHEME] }],
@@ -131,6 +133,7 @@ export function createElectronBuilderConfig(
       dshDesktopAppId: appId,
       dshDesktopUpdateChannel: update?.channel ?? 'nightly',
       ...(buddyAuthOrigin === undefined || buddyAuthOrigin === '' ? {} : { dshBuddyAuthOrigin: buddyAuthOrigin }),
+      ...(internalCa === undefined ? {} : { dshBuddyInternalCaPem: internalCa }),
       ...(internal.kind === 'internal' ? { [INTERNAL_UPDATE_PUBLIC_KEY_FIELD]: internal.publicKey } : {}),
       ...(policy === undefined ? {} : { dshMandatoryUpdatePolicy: policy }),
       ...buildVersion === productVersion ? {} : { version: buildVersion },

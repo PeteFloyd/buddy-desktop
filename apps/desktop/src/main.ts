@@ -46,6 +46,10 @@ import type { DesktopMessages } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
 import { desktopUpdateChannel } from './update-channel.ts'
 import { packagedAuthOriginOf, readInternalUpdateSetup } from './updates/internal-update-setup.ts'
+import { internalCaPemOf } from './internal-ca-certificate.ts'
+import { prepareInternalCaEnvironment } from './internal-ca.ts'
+import { createInternalCaVerifier } from './internal-ca-verifier.ts'
+import { getNetSession } from 'electron-updater/out/electronHttpExecutor.js'
 import { DesktopUpdateCoordinator } from './update-coordinator.ts'
 import { prepareDesktopUpdateWindow } from './update-window.ts'
 import { DesktopCommandManager } from './command-management.ts'
@@ -418,6 +422,7 @@ async function main(): Promise<void> {
       DSH_DESKTOP_NODE_EXECUTABLE: resources.node,
       DSH_DESKTOP_PNPM_ENTRY: resources.pnpm,
     }
+    hostEnvironment = await prepareInternalCaEnvironment(manifest, app.getPath('userData'), hostEnvironment)
   }
   let quitting = false
   let startup: Promise<void> | undefined
@@ -717,6 +722,14 @@ async function main(): Promise<void> {
   // the Host needs this default, and must never make the packaged value look
   // absent to the update check below.
   const manifestOrigin = packagedAuthOriginOf(manifest)
+  const internalCa = internalCaPemOf(manifest)
+  if (internalCa !== undefined && manifestOrigin !== undefined && new URL(manifestOrigin).protocol === 'https:') {
+    const verify = createInternalCaVerifier(manifestOrigin, internalCa)
+    // electron-updater uses its own partition, including differential downloads.
+    for (const transport of [session.defaultSession, getNetSession()]) {
+      transport.setCertificateVerifyProc((request, callback) => { callback(verify(request)) })
+    }
+  }
   if (app.isPackaged && process.env.BUDDY_AUTH_ORIGIN === undefined && manifestOrigin !== undefined) {
     // Unsigned builds carry the deployment's gateway default in application metadata.
     // The account service validates the origin before using it.

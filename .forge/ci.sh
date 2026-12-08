@@ -50,6 +50,7 @@ for p in \
   apps/desktop/tests/internal-update-packaging.spec.ts \
   apps/desktop/tests/internal-update-signer.spec.ts \
   apps/desktop/tests/internal-update-gate-real.spec.ts \
+  apps/desktop/tests/internal-ca.spec.ts \
   apps/desktop/tests/update-coordinator.spec.ts \
   apps/desktop/tests/profile-mcp.spec.ts \
   apps/desktop/tests/default-model.spec.ts \

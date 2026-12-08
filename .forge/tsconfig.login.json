@@ -9,6 +9,7 @@
     "lib": ["es2024", "DOM", "DOM.Iterable"]
   },
   "files": [
+    "../apps/desktop/tests/internal-ca.spec.ts",
     "../apps/desktop/src/sso-coordinator.ts",
     "../apps/desktop/src/sso-callback-page.ts",
     "../apps/desktop/src/window-raise.ts",

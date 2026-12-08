@@ -25,6 +25,11 @@ on:
         type: string
         default: ''
         required: false
+      buddy_internal_ca_pem_b64:
+        description: 'Public CA certificate only, not a secret (optional base64 PEM)'
+        type: string
+        default: ''
+        required: false
 
 permissions:
   contents: read
@@ -88,6 +93,7 @@ jobs:
           DSH_DESKTOP_UNSIGNED: '1'
           BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
           BUDDY_UPDATE_PUBLIC_KEY: ${{ inputs.buddy_update_public_key }}
+          BUDDY_INTERNAL_CA_PEM_B64: ${{ inputs.buddy_internal_ca_pem_b64 }}
           BUILD_VERSION: ${{ inputs.build_version }}
         run: |
           $versionArgs = @()
@@ -110,6 +116,7 @@ jobs:
           DSH_DESKTOP_UNSIGNED: '1'
           BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
           BUDDY_UPDATE_PUBLIC_KEY: ${{ inputs.buddy_update_public_key }}
+          BUDDY_INTERNAL_CA_PEM_B64: ${{ inputs.buddy_internal_ca_pem_b64 }}
           BUILD_VERSION: ${{ inputs.build_version }}
         run: |
           $versionArgs = @()
