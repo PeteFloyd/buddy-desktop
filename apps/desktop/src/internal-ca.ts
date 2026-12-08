@@ -22,5 +22,6 @@ export async function prepareInternalCaEnvironment(
   const existing = previous === undefined ? undefined : await readFile(previous, 'utf8').catch(() => undefined)
   const path = join(userData, existing === undefined ? 'internal-ca.pem' : 'internal-ca-bundle.pem')
   await writeFileAtomic(path, existing === undefined ? pem : `${existing.trimEnd()}\n${pem}`, { mode: 0o600, dirMode: 0o700 })
-  return { ...environment, NODE_EXTRA_CA_CERTS: path }
+  return { ...environment, DSH_INTERNAL_CA_FILE: path,
+    ...(/^[\x20-\x7E]+$/u.test(path) ? { NODE_EXTRA_CA_CERTS: path } : {}) }
 }

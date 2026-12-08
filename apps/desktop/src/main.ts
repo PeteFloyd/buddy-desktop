@@ -46,7 +46,7 @@ import type { DesktopMessages } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
 import { desktopUpdateChannel } from './update-channel.ts'
 import { packagedAuthOriginOf, readInternalUpdateSetup } from './updates/internal-update-setup.ts'
-import { internalCaPemOf } from './internal-ca-certificate.ts'
+import { installInternalCa, internalCaPemOf } from './internal-ca-certificate.ts'
 import { prepareInternalCaEnvironment } from './internal-ca.ts'
 import { createInternalCaVerifier } from './internal-ca-verifier.ts'
 import { getNetSession } from 'electron-updater/out/electronHttpExecutor.js'
@@ -723,6 +723,9 @@ async function main(): Promise<void> {
   // absent to the update check below.
   const manifestOrigin = packagedAuthOriginOf(manifest)
   const internalCa = internalCaPemOf(manifest)
+  if (internalCa !== undefined) {
+    installInternalCa(internalCa)
+  }
   if (internalCa !== undefined && manifestOrigin !== undefined && new URL(manifestOrigin).protocol === 'https:') {
     const verify = createInternalCaVerifier(manifestOrigin, internalCa)
     // electron-updater uses its own partition, including differential downloads.

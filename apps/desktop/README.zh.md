@@ -287,7 +287,7 @@ Windows 卸载程序会随应用一起删除 Electron 用户数据目录（`%APP
 
 ## 更新
 
-内网 HTTPS 构建可通过 `BUDDY_INTERNAL_CA_PEM_B64` 向打包流程传入单张公开 PEM CA 证书的 base64，或在 Windows 未签名工作流中填写 `buddy_internal_ca_pem_b64`。私钥、多证书和非法内容会使构建失败。规范化的公开证书保存于应用清单 `dshBuddyInternalCaPem`，企业证书本身不提交到此仓库。Desktop 在 `userData` 中原子落盘证书，并向 Host 注入 `NODE_EXTRA_CA_CERTS`；已有可读额外 CA 文件会合并保留，原文件不被修改。Chromium 默认 session 与 electron-updater session 仅针对构建内置的 HTTPS 网关主机，在验证叶子签名、SAN 和两张证书有效期后信任此 CA；其他主机继续使用系统验证。内部 Ed25519 更新签名仍独立于 TLS 强制校验。
+内网 HTTPS 构建可通过 `BUDDY_INTERNAL_CA_PEM_B64` 向打包流程传入单张公开 PEM CA 证书的 base64，或在 Windows 未签名工作流中填写 `buddy_internal_ca_pem_b64`。私钥、多证书和非法内容会使构建失败。规范化的公开证书保存于应用清单 `dshBuddyInternalCaPem`，企业证书本身不提交到此仓库。Desktop 在 `userData` 中原子落盘证书；已有可读额外 CA 文件会合并保留，原文件不被修改。Host 通过 `DSH_INTERNAL_CA_FILE` 接收完整证书链，在 profile 启动前用 Node 支持 Unicode 路径的文件接口读取，并在内存中追加到默认 Node TLS 根证书池。仅当证书链路径为可打印 ASCII 时覆盖 `NODE_EXTRA_CA_CERTS`，其他路径保留原有值。Host 证书链缺失、不可读或无效时保持严格的默认 TLS 校验。主进程也将内嵌 CA 追加到默认 Node TLS 根证书池，使 Node `fetch` 同样可用。Chromium 默认 session 与 electron-updater session 仅针对构建内置的 HTTPS 网关主机，在验证叶子签名、SAN 和两张证书有效期后信任此 CA；其他主机继续使用系统验证。内部 Ed25519 更新签名仍独立于 TLS 强制校验。
 
 Windows 下载完成后的更新确认说明应用会在安装期间关闭、完成后自动打开，并提示期间不要重复启动。安装器携带 `--updated` 重启应用并直接打开工作区时，壳会将主窗口前置并聚焦一次，不启用永久置顶。启动进入欢迎页时会清除此请求，使后续登录保留正常的激活行为。普通启动和其他平台不执行此前置步骤。
 

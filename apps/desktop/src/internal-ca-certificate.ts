@@ -1,5 +1,14 @@
-/** Public CA parsing shared by packaging and installed Desktop startup. */
+/** Public CA parsing for packaging and Node trust for installed Desktop startup. */
 import { X509Certificate } from 'node:crypto'
+import { getCACertificates, setDefaultCACertificates } from 'node:tls'
+
+/**
+ * Append the validated packaged CA to the main process's existing Node roots.
+ * @param pem - canonical public PEM returned by internalCaPemOf.
+ */
+export function installInternalCa(pem: string): void {
+  setDefaultCACertificates([...new Set([...getCACertificates('default'), pem])])
+}
 
 /**
  * Read exactly one PEM CA certificate; keys, bundles and trailing data are refused.

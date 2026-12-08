@@ -1,7 +1,8 @@
 /** Real certificates and HTTPS handshakes through the shipped CA preparation module. */
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { createServer } from 'node:https'
 import { X509Certificate, createHash, generateKeyPairSync, sign } from 'node:crypto'
@@ -24,6 +25,7 @@ function chain(name: string, san = 'IP:127.0.0.1') {
 }
 const good = chain('good')
 const other = chain('other')
+const untrusted = chain('untrusted')
 
 /** Node reads NODE_EXTRA_CA_CERTS at process start; no mocked TLS transport. */
 async function fetchInChild(url: string, env: NodeJS.ProcessEnv): Promise<number | null> {
@@ -35,6 +37,62 @@ async function fetchInChild(url: string, env: NodeJS.ProcessEnv): Promise<number
 }
 
 describe('Host bundled CA', () => {
+  it('injects a Unicode-path multi-CA bundle into real child fetch and https without losing default roots', async () => {
+    const servers = [good, other, untrusted].map(material =>
+      createServer({ key: material.key, cert: material.cert }, (_req, res) => { res.end('ok') }))
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))))
+    try {
+      const userData = join(dir, '中文用户', '山桥AI平台')
+      mkdirSync(userData, { recursive: true })
+      const previous = join(userData, '原有企业CA.pem')
+      writeFileSync(previous, other.ca)
+      const prepared = await prepareInternalCaEnvironment({ dshBuddyInternalCaPem: good.ca }, userData, { NODE_EXTRA_CA_CERTS: previous })
+      const bootstrap = new URL('../../desktop-host/src/internal-ca.ts', import.meta.url).href
+      const urls = servers.map(server => `https://127.0.0.1:${(server.address() as AddressInfo).port}/health`)
+      const mainCa = join(userData, 'main.pem')
+      writeFileSync(mainCa, good.ca)
+      const invalid = join(userData, 'invalid.pem')
+      writeFileSync(invalid, '-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----')
+      const empty = join(userData, 'empty.pem')
+      writeFileSync(empty, 'no certificates')
+      for (const [file, mode] of [[prepared.DSH_INTERNAL_CA_FILE!, 'valid'], [invalid, 'invalid'],
+        [empty, 'invalid'], [join(userData, 'missing.pem'), 'invalid'], [userData, 'invalid'],
+        [mainCa, 'main']] as const) {
+        const result = await new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+          const child = spawn(process.execPath, ['--import', 'tsx/esm', fileURLToPath(new URL('./fixtures/internal-ca-child.mjs', import.meta.url)),
+            mode === 'main' ? new URL('../src/internal-ca-certificate.ts', import.meta.url).href : bootstrap, mode, ...urls], {
+            env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, DSH_INTERNAL_CA_FILE: file },
+            stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000,
+          })
+          let output = ''
+          child.stdout.on('data', (chunk) => { output += String(chunk) })
+          child.stderr.on('data', (chunk) => { output += String(chunk) })
+          child.once('error', reject)
+          child.once('close', code => resolve({ code, output }))
+        })
+        expect(result.code, result.output).toBe(0)
+        expect(result.output).toContain('HOST_CA_OK\n')
+      }
+    } finally {
+      await Promise.all(servers.map(server => new Promise<void>((resolve) => {
+        server.close(() => resolve()); server.closeAllConnections()
+      })))
+    }
+  })
+
+  it('passes Unicode bundle paths through the Host variable and preserves an existing extra CA path', async () => {
+    const userData = join(dir, '中文用户', '山桥AI平台')
+    const previous = join(dir, '企业证书.pem')
+    writeFileSync(previous, other.ca)
+    for (const environment of [{}, { NODE_EXTRA_CA_CERTS: previous }]) {
+      const trusted = await prepareInternalCaEnvironment({ dshBuddyInternalCaPem: good.ca }, userData, environment)
+      expect(trusted.DSH_INTERNAL_CA_FILE).toBe(join(userData,
+        'NODE_EXTRA_CA_CERTS' in environment ? 'internal-ca-bundle.pem' : 'internal-ca.pem'))
+      expect(trusted.NODE_EXTRA_CA_CERTS).toBe(environment.NODE_EXTRA_CA_CERTS)
+      expect(readFileSync(trusted.DSH_INTERNAL_CA_FILE!, 'utf8')).toContain(good.ca.trim())
+    }
+  })
+
   it('enables a real HTTPS child fetch while untrusted TLS fails', async () => {
     const server = createServer({ key: good.key, cert: good.cert }, (_req, res) => { res.end('ok') })
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
