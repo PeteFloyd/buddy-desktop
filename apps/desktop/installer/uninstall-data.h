@@ -71,7 +71,9 @@ inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
     if (value.empty()) value = L"~/.shanqiao";
     for (auto& character : value) if (character == L'/') character = L'\\';
     const bool absolute = value.size() >= 3 && value[1] == L':' && value[2] == L'\\';
-    if (value == L"~" || value.compare(0, 2, L"~\\") == 0 || !absolute) {
+    // A UNC, root-relative or drive-relative value cannot be safely mapped to a local profile.
+    if (value.front() == L'\\' || (!absolute && value.find(L':') != std::wstring::npos)) return false;
+    if (!absolute) {
         WCHAR buffer[32768];
         DWORD length = GetEnvironmentVariableW(L"USERPROFILE", buffer, ARRAYSIZE(buffer));
         std::wstring profile;
@@ -88,6 +90,16 @@ inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
         else value = profile + L"\\" + value;
     }
     return Normalize(value.c_str(), result);
+}
+
+// Neither the installation nor any cleanup target may own either product's data.
+inline DWORD CheckHomeSeparation(const std::wstring& path, LPCWSTR protectedRoot) {
+    for (LPCWSTR root : {protectedRoot, L"~/.shanqiao", L"~/.dsh"}) {
+        std::wstring home;
+        if (!NormalizeHome(root, home)) return ERROR_INVALID_NAME;
+        if (Contains(path, home) || Contains(home, path)) return ERROR_ACCESS_DENIED;
+    }
+    return ERROR_SUCCESS;
 }
 
 // Listing access takes part in share checks, so the open handle refuses the DELETE access a rename or removal needs.
@@ -151,12 +163,8 @@ inline DWORD Remove(LPCWSTR input, LPCWSTR installation, LPCWSTR protectedRoot, 
     std::wstring path, install;
     if (!Normalize(input, path) || !Normalize(installation, install)) return ERROR_INVALID_NAME;
     if (Contains(path, install) || Contains(install, path)) return ERROR_ACCESS_DENIED;
-    if (protectedRoot && *protectedRoot) {
-        std::wstring home;
-        // An unusable protected root cannot establish separation from retained data.
-        if (!NormalizeHome(protectedRoot, home)) return ERROR_INVALID_NAME;
-        if (Contains(path, home) || Contains(home, path)) return ERROR_ACCESS_DENIED;
-    }
+    const DWORD separation = CheckHomeSeparation(path, protectedRoot);
+    if (separation) return separation;
     struct ComScope {
         HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         ~ComScope() { if (SUCCEEDED(result)) CoUninitialize(); }
@@ -202,11 +210,13 @@ inline DWORD Remove(LPCWSTR input, LPCWSTR installation, LPCWSTR protectedRoot, 
 
 // Remove the ordinary, empty directories between a removed path and its stop ancestor.
 // A linked or populated parent ends the walk; the stop directory itself is never removed.
-inline DWORD RemoveEmptyParents(LPCWSTR input, LPCWSTR stopInput) {
+inline DWORD RemoveEmptyParents(LPCWSTR input, LPCWSTR stopInput, LPCWSTR protectedRoot = nullptr) {
     std::wstring path, stop;
     if (!Normalize(input, path) || !Normalize(stopInput, stop)) return ERROR_INVALID_NAME;
     if (!Contains(stop, path) || _wcsicmp(stop.c_str(), path.c_str()) == 0) return ERROR_ACCESS_DENIED;
     for (size_t end = path.rfind(L'\\'); end != std::wstring::npos && end > stop.size(); end = path.rfind(L'\\', end - 1)) {
+        const DWORD separation = CheckHomeSeparation(path.substr(0, end), protectedRoot);
+        if (separation) return separation;
         const std::wstring parent = L"\\\\?\\" + path.substr(0, end);
         const DWORD attributes = GetFileAttributesW(parent.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError();

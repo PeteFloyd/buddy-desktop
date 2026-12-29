@@ -1,4 +1,7 @@
 /** Pinned electron-updater integration for transport, cold downloads and cache hits. */
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { isAbsolute } from 'node:path'
 import type { AppUpdater } from 'electron-updater'
 import { DesktopUpdateHttpExecutor } from './http-executor.ts'
 import { INTERNAL_UPDATE_PUBLISHER_NAME } from '../internal-update-contracts.ts'
@@ -31,4 +34,16 @@ export function installInternalSignature(updater: AppUpdater, verify: (path: str
 export function downloadedUpdatePath(updater: object): string | undefined {
   const owner = updater as { downloadedUpdateHelper?: { _file?: string } | null }
   return owner.downloadedUpdateHelper?._file
+}
+
+/**
+ * Private feeds contain a single per-user NSIS executable. NsisUpdater schedules
+ * app.quit before its asynchronous launch can report an error, so wait for the OS here.
+ * @param path - Absolute path just verified against the signed release.
+ */
+export async function launchInternalInstaller(path: string): Promise<void> {
+  if (!isAbsolute(path)) throw new Error('desktop update: installer path must be absolute')
+  const child = spawn(path, ['--updated', '/S', '--force-run'], { detached: true, stdio: 'ignore', windowsHide: true })
+  await once(child, 'spawn')
+  child.unref()
 }

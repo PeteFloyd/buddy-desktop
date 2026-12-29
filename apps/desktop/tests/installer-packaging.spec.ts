@@ -29,6 +29,8 @@ describe('installer preparation preserves application dependencies', () => {
     expect(config.files).toContainEqual(expect.objectContaining({ to: 'dsh/node_modules' }))
     expect(config.extraResources).not.toContainEqual(expect.objectContaining({ to: 'dsh' }))
     expect(config.directories.output).toContain('linux-x64')
+    const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { desktopName: string }
+    expect(manifest.desktopName).toBe('shanqiao-ai-platform.desktop')
     expect(config.extraMetadata).not.toHaveProperty('dshMandatoryUpdatePolicy')
   })
 

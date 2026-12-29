@@ -123,6 +123,13 @@ Function InstallerPreflight
     ${If} $InstallerError != ""
         Return
     ${EndIf}
+    ReadEnvStr $1 SHANQIAO_HOME
+    StrCpy $0 -1
+    System::Call '$PLUGINSDIR\window-frame.dll::InstallerCheckHome(w "$InstallerPath", w r1) i.r0 ?c'
+    ${If} $0 != 0
+        StrCpy $InstallerError "$(INSTALLER_PATH_INVALID)"
+        Return
+    ${EndIf}
     StrCpy $INSTDIR $InstallerPath
     ReadRegStr $0 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
     ${If} $0 != $INSTDIR

@@ -3,13 +3,17 @@
 // including the cache hit that never reaches electron-updater's own callback.
 
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AppUpdater } from 'electron-updater'
 import type { DesktopUpdateState } from '../src/ipc.ts'
 import type { InternalUpdateVerificationTarget } from '../src/updates/internal-update-contracts.ts'
 import type { InternalUpdateGate } from '../src/update-coordinator.ts'
 
-vi.mock('electron', () => ({ app: { isPackaged: false } }))
+const quit = vi.hoisted(() => vi.fn())
+vi.mock('electron', () => ({ app: { isPackaged: false, quit } }))
 vi.mock('electron-updater', () => ({
   default: { autoUpdater: { autoDownload: true, autoInstallOnAppQuit: true } },
 }))
@@ -158,6 +162,36 @@ describe('internal update gate', () => {
     expect(state).toMatchObject({ phase: 'error', failedOperation: 'install' })
     expect(state.phase === 'error' ? state.message : '').toContain('sha512-mismatch')
     expect(f.quitAndInstallSpy).not.toHaveBeenCalled()
+  })
+
+  it('keeps the Host recoverable if the OS refuses launch and permits another channel', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'private-update-'))
+    try {
+      quit.mockClear()
+      const f = fixture(gate().value, join(dir, 'missing.exe'))
+      await f.coordinator.check()
+      await f.coordinator.download(VERSION)
+      expect(await f.coordinator.install(VERSION)).toMatchObject({ phase: 'error', failedOperation: 'install', message: expect.stringContaining('ENOENT') })
+      expect(quit).not.toHaveBeenCalled()
+      expect(f.quitAndInstallSpy).not.toHaveBeenCalled()
+      await expect(f.coordinator.switchChannel('stable', async () => {})).resolves.toBe('applied')
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it.skipIf(process.platform === 'win32')('launches the verified path with silent restart flags before quitting', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'private-update-'))
+    try {
+      quit.mockClear()
+      const path = join(dir, '山桥 AI.exe')
+      writeFileSync(path, '#!/bin/sh\necho "$@" > "$0.args"\n', { mode: 0o700 })
+      const f = fixture(gate().value, path)
+      await f.coordinator.check()
+      await f.coordinator.download(VERSION)
+      expect(await f.coordinator.install(VERSION)).toEqual({ phase: 'installing', version: VERSION })
+      expect(quit).toHaveBeenCalledOnce()
+      expect(f.quitAndInstallSpy).not.toHaveBeenCalled()
+      await vi.waitFor(() => { expect(readFileSync(`${path}.args`, 'utf8').trim()).toBe('--updated /S --force-run') })
+    } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 
   it('refuses when the library reports no downloaded path at all', async () => {

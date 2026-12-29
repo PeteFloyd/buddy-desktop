@@ -37,6 +37,12 @@ static HRESULT ApplyInstallerDwmFrame(HWND window) {
 
 using namespace Gdiplus;
 
+extern "C" __declspec(dllexport) DWORD __cdecl InstallerCheckHome(LPCWSTR directory, LPCWSTR protectedRoot) {
+    std::wstring path;
+    if (!uninstall_data::Normalize(directory, path)) return ERROR_INVALID_NAME;
+    return uninstall_data::CheckHomeSeparation(path, protectedRoot);
+}
+
 // Returns whether the UTF-8 report was saved; failure still presents the original error unless silent.
 extern "C" __declspec(dllexport) int __cdecl InstallerReportDirectoryFailure(
     HWND parent, DWORD error, LPCWSTR source, LPCWSTR destination, DWORD restoreError, LPCWSTR backup,
@@ -90,8 +96,8 @@ extern "C" __declspec(dllexport) DWORD __cdecl UninstallRemoveData(LPCWSTR path,
 }
 
 // Returns a Win32 error code; only ordinary empty directories strictly below the stop directory are removed.
-extern "C" __declspec(dllexport) DWORD __cdecl UninstallRemoveEmptyParents(LPCWSTR path, LPCWSTR stop) {
-    return uninstall_data::RemoveEmptyParents(path, stop);
+extern "C" __declspec(dllexport) DWORD __cdecl UninstallRemoveEmptyParents(LPCWSTR path, LPCWSTR stop, LPCWSTR protectedRoot) {
+    return uninstall_data::RemoveEmptyParents(path, stop, protectedRoot);
 }
 
 // Match the affected executable, not another user's or directory's same-named application.

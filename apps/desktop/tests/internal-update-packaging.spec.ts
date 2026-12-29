@@ -167,6 +167,17 @@ describe('builder config matrix', () => {
 })
 
 describe('--check validation', () => {
+  it('uses the CLI signing mode before builder variables exist', async () => {
+    const { parseDesktopPackageInvocation } = await import('../scripts/package-target.ts')
+    const { validateDesktopPackageEnvironment } = await import('../scripts/desktop-package-environment.mjs')
+    const request = parseDesktopPackageInvocation(['win-x64', '--check', '--unsigned'], 'win32', 'x64')
+    const env = { BUDDY_AUTH_ORIGIN: ORIGIN, BUDDY_UPDATE_PUBLIC_KEY: publicKey() }
+    validateDesktopPackageEnvironment(env, request.target, request)
+    expect(() => validateDesktopPackageEnvironment({ BUDDY_AUTH_ORIGIN: ORIGIN }, request.target, request)).toThrow(/PUBLIC_KEY/u)
+    const signed = parseDesktopPackageInvocation(['win-x64', '--check'], 'win32', 'x64')
+    expect(() => validateDesktopPackageEnvironment({ ...env, DSH_DESKTOP_UNSIGNED: '1' }, signed.target, signed)).toThrow(/unsigned/u)
+  })
+
   it('rejects an inconsistent internal request before preparing anything', async () => {
     const { validateDesktopPackageEnvironment } = await import(ENV_URL) as unknown as EnvModule
     const key = publicKey()

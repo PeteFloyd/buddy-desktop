@@ -52,7 +52,18 @@ int wmain(int argc, wchar_t** argv) {
     // A protected root overlapping the target in either direction, or an unusable one, stops removal.
     assert(uninstall_data::Remove(cache.c_str(), installation.c_str(), data.c_str()) == ERROR_ACCESS_DENIED);
     assert(uninstall_data::Remove(data.c_str(), installation.c_str(), cache.c_str()) == ERROR_ACCESS_DENIED);
-    assert(uninstall_data::Remove(cache.c_str(), installation.c_str(), L"relative\\home") == ERROR_INVALID_NAME);
+    std::wstring userRoot, relative, home;
+    assert(uninstall_data::NormalizeHome(L"~", userRoot));
+    assert(uninstall_data::NormalizeHome(L"relative\\home", relative));
+    assert(uninstall_data::NormalizeHome(L"~/relative/home", home) && relative == home);
+    assert(uninstall_data::CheckHomeSeparation(relative, L"relative/home") == ERROR_ACCESS_DENIED);
+    assert(uninstall_data::NormalizeHome(nullptr, home) && home == userRoot + L"\\.shanqiao");
+    for (auto name : {L"~/.shanqiao", L"~/.dsh"}) {
+        assert(uninstall_data::NormalizeHome(name, home));
+        assert(uninstall_data::CheckHomeSeparation(home, nullptr) == ERROR_ACCESS_DENIED);
+        assert(uninstall_data::CheckHomeSeparation(home + L"\\nested", L"custom") == ERROR_ACCESS_DENIED);
+        assert(uninstall_data::CheckHomeSeparation(userRoot, L" ") == ERROR_ACCESS_DENIED);
+    }
     std::wstring slashHome = cache;
     for (auto& character : slashHome) if (character == L'\\') character = L'/';
     assert(uninstall_data::Remove(data.c_str(), installation.c_str(), slashHome.c_str()) == ERROR_ACCESS_DENIED);
@@ -139,7 +150,7 @@ int wmain(int argc, wchar_t** argv) {
 
     // Both spellings resolve inside USERPROFILE, and Shanqiao's default protects
     // its own root; the legacy DSH home is never the default here.
-    for (auto home : {L"C:/HarnessHome", L"~/.shanqiao", L"~\\.shanqiao", L"~/.dsh", L" \t "}) {
+    for (auto home : {L"C:/HarnessHome", L"relative/home", L"~/.shanqiao", L"~\\.shanqiao", L"~/.dsh", L" \t "}) {
         assert(CreateDirectoryW(installation.c_str(), nullptr));
         void* alternate = UninstallBegin(report.c_str());
         assert(alternate);
@@ -152,7 +163,7 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring slashInstall = installation;
     for (auto& character : slashInstall) if (character == L'\\') character = L'/';
     assert(UninstallPrepare(protectedSession, installation.c_str(), slashInstall.c_str()) == ERROR_ACCESS_DENIED);
-    assert(UninstallPrepare(protectedSession, installation.c_str(), L"relative/home") == ERROR_INVALID_NAME);
+    assert(UninstallPrepare(protectedSession, installation.c_str(), L"C:relative/home") == ERROR_INVALID_NAME);
     UninstallPersist(protectedSession);
     reportFile = CreateFileW(report.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     assert(reportFile != INVALID_HANDLE_VALUE);
@@ -160,7 +171,7 @@ int wmain(int argc, wchar_t** argv) {
     assert(ReadFile(reportFile, contents, sizeof(contents) - 1, &length, nullptr));
     CloseHandle(reportFile);
     assert(strstr(contents, "Validate SHANQIAO_HOME"));
-    assert(strstr(contents, "relative/home"));
+    assert(strstr(contents, "C:relative/home"));
     assert(DeleteFileW(report.c_str()));
     assert(RemoveDirectoryW(installation.c_str()));
 

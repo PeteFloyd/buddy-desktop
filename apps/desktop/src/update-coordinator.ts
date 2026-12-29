@@ -6,7 +6,7 @@ import { app } from 'electron'
 import electronUpdater, { type AppUpdater, type ProgressInfo, type UpdateInfo, type UpdateCheckResult } from 'electron-updater'
 import { gt, valid } from 'semver'
 import type { DesktopUpdateState } from './ipc.ts'
-import { installUpdateTransport, installInternalSignature, downloadedUpdatePath } from './updates/electron-updater/internal.ts'
+import { installUpdateTransport, installInternalSignature, downloadedUpdatePath, launchInternalInstaller } from './updates/electron-updater/internal.ts'
 import type { ParsedInternalUpdateTarget } from './updates/internal-signature.ts'
 import type { InternalUpdateVerificationTarget } from './updates/internal-update-contracts.ts'
 import { installDesktopUpdateProvider } from './updates/electron-updater/provider.ts'
@@ -257,11 +257,17 @@ export class DesktopUpdateCoordinator {
         if (!await this.beforeRestart()) return this.setState({ phase: 'ready', version })
         this.assertLive()
         // Includes cache hits. Confirmation, admission lock and Host shutdown have already completed.
-        await this.assertInternalArtifact('install')
+        const installer = await this.assertInternalArtifact('install')
         this.assertLive()
         if (this.current.phase !== 'installing') return this.current
-        this.release = { kind: 'handed-off', version }
-        this.updater.quitAndInstall(true, true)
+        if (installer !== undefined) {
+          await launchInternalInstaller(installer)
+          this.release = { kind: 'handed-off', version }
+          app.quit()
+        } else {
+          this.release = { kind: 'handed-off', version }
+          this.updater.quitAndInstall(true, true)
+        }
         return this.current
       } catch (error) {
         if (this.current.phase === 'error' && this.current.failedOperation === 'install') return this.current
@@ -281,7 +287,7 @@ export class DesktopUpdateCoordinator {
       .then(() => { this.updater.off('error', this.onError) })
   }
 
-  private async assertInternalArtifact(stage: 'download' | 'install'): Promise<void> {
+  private async assertInternalArtifact(stage: 'download' | 'install'): Promise<string | undefined> {
     const gate = this.internalVerifier
     if (!gate) return
     const bound = this.internalTarget
@@ -292,6 +298,7 @@ export class DesktopUpdateCoordinator {
       const result = await gate.verify(path, bound.target)
       if (!result.ok) throw new Error(`desktop update: ${result.reason}`)
       if (path !== downloadedUpdatePath(this.updater)) throw new Error('desktop update: installer path changed')
+      return path
     } catch (error) {
       this.release = { kind: 'none' }
       this.internalTarget = undefined

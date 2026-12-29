@@ -100,7 +100,14 @@ it('keeps both home trees out of Electron cache cleanup and rejects uninstaller 
   expect(data).toContain('if (value.empty()) value = L"~/.shanqiao"')
   expect(data).toContain('GetEnvironmentVariableW(L"USERPROFILE"')
   expect(data).toContain('Contains(path, home) || Contains(home, path)')
-  expect(data).not.toMatch(/L"(?:DSH_HOME|~\/.dsh)"/u)
+  expect(data).not.toContain('L"DSH_HOME"')
+  expect(data).toContain('{protectedRoot, L"~/.shanqiao", L"~/.dsh"}')
+  const preflight = readFileSync(new URL('../installer/path.nsh', import.meta.url), 'utf8')
+  expect(preflight).toContain('ReadEnvStr $1 SHANQIAO_HOME')
+  expect(preflight).toContain('::InstallerCheckHome(w "$InstallerPath", w r1)')
+  for (const file of ['window-frame.cpp', 'uninstall-report.h', 'uninstall-data.h']) {
+    expect(readFileSync(new URL(`../installer/${file}`, import.meta.url), 'utf8')).toContain('CheckHomeSeparation(path, protectedRoot)')
+  }
   expect(cli).toContain('"%DSH_CANDIDATE:~0,9%"=="Uninstall"')
   expect(cli).not.toContain('山桥')
 })

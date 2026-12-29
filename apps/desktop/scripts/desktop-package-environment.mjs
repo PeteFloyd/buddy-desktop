@@ -126,7 +126,7 @@ function requireReadableFile(environment, name) {
  * @returns {void}
  */
 export function validateDesktopPackageEnvironment(environment, target, options = {}) {
-  const internal = resolveInternalUpdateRequest(environment, target)
+  const internal = resolveInternalUpdateRequest({ ...environment, DSH_DESKTOP_UNSIGNED: options.unsigned ? '1' : '0' }, target)
   if (internal.kind === 'invalid') throw new Error(`desktop package: ${internal.reason}`)
   decodeInternalCa(environment.BUDDY_INTERNAL_CA_PEM_B64)
   resolveDesktopTargetBuildPaths(environment, target.platform, target.arch)

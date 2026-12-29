@@ -8,7 +8,7 @@
     "name": "Hangzhou DeepSeek Artificial Intelligence Co., Ltd."
   },
   "type": "module",
-  "desktopName": "deepseek-harness.desktop",
+  "desktopName": "shanqiao-ai-platform.desktop",
   "main": "lib/main.js",
   "scripts": {
     "test:packaged-chat": "node tests/packaged-chat/smoke.mjs",

@@ -58,7 +58,7 @@ inline UINT Width(HWND parent) {
 }
 inline bool Save(HWND parent, Session& session, LPCWSTR caption, LPCWSTR failed) {
     for (;;) {
-        WCHAR filename[32768] = L"DeepSeek-Harness-uninstall-report.txt";
+        WCHAR filename[32768] = L"Shanqiao-AI-Platform-uninstall-report.txt";
         OPENFILENAMEW picker{};
         picker.lStructSize = sizeof(picker);
         picker.hwndOwner = parent;
@@ -172,13 +172,9 @@ inline int Show(HWND parent, Session& session, int mode, LPCWSTR title, LPCWSTR 
 inline DWORD Prepare(Session& session, LPCWSTR directory, LPCWSTR protectedRoot, bool& homeFailure) {
     std::wstring path;
     if (!uninstall_data::Normalize(directory, path)) return ERROR_INVALID_NAME;
-    if (protectedRoot && *protectedRoot) {
-        homeFailure = true;
-        std::wstring home;
-        if (!uninstall_data::NormalizeHome(protectedRoot, home)) return ERROR_INVALID_NAME;
-        if (uninstall_data::Contains(path, home) || uninstall_data::Contains(home, path)) return ERROR_ACCESS_DENIED;
-        homeFailure = false;
-    }
+    const DWORD separation = uninstall_data::CheckHomeSeparation(path, protectedRoot);
+    homeFailure = separation != ERROR_SUCCESS;
+    if (separation) return separation;
     const KNOWNFOLDERID* folders[] = {&FOLDERID_Profile, &FOLDERID_RoamingAppData, &FOLDERID_LocalAppData,
         &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads, &FOLDERID_Pictures, &FOLDERID_Music,
         &FOLDERID_Videos, &FOLDERID_Public, &FOLDERID_ProgramData, &FOLDERID_Windows, &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86};
@@ -247,7 +243,7 @@ extern "C" __declspec(dllexport) uninstall_report::Session* __cdecl UninstallBeg
 extern "C" __declspec(dllexport) DWORD __cdecl UninstallPrepare(uninstall_report::Session* session, LPCWSTR path, LPCWSTR home) {
     bool homeFailure = false;
     const DWORD error = uninstall_report::Prepare(*session, path, home, homeFailure);
-    if (error) uninstall_report::Add(*session, homeFailure ? L"Validate SHANQIAO_HOME; no deletion started" : L"Validate removal scope; no deletion started", homeFailure ? home : path, error);
+    if (error) uninstall_report::Add(*session, homeFailure ? L"Validate SHANQIAO_HOME; no deletion started" : L"Validate removal scope; no deletion started", homeFailure && home && *home ? home : path, error);
     return error;
 }
 extern "C" __declspec(dllexport) DWORD __cdecl UninstallPayload(uninstall_report::Session* session, LPCWSTR path, LPCWSTR executable, LPCWSTR uninstaller) {
