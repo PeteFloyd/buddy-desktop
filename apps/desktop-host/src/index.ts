@@ -1,3 +1,4 @@
+import './internal-ca.ts'
 /** Launch the Desktop profile through the Web application and report its URL to Electron. */
 
 import { delimiter, isAbsolute, join } from 'node:path'

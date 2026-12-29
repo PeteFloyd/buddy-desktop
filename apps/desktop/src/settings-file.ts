@@ -78,9 +78,10 @@ function needsInitialization(current: Extract<DesktopSettingsRead, { kind: 'read
     && (current.document.version !== DESKTOP_SETTINGS_VERSION || current.fields.channel.kind === 'absent')
 }
 
-function migrateLegacyDocument(document: DesktopSettingsDocument): DesktopSettingsDocument {
+function migrateLegacyDocument(document: DesktopSettingsDocument, privateFeed: boolean): DesktopSettingsDocument {
   if (document.updates === undefined) return { ...document, version: DESKTOP_SETTINGS_VERSION }
   const { channelUnlocked: _legacyUnlocked, ...updates } = document.updates
+  if (privateFeed) return { ...document, version: DESKTOP_SETTINGS_VERSION, updates }
   const migratedUpdates = updates.channel === 'nightly' ? { ...updates, channel: 'stable' as const } : updates
   return { ...document, version: DESKTOP_SETTINGS_VERSION, updates: migratedUpdates }
 }
@@ -108,7 +109,7 @@ export class DesktopSettingsFile {
   readonly path: string
 
   /** @param userData - Electron userData, independent of Host and DSH_HOME. */
-  constructor(userData: string) { this.path = desktopSettingsPath(userData) }
+  constructor(userData: string, private readonly privateFeed = false) { this.path = desktopSettingsPath(userData) }
 
   /** @returns Fresh file and field states; performs no creation or repair. */
   async read(): Promise<DesktopSettingsRead> {
@@ -146,7 +147,7 @@ export class DesktopSettingsFile {
    * @param defaultChannel - Package channel to persist only when no channel is present.
    * @returns Current file state after creation or migration, or a structured failure.
    */
-  async initialize(defaultChannel: 'stable' | 'develop' = 'stable'): Promise<DesktopSettingsRead> {
+  async initialize(defaultChannel: DesktopUpdatePreferences['channel'] = 'stable'): Promise<DesktopSettingsRead> {
     const current = await this.read()
     if (current.kind === 'error') return current
     if (current.kind === 'ready' && !needsInitialization(current)) {
@@ -172,7 +173,7 @@ export class DesktopSettingsFile {
     if (result.kind === 'error') throw result.error
   }
 
-  private async mutate(request: { kind: 'initialize'; defaultChannel: 'stable' | 'develop' } | { kind: 'save'; updates: Partial<DesktopUpdatePreferences> }): Promise<DesktopSettingsRead> {
+  private async mutate(request: { kind: 'initialize'; defaultChannel: DesktopUpdatePreferences['channel'] } | { kind: 'save'; updates: Partial<DesktopUpdatePreferences> }): Promise<DesktopSettingsRead> {
     let effect: 'unchanged' | 'unknown' | 'written' = 'unchanged'
     try {
       await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
@@ -183,7 +184,7 @@ export class DesktopSettingsFile {
           if (current.kind === 'ready') {
             if (!needsInitialization(current)) return current
             const document = current.document.version === DESKTOP_SETTINGS_VERSION
-              ? current.document : migrateLegacyDocument(current.document)
+              ? current.document : migrateLegacyDocument(current.document, this.privateFeed)
             const next = current.fields.channel.kind === 'absent'
               ? { ...document, updates: { ...document.updates, channel: request.defaultChannel } }
               : document
@@ -205,7 +206,7 @@ export class DesktopSettingsFile {
           return this.inspect(next)
         }
         const previous = current.kind === 'ready' ? current.document : {}
-        const document = previous.version === DESKTOP_SETTINGS_VERSION ? previous : migrateLegacyDocument(previous)
+        const document = previous.version === DESKTOP_SETTINGS_VERSION ? previous : migrateLegacyDocument(previous, this.privateFeed)
         const next = { ...document, version: DESKTOP_SETTINGS_VERSION, updates: { ...document.updates, ...request.updates } }
         const raw = `${JSON.stringify(next, null, 2)}\n`
         effect = 'unknown'

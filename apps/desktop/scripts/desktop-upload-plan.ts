@@ -15,6 +15,9 @@ import {
   resolveDesktopAutoUpdateConfig,
   resolveDesktopUploadConfig,
 } from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
+import {
+  desktopContentDisposition,
+} from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
 import { desktopTargetBuildPaths, desktopTargetPlatform } from './desktop-build-paths.mjs'
 import { validateDesktopBuildVersion } from './desktop-build-version.mjs'
 
@@ -229,13 +232,13 @@ export async function validateDesktopUploadFiles(targetName: DesktopPackageTarge
     throw new Error(`desktop upload: ${metadataFilename}.files must contain exactly one target update file`)
   }
 
-  const base = `deepseek-harness-${buildVersion}-${targetName}`
   const updaterInfo = updateFileInfo(metadata.files[0], `${metadataFilename}.files[0]`, desktopUpdatePayloadFilename(buildVersion, targetName))
   if (target.platform === 'linux' && (object(metadata.files[0], 'files[0]').url !== updaterInfo.filename
     || (metadata.path !== undefined && metadata.path !== updaterInfo.filename)
     || (metadata.sha512 !== undefined && metadata.sha512 !== updaterInfo.sha512))) {
     throw new Error('desktop upload: Linux metadata does not identify the AppImage')
   }
+  const base = basename(updaterInfo.filename, target.platform === 'darwin' ? '.zip' : '.exe')
   const updaterPath = await verifyChecksummedArtifact(artifactsRoot, updaterInfo)
   const artifacts: DesktopUploadArtifact[] = []
   const binaryPrefix = update.binaryKeyPrefix
@@ -291,7 +294,7 @@ export async function validateDesktopUploadFiles(targetName: DesktopPackageTarge
     version: buildVersion,
     publicUrl: options.latest ? `${update.origin}/${latestKey}` : update.publicUrl,
     artifacts: options.latest ? [{ ...installerArtifact, filename: latestFilename, key: latestKey,
-      contentDisposition: `attachment; filename="${installerArtifact.filename}"` }] : artifacts,
+      contentDisposition: desktopContentDisposition(installerArtifact.filename) }] : artifacts,
     ...typeof buildRecord.commit === 'string' ? { commit: buildRecord.commit } : {},
     ...typeof buildRecord.dirty === 'boolean' ? { dirty: buildRecord.dirty } : {},
   }

@@ -7,7 +7,8 @@ import { desktopPublishTargetSchema } from './desktop-publish-targets.ts'
 import { z } from 'zod'
 
 const positiveId = z.string().regex(/^[1-9]\d*$/u)
-const filename = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u)
+// The Chinese product name is a single file component across all targets.
+const filename = z.string().max(255).regex(/^[\p{L}0-9][\p{L}0-9._-]*$/u)
 const sourceSchema = z.strictObject({
   repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/u),
   runId: positiveId,

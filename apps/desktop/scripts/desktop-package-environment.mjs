@@ -1,3 +1,4 @@
+import { PRODUCT_APP_ID } from './desktop-product-identity.mjs'
 /** Select local test defaults or platform release settings without changing the caller's environment. */
 
 import { accessSync, constants, statSync } from 'node:fs'
@@ -8,6 +9,8 @@ import { resolveDesktopAppId, resolveMacOSNotarizationEnvironment, resolveMacOSS
 import { resolveDesktopAutoUpdateConfig } from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
 import { createWindowsTokenSigner } from './windows-sign.mjs'
 import { resolveDesktopPolicyEnvironment } from './desktop-policy-environment.mjs'
+import { resolveInternalUpdateRequest } from './internal-app-update-config.mjs'
+import { decodeInternalCa } from '../src/internal-ca-certificate.ts'
 import { validateMacOSSignatureCacheDirectory } from './macos-signature-cache-directory.mjs'
 import { resolveMacOSPackageSettings } from './macos-package-settings.mjs'
 import { resolveWindowsSignatureCacheDirectory } from './windows-signature-cache-directory.mjs'
@@ -29,7 +32,7 @@ const AMBIENT_RELEASE_SETTING = /^(?:DSH_DESKTOP_(?:APP_ID|AUTO_UPDATE_ENV|MANDA
 export function localUnsignedPackageEnvironment(environment = process.env) {
   return {
     ...Object.fromEntries(Object.entries(environment).filter(([name]) => !AMBIENT_RELEASE_SETTING.test(name))),
-    DSH_DESKTOP_APP_ID: 'com.deepseek.harness',
+    DSH_DESKTOP_APP_ID: PRODUCT_APP_ID,
     DSH_DESKTOP_UNSIGNED: '1',
   }
 }
@@ -123,6 +126,9 @@ function requireReadableFile(environment, name) {
  * @returns {void}
  */
 export function validateDesktopPackageEnvironment(environment, target, options = {}) {
+  const internal = resolveInternalUpdateRequest(environment, target)
+  if (internal.kind === 'invalid') throw new Error(`desktop package: ${internal.reason}`)
+  decodeInternalCa(environment.BUDDY_INTERNAL_CA_PEM_B64)
   resolveDesktopTargetBuildPaths(environment, target.platform, target.arch)
   resolveDesktopAppId(environment)
   resolveNpmRegistry(environment)
@@ -133,7 +139,7 @@ export function validateDesktopPackageEnvironment(environment, target, options =
     }
     return
   }
-  if (target.platform !== 'darwin' || !options.unsigned) resolveDesktopPolicyEnvironment(environment)
+  if (!options.unsigned) resolveDesktopPolicyEnvironment(environment)
   if (target.platform === 'darwin') resolveMacOSPackageSettings(environment)
   else resolveWindowsPackageSettings(environment)
   if (options.unsigned) return

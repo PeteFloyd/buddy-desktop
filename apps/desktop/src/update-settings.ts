@@ -25,8 +25,8 @@ export class DesktopUpdateSettings {
    * @param userData - Electron userData, independent of Host and DSH_HOME.
    * @param defaultChannel - Public channel used when the settings contain no selection.
    */
-  constructor(userData: string, private readonly defaultChannel: 'stable' | 'develop' = 'stable') {
-    this.file = new DesktopSettingsFile(userData)
+  constructor(userData: string, private readonly defaultChannel: DesktopUpdateChannel = 'stable', private readonly privateFeed = false) {
+    this.file = new DesktopSettingsFile(userData, privateFeed)
     this.path = this.file.path
   }
 
@@ -43,6 +43,10 @@ export class DesktopUpdateSettings {
       && result.fields.channelUnlocked.kind === 'valid'
       && result.fields.channelUnlocked.value
     const selected = result.fields.channel.kind === 'valid' ? result.fields.channel.value : this.defaultChannel
+    if (this.privateFeed) {
+      if (selected === 'develop') return { kind: 'error', error: new DesktopSettingsFileError({ kind: 'invalid', reason: 'field', field: 'channel' }, this.path) }
+      return { kind: 'ready', channel: selected, unlocked: unlocked || selected === 'nightly', configVersion }
+    }
     const channel: DesktopUpdateChannel = selected === 'nightly' && !unlocked ? 'stable' : selected
     return { kind: 'ready', channel, unlocked, configVersion }
   }
@@ -55,6 +59,7 @@ export class DesktopUpdateSettings {
    * Uncertain writes reject without retry; diagnostics are appended to settings.json.save.jsonl.
    */
   async save(channel: DesktopUpdateChannel, unlocked: boolean): Promise<void> {
+    if (this.privateFeed && channel === 'develop') throw new Error('unsupported private channel')
     try { await this.file.saveUpdates({ channel, channelUnlocked: unlocked }) } catch (error) {
       if (!(error instanceof DesktopSettingsFileError) || error.problem.kind !== 'write') throw error
       const entry = {

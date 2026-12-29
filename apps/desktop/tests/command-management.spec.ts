@@ -28,7 +28,7 @@ it.each([
   const destination = {
     darwin: '/usr/local/bin/dsh',
     linux: '/home/user/.local/bin/dsh',
-    win32: 'C:\\Users\\user\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd',
+    win32: 'C:\\Users\\user\\AppData\\Local\\Programs\\山桥AI平台\\resources\\runtime\\cli\\bin\\dsh.cmd',
   }[platform]
   const other = platform === 'win32' ? 'C:\\Program Files\\nodejs\\dsh.cmd' : '/opt/homebrew/bin/dsh'
   const image = platform === 'linux' ? { appImage: '/home/测试/Downloads/$& beta.AppImage' } : {}

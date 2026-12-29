@@ -13,8 +13,8 @@ export interface DesktopSettings {
  * @param defaultChannel - Package default for installations without a saved channel.
  * @returns Resolved startup preferences. The Linux tray defaults on and the test-auth popup defaults off.
  */
-export async function readDesktopSettings(userData: string, defaultChannel: 'stable' | 'develop' = 'stable'): Promise<DesktopSettings> {
-  const file = new DesktopSettingsFile(userData)
+export async function readDesktopSettings(userData: string, defaultChannel: DesktopUpdatePreferences['channel'] = 'stable', privateFeed = false): Promise<DesktopSettings> {
+  const file = new DesktopSettingsFile(userData, privateFeed)
   const initialized = await file.initialize(defaultChannel)
   const writeError = initialized.kind === 'error' && initialized.error.problem.kind === 'write' ? initialized.error : undefined
   const result = writeError ? await file.read() : initialized

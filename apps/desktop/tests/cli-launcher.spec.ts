@@ -19,17 +19,20 @@ function fixture() {
     await Promise.allSettled(exits)
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   })
-  const application = join(root, 'Application 中文 with spaces.app')
+  const application = join(root, 'Application 中文 with spaces!app.app')
   const platform = process.platform
   if (platform !== 'darwin' && platform !== 'linux' && platform !== 'win32') throw new Error(`unsupported test host ${platform}`)
   const resources = join(application, ...platform === 'darwin' ? ['Contents', 'Resources'] : ['resources'])
   const cli = join(resources, 'runtime', 'cli')
   prepareDesktopCli(cli, platform)
-  const executablePath = { darwin: ['Contents', 'MacOS', 'DeepSeek Harness'], linux: ['deepseek-harness'], win32: ['DeepSeek Harness.exe'] }[platform]
+  const executablePath = { darwin: ['Contents', 'MacOS', '山桥AI平台'], linux: ['shanqiao-ai-platform'], win32: ['山桥AI平台.exe'] }[platform]
   const electron = join(application, ...executablePath)
   mkdirSync(dirname(electron), { recursive: true })
   if (platform === 'win32') copyFileSync(process.execPath, electron)
   else symlinkSync(process.execPath, electron)
+  // Windows keeps an uninstaller beside the executable; the launcher must never
+  // pick it up as the product.
+  if (platform === 'win32') copyFileSync(process.execPath, join(application, 'Uninstall 山桥AI平台.exe'))
   const entry = join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
   mkdirSync(dirname(entry), { recursive: true })
   writeFileSync(join(dirname(entry), 'package.json'), '{"type":"module"}\n')
@@ -66,7 +69,7 @@ function fixture() {
 
 it('preserves common arguments, cwd, environment, binary input, stderr and exit status', async () => {
   const f = fixture()
-  const args = ['plugin', '--profile', 'desktop', 'hello world', '中文 🚀', '']
+  const args = ['plugin', '--profile', 'desktop', 'hello world', '中文 🚀', '', 'bang!value', '!PATH!']
   const run = f.start(args)
   const input = Buffer.from([0, 1, 10, 255])
   run.child.stdin.end(input)

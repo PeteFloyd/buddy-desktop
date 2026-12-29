@@ -1,6 +1,6 @@
-DeepSeek Harness
-DeepSeek Harness
-Welcome to DeepSeek Harness
+Shanqiao AI Platform
+Shanqiao AI Platform
+Welcome to Shanqiao AI Platform
 Build potential. Explore intelligence.
 Sign in
 Add API Key

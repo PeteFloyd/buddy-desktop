@@ -8,6 +8,8 @@
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
+    "./data-root": "./src/data-root.ts",
+    "./ca-roots": "./src/ca-roots.ts",
     "./types": {
       "types": "./lib/types/types.d.ts"
     }

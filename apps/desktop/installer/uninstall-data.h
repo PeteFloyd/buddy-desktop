@@ -45,12 +45,33 @@ inline bool Normalize(LPCWSTR input, std::wstring& result) {
     return true;
 }
 
-// DSH_HOME accepts Node's tilde and separator spellings; relative roots remain
-// unverifiable because the application's working directory is not available here.
+// The Shanqiao home accepts exactly the spellings the application resolves: an
+// unset or blank value means its own default, `~` and `~/…` are relative to the
+// user profile, and a relative root is relative to that same profile — the
+// application expands it with `homedir()`, so both sides must agree or a valid
+// installation could never be uninstalled. Nothing here reads DSH's `DSH_HOME`.
 inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
     std::wstring value = input ? input : L"";
-    if (value.find_first_not_of(L" \t\r\n") == std::wstring::npos) value = L"~/.dsh";
-    if (value == L"~" || value.compare(0, 2, L"~/") == 0 || value.compare(0, 2, L"~\\") == 0) {
+    // The application trims the value with JavaScript `String.prototype.trim`,
+    // whose set is exactly WhiteSpace + LineTerminator: TAB, LF, VT, FF, CR,
+    // SPACE, NBSP, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F,
+    // U+3000 and U+FEFF. Trimming anything else would resolve a different
+    // directory than the application protects — U+0085, for instance, is part
+    // of a legal directory name there.
+    const auto trimmable = [](wchar_t c) {
+        return (c >= 0x0009 && c <= 0x000D) || c == L' ' || c == 0x00A0 || c == 0x1680
+            || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+            || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF;
+    };
+    auto begin = value.begin();
+    auto end = value.end();
+    while (begin != end && trimmable(*begin)) ++begin;
+    while (begin != end && trimmable(*(end - 1))) --end;
+    value.assign(begin, end);
+    if (value.empty()) value = L"~/.shanqiao";
+    for (auto& character : value) if (character == L'/') character = L'\\';
+    const bool absolute = value.size() >= 3 && value[1] == L':' && value[2] == L'\\';
+    if (value == L"~" || value.compare(0, 2, L"~\\") == 0 || !absolute) {
         WCHAR buffer[32768];
         DWORD length = GetEnvironmentVariableW(L"USERPROFILE", buffer, ARRAYSIZE(buffer));
         std::wstring profile;
@@ -62,9 +83,10 @@ inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
             profile = folder;
             CoTaskMemFree(folder);
         }
-        value = profile + (value.size() > 1 ? L"\\" + value.substr(2) : L"");
+        if (value == L"~") value = profile;
+        else if (value.compare(0, 2, L"~\\") == 0) value = profile + value.substr(1);
+        else value = profile + L"\\" + value;
     }
-    for (auto& character : value) if (character == L'/') character = L'\\';
     return Normalize(value.c_str(), result);
 }
 

@@ -2,9 +2,9 @@
   "dialogs": [
     {
       "type": "info",
-      "title": "Manage dsh Command",
-      "message": "Add the dsh command to your terminal.",
-      "detail": "Install location: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.",
+      "title": "Manage platform command",
+      "message": "Add the platform command to your terminal.",
+      "detail": "Platform command: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.",
       "buttons": [
         "Install",
         "Cancel"
@@ -14,9 +14,9 @@
     },
     {
       "type": "info",
-      "title": "Manage dsh Command",
-      "message": "The dsh command is installed.",
-      "detail": "Install location: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.\n\nCurrent dsh command: /home/user/.local/bin/dsh",
+      "title": "Manage platform command",
+      "message": "The platform command is installed.",
+      "detail": "Platform command: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.\n\nCurrent command: /home/user/.local/bin/dsh",
       "buttons": [
         "Close",
         "Repair",
@@ -27,9 +27,9 @@
     },
     {
       "type": "info",
-      "title": "Manage dsh Command",
-      "message": "The dsh command needs repair.",
-      "detail": "Install location: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.",
+      "title": "Manage platform command",
+      "message": "The platform command needs repair.",
+      "detail": "Platform command: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.",
       "buttons": [
         "Close",
         "Repair",
@@ -40,9 +40,9 @@
     },
     {
       "type": "warning",
-      "title": "Manage dsh Command",
-      "message": "The dsh command is installed.",
-      "detail": "Install location: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.\n\nCurrent dsh command: /opt/homebrew/bin/dsh\n\nAnother dsh takes precedence. Adjust your PATH or use the full installation path shown above.",
+      "title": "Manage platform command",
+      "message": "The platform command is installed.",
+      "detail": "Platform command: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.\n\nCurrent command: /opt/homebrew/bin/dsh\n\nAnother command takes precedence. Remove or reorder its installation to use the platform command by default, or run the platform command by its full path.",
       "buttons": [
         "Close",
         "Repair",
@@ -53,9 +53,9 @@
     },
     {
       "type": "info",
-      "title": "Manage dsh Command",
-      "message": "Add the dsh command to your terminal.",
-      "detail": "Install location: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.\n\nYour shell command could not be verified. An alias or another dsh installation may take precedence.",
+      "title": "Manage platform command",
+      "message": "Add the platform command to your terminal.",
+      "detail": "Platform command: /home/user/.local/bin/dsh\n\nAppImage: /home/测试/Downloads/$& beta.AppImage\n\nIf you move or rename the AppImage, launch it once from its new location.\n\nYour shell command could not be verified. An alias or another installation may take precedence.",
       "buttons": [
         "Install",
         "Cancel"

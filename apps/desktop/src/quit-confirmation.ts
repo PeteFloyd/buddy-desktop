@@ -3,6 +3,7 @@
 import type { MessageBoxOptions, MessageBoxReturnValue, NativeImage } from 'electron'
 import type { DesktopQuitInspection } from './host-process.ts'
 import type { DesktopLocale, DesktopMessages } from './locale.ts'
+import { PRODUCT_NAME } from './product-identity.ts'
 
 /** Locale key of the explanation shown before quitting, or none when quitting interrupts nothing. */
 export type DesktopQuitPrompt = Extract<keyof DesktopMessages, 'quitActiveTasks' | 'quitScheduledTasks' | 'quitActiveAndScheduledTasks'> | undefined
@@ -82,7 +83,7 @@ export class DesktopQuitConfirmation {
     const result = await this.options.show({
       type: branded ? 'none' : 'warning',
       ...(branded && this.options.icon !== undefined ? { icon: this.options.icon } : {}),
-      title: platform === 'linux' ? '' : messages.aboutProduct,
+      title: platform === 'linux' ? '' : PRODUCT_NAME,
       message: messages.quitTitle,
       detail: messages[prompt],
       buttons: [messages.quit, messages.cancel],
@@ -90,7 +91,7 @@ export class DesktopQuitConfirmation {
       cancelId: 1,
       noLink: true,
     })
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- A bypassing quit can dispose while the box is open.
+    // oxlint-disable-next-line typescript/no-unnecessary-condition -- A bypassing quit can dispose while the box is open.
     if (this.disposed) return false
     return result.response === 0
   }

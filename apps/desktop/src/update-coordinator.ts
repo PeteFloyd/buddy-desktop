@@ -6,7 +6,9 @@ import { app } from 'electron'
 import electronUpdater, { type AppUpdater, type ProgressInfo, type UpdateInfo, type UpdateCheckResult } from 'electron-updater'
 import { gt, valid } from 'semver'
 import type { DesktopUpdateState } from './ipc.ts'
-import { DesktopUpdateHttpExecutor } from './updates/electron-updater/http-executor.ts'
+import { installUpdateTransport, installInternalSignature, downloadedUpdatePath } from './updates/electron-updater/internal.ts'
+import type { ParsedInternalUpdateTarget } from './updates/internal-signature.ts'
+import type { InternalUpdateVerificationTarget } from './updates/internal-update-contracts.ts'
 import { installDesktopUpdateProvider } from './updates/electron-updater/provider.ts'
 import { DesktopUpdatePreparationError, downloadFailureDetails } from './update-error.ts'
 import type { DesktopUpdateChannel } from './update-channel.ts'
@@ -20,6 +22,8 @@ const { autoUpdater } = electronUpdater
 export class DesktopUpdateCoordinator {
   private current: DesktopUpdateState = { phase: 'idle' }
   private release: { kind: 'none' } | { kind: 'checked' | 'downloaded' | 'handed-off'; version: string } = { kind: 'none' }
+  private internalConfigurationInvalid = false
+  private internalTarget: { readonly generation: number; readonly target: InternalUpdateVerificationTarget } | undefined
   private disposed = false
   private generation = 0
   private switching = 0
@@ -74,15 +78,10 @@ export class DesktopUpdateCoordinator {
       readonly unlocked: boolean
       readonly bundledDshVersion?: string
     },
+    private readonly internalVerifier?: InternalUpdateGate,
   ) {
     if (updater === autoUpdater) {
-      // electron-updater omits this internal transport property from its public declarations.
-      // Real-Electron qualification exercises the pinned dependency integration.
-      const transportOwner = updater as AppUpdater & { httpExecutor: DesktopUpdateHttpExecutor }
-      transportOwner.httpExecutor = new DesktopUpdateHttpExecutor(
-        Number(process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS ?? 60_000),
-        (authInfo, callback) => { updater.emit('login', authInfo, callback) },
-      )
+      installUpdateTransport(updater)
       installDesktopUpdateProvider(updater, () => {
         const state = this.feedState?.()
         const clientVersion = this.currentVersion()
@@ -93,6 +92,15 @@ export class DesktopUpdateCoordinator {
           clientVersion,
           bundledDshVersion: state?.bundledDshVersion ?? clientVersion,
         }
+      })
+    }
+    if (internalVerifier) {
+      if (channel === 'develop') throw new Error('unsupported private channel')
+      installInternalSignature(updater, async (path) => {
+        const bound = this.internalTarget
+        if (bound?.generation !== this.generation) return 'no signed target for this update'
+        const result = await internalVerifier.verify(path, bound.target)
+        return result.ok ? null : result.reason
       })
     }
     this.updater.autoDownload = false
@@ -111,6 +119,12 @@ export class DesktopUpdateCoordinator {
 
   /** Selected runtime channel, including while a new feed is being checked. */
   get selectedChannel(): DesktopUpdateChannel { return this.channel }
+
+  /** @param detail - Unrecoverable packaged signing error. Changing feeds cannot clear it. */
+  suspendInternalConfiguration(detail: string): void {
+    this.internalConfigurationInvalid = true
+    this.suspendConfiguration(detail)
+  }
 
   /** Revision captured by confirmations so channel changes invalidate old user actions. */
   get revision(): number { return this.generation }
@@ -139,6 +153,8 @@ export class DesktopUpdateCoordinator {
     persist: () => Promise<void>,
   ): Promise<'applied' | 'unchanged'> {
     this.assertLive()
+    if (this.internalConfigurationInvalid) return Promise.reject(new Error('desktop update: the internal update configuration is invalid'))
+    if (this.internalVerifier && channel !== 'stable' && channel !== 'nightly') return Promise.reject(new Error('unsupported private channel'))
     if (this.installOperation !== undefined || this.current.phase === 'installing' || this.release.kind === 'handed-off') {
       return Promise.reject(new Error('desktop update: installation is in progress'))
     }
@@ -152,6 +168,7 @@ export class DesktopUpdateCoordinator {
       await Promise.allSettled([this.checkOperation, this.downloadOperation])
       this.assertLive()
       this.release = { kind: 'none' }
+      this.internalTarget = undefined
       this.cancellation = undefined
       try { await this.discard(this.updater) } catch (error) {
         this.suspendConfiguration('desktop update: could not retire the previous update', 'cleanup')
@@ -178,7 +195,7 @@ export class DesktopUpdateCoordinator {
     this.assertLive()
     if (this.configurationError !== undefined || this.switching > 0
       || this.downloadOperation !== undefined || this.installOperation !== undefined || this.downloaded) return this.current
-    if (!manual && this.current.phase === 'error' && this.current.failedOperation === 'download') return this.current
+    if (!manual && this.current.phase === 'error' && this.current.failedOperation === 'download' && this.candidate !== undefined) return this.current
     this.checkOperation ??= Promise.resolve().then(() => this.doCheck())
       .finally(() => { this.checkOperation = undefined })
     const result = await this.checkOperation
@@ -208,11 +225,13 @@ export class DesktopUpdateCoordinator {
         await this.updater.downloadUpdate(this.cancellation)
         if (generation !== this.generation || this.disposed) return this.current
         if (!this.downloaded) throw new Error('desktop update: platform preparation did not report readiness')
+        await this.assertInternalArtifact('download')
+        if (generation !== this.generation || this.disposed) return this.current
         this.downloadResult?.(true)
         return this.setState({ phase: 'ready', version })
       } catch (error) {
         if (generation !== this.generation || this.disposed) return this.current
-        this.release = { kind: 'checked', version }
+        if (!this.internalVerifier || this.internalTarget) this.release = { kind: 'checked', version }
         this.downloadResult?.(false, error instanceof DesktopUpdatePreparationError ? error.kind : 'download_failed')
         return this.setState(this.failure(error, 'download'))
       }
@@ -228,6 +247,7 @@ export class DesktopUpdateCoordinator {
    */
   async install(version: string, revision = this.generation): Promise<DesktopUpdateState> {
     this.assertLive()
+    if (this.internalConfigurationInvalid) throw new Error('desktop update: the internal update configuration is invalid')
     if (revision !== this.generation) return this.current
     if (this.configurationError !== undefined || this.switching > 0) throw new Error('desktop update: channel selection is not ready')
     if (!this.downloaded || this.downloadOperation !== undefined || version !== this.candidate) throw new Error('desktop update: confirmed target is not ready')
@@ -236,6 +256,10 @@ export class DesktopUpdateCoordinator {
       try {
         if (!await this.beforeRestart()) return this.setState({ phase: 'ready', version })
         this.assertLive()
+        // Includes cache hits. Confirmation, admission lock and Host shutdown have already completed.
+        await this.assertInternalArtifact('install')
+        this.assertLive()
+        if (this.current.phase !== 'installing') return this.current
         this.release = { kind: 'handed-off', version }
         this.updater.quitAndInstall(true, true)
         return this.current
@@ -255,6 +279,25 @@ export class DesktopUpdateCoordinator {
     // Pending updater promises can still emit EventEmitter errors during shutdown.
     void Promise.allSettled([this.checkOperation, this.downloadOperation, this.installOperation, this.switchTail])
       .then(() => { this.updater.off('error', this.onError) })
+  }
+
+  private async assertInternalArtifact(stage: 'download' | 'install'): Promise<void> {
+    const gate = this.internalVerifier
+    if (!gate) return
+    const bound = this.internalTarget
+    try {
+      if (bound?.generation !== this.generation) throw new Error('desktop update: no signed target for this update')
+      const path = downloadedUpdatePath(this.updater)
+      if (!path) throw new Error(`desktop update: the downloaded artifact is not on disk (${stage})`)
+      const result = await gate.verify(path, bound.target)
+      if (!result.ok) throw new Error(`desktop update: ${result.reason}`)
+      if (path !== downloadedUpdatePath(this.updater)) throw new Error('desktop update: installer path changed')
+    } catch (error) {
+      this.release = { kind: 'none' }
+      this.internalTarget = undefined
+      await this.discard(this.updater)
+      throw error
+    }
   }
 
   private get candidate(): string | undefined { return this.release.kind === 'none' ? undefined : this.release.version }
@@ -298,12 +341,41 @@ export class DesktopUpdateCoordinator {
       this.cancellation = result.cancellationToken
       const version = result.updateInfo.version
       if (valid(version) === null) throw new Error('desktop update: feed version is invalid')
-      this.release = result.isUpdateAvailable && gt(version, this.currentVersion())
-        ? { kind: 'checked', version } : { kind: 'none' }
+      const available = result.isUpdateAvailable && gt(version, this.currentVersion())
+      this.internalTarget = undefined
+      this.release = { kind: 'none' }
+      if (available && this.internalVerifier) {
+        const parsed = this.internalVerifier.readTarget(result.updateInfo, this.channel)
+        if ('problem' in parsed) throw new Error(`desktop update: ${parsed.problem}`)
+        this.internalTarget = { generation, target: parsed.target }
+      }
+      if (available) this.release = { kind: 'checked', version }
       return this.setState(this.candidate === undefined ? { phase: 'idle' } : { phase: 'available', version })
     } catch (error) {
       if (generation !== this.generation || this.disposed) return this.current
       return this.failure(error, 'check')
     }
   }
+}
+
+/** Signed feed parser and on-disk verifier for private Windows builds. */
+export interface InternalUpdateGate {
+  /**
+   * Read the signed target out of one feed entry for the channel in force.
+   * @param info - the update the library reported.
+   * @param channel - the channel this check selected; the signature must name it.
+   */
+  readTarget: (
+    info: unknown,
+    channel: DesktopUpdateChannel,
+  ) => ParsedInternalUpdateTarget | { readonly problem: string }
+  /**
+   * Verify one file on disk against that target.
+   * @param path - the artifact the library downloaded.
+   * @param target - the signed facts bound at check time.
+   */
+  verify: (
+    path: string,
+    target: InternalUpdateVerificationTarget,
+  ) => Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }>
 }

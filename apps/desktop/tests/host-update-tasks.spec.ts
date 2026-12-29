@@ -207,3 +207,15 @@ describe('Desktop Host update task protection', () => {
     } finally { await empty.fiber.dispose() }
   })
 })
+
+it('waits for profile changes before returning work and resumes admission on unlock', async () => {
+  const pending = Promise.withResolvers<undefined>()
+  const resume = vi.fn()
+  const lock = installDesktopUpdateTaskControl(ctx, { pauseAndDrain: () => pending.promise, resume })
+  const work = lock('lock')
+  jobs.set(undefined, ['running'])
+  pending.resolve(undefined)
+  expect(await work).toBe('background')
+  await lock('unlock')
+  expect(resume).toHaveBeenCalledOnce()
+})

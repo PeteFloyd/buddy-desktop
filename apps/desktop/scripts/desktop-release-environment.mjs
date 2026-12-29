@@ -1,5 +1,7 @@
 /** Resolve public release identifiers supplied by the packaging environment. */
 
+import { PRODUCT_APP_ID } from './desktop-product-identity.mjs'
+
 /** Environment variable that supplies the Electron application identifier. */
 export const DESKTOP_APP_ID_ENV = 'DSH_DESKTOP_APP_ID'
 
@@ -57,13 +59,19 @@ export function resolveNpmRegistry(env) {
 
 /**
  * Resolve and validate the application identifier shared by every platform target.
+ * Unset means Shanqiao's own identity: the packaging environment must never have
+ * to restate it, and a missing value must never fall back to the legacy DSH one.
  * @param {NodeJS.ProcessEnv} env - Packaging environment.
  * @returns {string} Reverse-DNS application identifier.
  */
 export function resolveDesktopAppId(env) {
-  const appId = requireEnvironmentValue(env, DESKTOP_APP_ID_ENV)
+  const configured = env[DESKTOP_APP_ID_ENV]?.trim() ?? ''
+  const appId = configured === '' ? PRODUCT_APP_ID : requireEnvironmentValue(env, DESKTOP_APP_ID_ENV)
   if (!/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/u.test(appId)) {
     throw new Error(`desktop release environment: ${DESKTOP_APP_ID_ENV} must be a reverse-DNS identifier`)
+  }
+  if (['com.deepseek.harness', 'com.deepseek.dsh'].includes(appId.toLowerCase())) {
+    throw new Error('desktop release environment: legacy DSH application ID is reserved')
   }
   return appId
 }

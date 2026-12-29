@@ -1,5 +1,12 @@
 /** Electron shell: desktop project ownership, custom protocol, windows, and lifecycle. */
 
+import { PRODUCT_NAME, PRODUCT_SCHEME } from './product-identity.ts'
+import { resolveShanqiaoHome } from './data-root.ts'
+import { packagedAuthOriginOf, readInternalUpdateSetup } from './updates/internal-update-setup.ts'
+import { prepareInternalCaEnvironment } from './internal-ca.ts'
+import { installInternalCa, internalCaPemOf } from './internal-ca-certificate.ts'
+import { createInternalCaVerifier } from './internal-ca-verifier.ts'
+import { getNetSession } from 'electron-updater/out/electronHttpExecutor.js'
 import { installFileActions } from './file-actions.ts'
 import { configurationFailure, channelSaveFailure, configurationMessage } from './update-configuration.ts'
 import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
@@ -92,6 +99,10 @@ let shuttingDown = false
  * development restart command. The installer handoff has its own before-quit branch.
  */
 let skipQuitConfirmation = false
+app.setName(PRODUCT_NAME)
+const shanqiaoHome = resolveShanqiaoHome()
+process.env.SHANQIAO_HOME = shanqiaoHome
+process.env.DSH_HOME = shanqiaoHome
 let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('userData'))
 /**
  * Whether the backend has reached ready: false until the first ready, back to
@@ -125,7 +136,7 @@ const recovery = new DesktopFatalRecovery({
   show: options => dialog.showMessageBox(options),
   stop: () => { shuttingDown = true; return stopForRecovery() },
   disablePlugins: async () => {
-    const manager = new DesktopProjectManager(resolveDesktopPaths(), runtimeResources())
+    const manager = new DesktopProjectManager(resolveDesktopPaths(shanqiaoHome), runtimeResources())
     const backupPath = await manager.disableAllPlugins()
     console.info('Desktop profile recovery completed:', { profilePatchBackup: backupPath ?? null, homePatch: 'unchanged' })
   },
@@ -422,14 +433,32 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
 
 async function main(): Promise<void> {
   const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
-  const defaultChannel = typeof manifest === 'object' && manifest !== null
+  const origin = packagedAuthOriginOf(manifest)
+  const ca = internalCaPemOf(manifest)
+  if (ca !== undefined) {
+    installInternalCa(ca)
+    if (origin && new URL(origin).protocol === 'https:') {
+      const verify = createInternalCaVerifier(origin, ca)
+      const configure = (transport: Electron.Session): void => {
+        transport.setCertificateVerifyProc((request, callback) => { callback(verify(request)) })
+      }
+      configure(session.defaultSession)
+      configure(getNetSession())
+      // Includes Platform, policy authentication and browser partitions created after startup.
+      app.on('session-created', configure)
+    }
+  }
+  const internal = readInternalUpdateSetup(manifest, origin, app.isPackaged)
+  const privateFeed = internal.kind === 'configured'
+  const publicChannel = typeof manifest === 'object' && manifest !== null
     && 'dshDesktopUpdateChannel' in manifest && manifest.dshDesktopUpdateChannel === 'develop' ? 'develop' : 'stable'
-  const desktopSettings = await readDesktopSettings(app.getPath('userData'), defaultChannel)
+  const defaultChannel = privateFeed ? internal.channel : publicChannel
+  const desktopSettings = await readDesktopSettings(app.getPath('userData'), defaultChannel, privateFeed)
   void pruneCrashReports(app.getPath('logs'))
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
   const resources = runtimeResources()
-  const paths = resolveDesktopPaths()
+  const paths = resolveDesktopPaths(shanqiaoHome)
   const development = !app.isPackaged
   const primaryRuntime = development
     ? developmentPrimaryRuntime()
@@ -447,7 +476,13 @@ async function main(): Promise<void> {
     return result.environment
   })
   let hostEnvironment: NodeJS.ProcessEnv = process.env
-  const prepareHostEnvironment = async (): Promise<void> => { hostEnvironment = await loginShell }
+  const prepareHostEnvironment = async (): Promise<void> => {
+    hostEnvironment = await prepareInternalCaEnvironment(manifest, app.getPath('userData'), {
+      ...await loginShell, DSH_HOME: shanqiaoHome, SHANQIAO_HOME: shanqiaoHome,
+      DSH_DESKTOP_NODE_EXECUTABLE: resources.node, DSH_DESKTOP_PNPM_ENTRY: resources.pnpm,
+      ...(origin === undefined ? {} : { BUDDY_AUTH_ORIGIN: origin }),
+    })
+  }
   let quitting = false
   let startup: Promise<void> | undefined
   let workspaceRecovery: Promise<void> | undefined
@@ -766,7 +801,7 @@ async function main(): Promise<void> {
     return startup
   }
 
-  const channelSettings = new DesktopUpdateSettings(app.getPath('userData'), defaultChannel)
+  const channelSettings = new DesktopUpdateSettings(app.getPath('userData'), defaultChannel, privateFeed)
   const initialChannel = await channelSettings.load()
   let configVersion: DesktopUpdateConfigVersion = initialChannel.kind === 'ready' ? initialChannel.configVersion : '0'
   channelState = {
@@ -842,9 +877,11 @@ async function main(): Promise<void> {
     updateChannel,
     undefined,
     () => ({ configVersion, unlocked: channelState?.unlocked ?? false, bundledDshVersion: readBundledDshVersion() }),
+    privateFeed ? internal.gate : undefined,
   )
 
-  if (initialChannel.kind === 'error') updates.suspendConfiguration(initialChannel.error.path)
+  if (internal.kind === 'invalid') updates.suspendInternalConfiguration(internal.detail)
+  else if (initialChannel.kind === 'error') updates.suspendConfiguration(initialChannel.error.path)
   const publishChannel = (state: DesktopChannelState): DesktopChannelState => {
     channelState = state
     for (const window of BrowserWindow.getAllWindows()) {
@@ -1285,7 +1322,7 @@ async function main(): Promise<void> {
   const applicationIconPath = development ? join(app.getAppPath(), 'resources', 'icon-windows.png')
     : join(process.resourcesPath, 'icon.png')
   app.setAboutPanelOptions({
-    applicationName: 'DeepSeek Harness',
+    applicationName: locale.messages.aboutProduct,
     applicationVersion: app.getVersion(),
     // The release has no separate build number; omit Electron's bundle version.
     version: '',
@@ -1699,7 +1736,7 @@ async function main(): Promise<void> {
       console.warn('Could not register the Linux AppImage desktop entry. Check desktop-file-utils (update-desktop-database) and XDG data directory permissions.', error)
     })
     await appImageWork
-  } else if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') app.setAsDefaultProtocolClient('dsh')
+  } else if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') app.setAsDefaultProtocolClient(PRODUCT_SCHEME)
 
   focusPrimaryWindow = (secondLaunch = false) => {
     if (quitting) return
@@ -1730,7 +1767,7 @@ async function main(): Promise<void> {
 
   app.on('open-url', (event, url) => {
     event.preventDefault()
-    if (url === 'dsh://open' || url === 'dsh://open/') focusPrimaryWindow()
+    if (url === `${PRODUCT_SCHEME}://open` || url === `${PRODUCT_SCHEME}://open/`) focusPrimaryWindow()
   })
 
   app.on('activate', (_event, hasVisibleWindows) => {

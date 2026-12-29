@@ -106,6 +106,8 @@ export async function uploadDesktopRelease(plan: DesktopUploadPlan, cos: COS, re
       try {
         const response = await cos.putObject({ Bucket: plan.bucket, Region: DESKTOP_COS_REGION, Key: key,
           Body: body, ContentLength: artifact.size, ContentType: artifact.contentType,
+          // `contentDisposition` is already the encoded header value (see
+          // desktopContentDisposition): the raw product name can never be one.
           Headers: { 'Content-MD5': artifact.md5, ...(artifact.contentDisposition ? { 'Content-Disposition': artifact.contentDisposition } : {}) } })
         confirmedPuts++
         stage = 'record-response'

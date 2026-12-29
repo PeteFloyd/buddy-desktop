@@ -1,5 +1,5 @@
-DeepSeek Harness
-DeepSeek Harness
+Shanqiao AI Platform
+Shanqiao AI Platform
 Sign in timed out
 Sign in again
 Add API Key

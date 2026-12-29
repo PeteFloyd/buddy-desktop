@@ -2,6 +2,7 @@ import { readInstallerLocales, renderInstallerStrings } from './installer-locale
 import { officePackageDirectories } from '../../../scripts/libreoffice-packages.mjs'
 import { sharedTextureAddonNames, verifySharedTextureAddons } from './verify-shared-texture.mjs'
 import { X509Certificate } from 'node:crypto'
+import { decodeInternalCa } from '../src/internal-ca-certificate.ts'
 import { readFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
@@ -33,6 +34,12 @@ import { installWindowsDirectoryInstaller } from './windows-directory-installer.
 import { preserveWindowsRuntimeSignature, signWindowsCode } from './windows-runtime-signature.mjs'
 import { prepareWindowsAsarUnpack, verifyWindowsAsarUnpack } from './windows-asar-unpack.mjs'
 import { recordPackagingEvent } from './packaging-run.mjs'
+import {
+  INTERNAL_UPDATE_PUBLIC_KEY_FIELD,
+  resolveInternalUpdateRequest,
+  writeInternalAppUpdateConfig,
+} from './internal-app-update-config.mjs'
+import { PRODUCT_NAME, PRODUCT_PACKAGE_NAME, PRODUCT_SCHEME, desktopArtifactBasename } from './desktop-product-identity.mjs'
 import {
   resolveMacOSAppUpdateFeed,
   verifyMacOSAppUpdateConfig,
@@ -67,7 +74,8 @@ export function createElectronBuilderConfig(
   if (skipNotarization && (unsigned || resolvedPlatform !== 'darwin')) throw new Error('Skipping notarization requires a signed macOS build')
   const packagesMacOS = resolvedPlatform === 'darwin'
   const packagesWindows = resolvedPlatform === 'win32'
-  const policy = !packagesWindows && unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
+  // An unsigned build publishes no update feed, so it needs neither that feed's deployment nor its policy origin.
+  const policy = unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
   if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()
   const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
   if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
@@ -107,27 +115,44 @@ export function createElectronBuilderConfig(
     installWindowsNsisBootstrapSigner({ sign: windowsSigner })
   }
   const update = unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
+  // The internal channel is an unsigned Windows build that additionally names an
+  // Ed25519 key: it writes its own `app-update.yml` in `afterPack` and keeps
+  // `publish: null`, so electron-builder's publish manager never writes one.
+  const internal = resolveInternalUpdateRequest(env, { platform: resolvedPlatform, arch: resolvedArch })
+  if (internal.kind === 'invalid') throw new Error(`desktop package: ${internal.reason}`)
   if (preparedRuntime !== undefined) buildPaths.dsh = preparedRuntime
   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
   // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
   const productVersion = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')).version
   const buildVersion = resolveDesktopBuildVersion(env, productVersion)
   const packaged = resolveDesktopBuildCommit(env)
+  const buddyAuthOrigin = env.BUDDY_AUTH_ORIGIN?.trim()
+  const internalCa = decodeInternalCa(env.BUDDY_INTERNAL_CA_PEM_B64)
   return {
     appId,
-    protocols: [{ name: 'DeepSeek Harness', schemes: ['dsh'] }],
+    protocols: [{ name: PRODUCT_NAME, schemes: [PRODUCT_SCHEME] }],
     extraMetadata: {
+      // Own the packaged manifest's name: Electron derives the default userData
+      // directory and electron-builder derives the updater cache from it, and the
+      // legacy DeepSeek Harness shares neither. Shanqiao's own default stays
+      // ASCII so toolchains and mirrors never have to carry the display name.
+      name: PRODUCT_PACKAGE_NAME,
       dshDesktopAppId: appId,
-      dshDesktopUpdateChannel: update?.channel ?? resolveDesktopUpdateChannel(env),
+      dshDesktopUpdateChannel: internal.kind === 'internal' ? internal.channel : update?.channel ?? resolveDesktopUpdateChannel(env),
+      ...(buddyAuthOrigin === undefined || buddyAuthOrigin === '' ? {} : { dshBuddyAuthOrigin: buddyAuthOrigin }),
+      ...(internalCa === undefined ? {} : { dshBuddyInternalCaPem: internalCa }),
+      ...(internal.kind === 'internal' ? { [INTERNAL_UPDATE_PUBLIC_KEY_FIELD]: internal.publicKey } : {}),
       ...(policy === undefined ? {} : { dshMandatoryUpdatePolicy: policy }),
       ...buildVersion === productVersion ? {} : { version: buildVersion },
       ...packaged === undefined ? {} : { dshBuildCommit: packaged.commit, dshBuildDirty: packaged.dirty },
     },
-    productName: 'DeepSeek Harness',
+    productName: PRODUCT_NAME,
     // The default copyright uses author.name; this line names the product instead.
     copyright: `Copyright © ${new Date().getFullYear()} \${productName}`,
-    // Unsigned builds carry their own suffix so a shared file can never pass for a release artifact.
-    artifactName: `deepseek-harness-\${version}-\${os}-\${arch}${output.suffix}.\${ext}`,
+    // Unsigned builds carry their own suffix so a shared file can never pass for
+    // a release artifact. The name the employee downloads shows the product name
+    // directly, and every producer and consumer reads it from the identity module.
+    artifactName: `${desktopArtifactBasename({ version: '\${version}', os: '\${os}', arch: '\${arch}', suffix: output.suffix })}.\${ext}`,
     directories: { output: output.directory },
     asar: true,
     electronDist: buildPaths.electron,
@@ -179,7 +204,7 @@ export function createElectronBuilderConfig(
       // macOS matches the application locale against this bundle, not Electron Framework resources.
       extendInfo: {
         CFBundleLocalizations: ['en', 'zh_CN', 'ja', 'es', 'fr', 'de', 'ru', 'pt'],
-        NSMicrophoneUsageDescription: 'DeepSeek Harness uses your microphone to transcribe speech into message drafts.',
+        NSMicrophoneUsageDescription: `${PRODUCT_NAME} uses your microphone to transcribe speech into message drafts.`,
       },
       // Ad-hoc signing keeps the modified Electron executable runnable without a Developer ID.
       identity: unsigned ? '-' : macOSSigning?.signingIdentity,
@@ -218,6 +243,9 @@ export function createElectronBuilderConfig(
       if (resolvedPlatform === 'darwin' && update !== undefined) {
         await writeMacOSAppUpdateConfig(resourcesDir, resolveMacOSAppUpdateFeed(context.packager.config.publish),
           context.packager.appInfo.updaterCacheDirName)
+      }
+      if (internal.kind === 'internal') {
+        await writeInternalAppUpdateConfig(resourcesDir, internal, context.packager.appInfo.updaterCacheDirName)
       }
       await verifyDesktopRuntime(buildPaths.dsh, productVersion, { platform: resolvedPlatform, arch: resolvedArch })
       // Unsigned Windows builds skip electron-builder's afterSign hook.
@@ -266,7 +294,7 @@ export function createElectronBuilderConfig(
     ...(resolvedPlatform === 'linux' ? { toolsets: { appimage: '1.0.3' } } : {}),
     linux: {
       syncDesktopName: true,
-      executableName: 'deepseek-harness',
+      executableName: 'shanqiao-ai-platform',
       executableArgs: [],
       icon: fileURLToPath(new URL('../resources/icon-windows.png', import.meta.url)),
       category: 'Development',

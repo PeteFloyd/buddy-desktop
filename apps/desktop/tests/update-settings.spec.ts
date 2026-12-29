@@ -143,3 +143,19 @@ it('does not promote legacy unlock eligibility while saving a public channel', a
   expect(await settings.load()).toMatchObject({ channel: 'develop', unlocked: false, configVersion: '1' })
   expect(JSON.parse(await readFile(settings.path, 'utf8'))).toMatchObject({ updates: { allowTestAuthPopupWindow: 'invalid' } })
 })
+
+it('retains old private nightly and stable selections and refuses develop or unknown channels', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'shanqiao-channel-'))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+  const settings = new DesktopUpdateSettings(root, 'nightly', true)
+  await readDesktopSettings(root, 'nightly', true)
+  expect(await settings.load()).toMatchObject({ kind: 'ready', channel: 'nightly', unlocked: true })
+  for (const channel of ['nightly', 'stable', 'develop', 'preview']) {
+    await writeFile(settings.path, JSON.stringify({ updates: { channel } }))
+    await readDesktopSettings(root, 'stable', true)
+    const actual = await settings.load()
+    if (channel === 'nightly' || channel === 'stable') expect(actual).toMatchObject({ kind: 'ready', channel })
+    else expect(actual.kind).toBe('error')
+  }
+  await expect(settings.save('develop', true)).rejects.toThrow(/unsupported/u)
+})

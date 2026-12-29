@@ -32,7 +32,7 @@ async function retainedFixture(target: 'win-x64' | 'win-arm64' | 'mac-x64' | 'ma
   await writeFile(join(config, 'presets/test.env'), `DSH_DESKTOP_AUTO_UPDATE_ENV=test\nDOWNLOAD_TEST_RELEASE_ID=${'a'.repeat(32)}\n`)
   const windows = target.startsWith('win-')
   const suffix = debug ? '-' + qualification : ''
-  const base = `deepseek-harness-1.0.0-${target}${suffix}`
+  const base = `山桥AI平台-1.0.0-${target}${suffix}`
   const names = windows ? [`${base}.exe`] : [`${base}.dmg`, `${base}.zip`]
   if (!debug) {
     names.push(windows ? `${base}.exe.blockmap` : `${base}.zip.blockmap`, `${target}-release.json`, windows ? 'stable.yml' : 'stable-mac.yml')
@@ -206,7 +206,7 @@ it.each([
   const id = 'a'.repeat(32)
   const prefix = production ? 'dsh-desk' : `dsh-desk/${id}`
   const commit = 'b'.repeat(40)
-  const filename = 'deepseek-harness-1.0.0-linux-x86_64.AppImage'
+  const filename = '山桥AI平台-1.0.0-linux-x86_64.AppImage'
   const env = {
     DSH_PACKAGING_CONFIG_DIR: config, DSH_PACKAGING_PRESET: preset, DSH_DESKTOP_UPDATE_CHANNEL: channel,
     DSH_DESKTOP_TARGET_PLATFORM: 'linux', DSH_DESKTOP_TARGET_ARCH: 'x64', PACKAGE_SOURCE_REF: 'master',
@@ -227,7 +227,7 @@ it.each([
   const entry = { url: filename, size: payload.length, sha512: createHash('sha512').update(payload).digest('base64') }
   const yaml = (file = entry) => JSON.stringify({ version: record.version, files: [file], packages: { x64: { path: 'stale.7z' } } })
   await writeFile(join(artifacts, filename), payload)
-  await writeFile(join(artifacts, 'deepseek-harness-0.9.0-linux-x86_64.AppImage'), payload)
+  await writeFile(join(artifacts, '山桥AI平台-0.9.0-linux-x86_64.AppImage'), payload)
   await writeFile(join(artifacts, 'other-linux.yml'), yaml())
   const completionPath = join(artifacts, 'linux-x64-release.json')
   await writeFile(completionPath, JSON.stringify(record))
@@ -254,7 +254,7 @@ it.each([
     const installer = await prepareWebsiteInstaller(directory, manifest, { ...selected.route, runnerLabel: 'dsh-linux' }, 'owner/repo', 'test-123')
     try {
       expect(installer.plan.publicUrl).toBe('https://download.deepseek.com/desktop/dsh-latest-linux-x64.AppImage')
-      expect(installer.contentDisposition).toContain(filename)
+      expect(installer.contentDisposition).toContain(`filename*=UTF-8''${encodeURIComponent(filename)}`)
     } finally {
       await installer.handle.close()
     }

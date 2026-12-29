@@ -14,7 +14,7 @@ import { CommandInstallationError, type FileCommandInstallation } from './comman
 export async function linuxCommandOptions(home: string, image: string | undefined, dataHome: string | undefined,
   operation: string): Promise<FileCommandInstallation & { registrationError?: 'ENOENT' | 'EINVAL' }> {
   const data = dataHome && isAbsolute(dataHome) ? dataHome : join(home, '.local', 'share')
-  const launcher = join(data, 'deepseek-harness', 'launch')
+  const launcher = join(data, 'shanqiao-ai-platform', 'launch')
   let registrationError: 'ENOENT' | 'EINVAL' | undefined
   let target: string | undefined
   if (operation !== 'remove') {
@@ -36,7 +36,7 @@ export async function linuxCommandOptions(home: string, image: string | undefine
   const script = `#!/bin/bash
 image='${launcher.replaceAll("'", "'\\''")}'
 if [[ ! -x "$image" ]]; then
-  echo 'dsh: AppImage unavailable. Launch DeepSeek Harness from its new location or repair the command.' >&2
+  echo 'dsh: AppImage unavailable. Launch 山桥AI平台 from its new location or repair the command.' >&2
   exit 127
 fi
 set +m

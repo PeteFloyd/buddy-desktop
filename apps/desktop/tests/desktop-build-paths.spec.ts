@@ -82,7 +82,7 @@ describe('desktop build paths', () => {
 
   it('locates the unpacked Windows ARM64 executable and resources', () => {
     expect(unpackedDesktopPaths('out', 'win-arm64')).toEqual({
-      executable: join('out', 'win-arm64-unpacked', 'DeepSeek Harness.exe'),
+      executable: join('out', 'win-arm64-unpacked', '山桥AI平台.exe'),
       resources: join('out', 'win-arm64-unpacked', 'resources'),
     })
   })
@@ -92,7 +92,7 @@ describe('desktop build paths', () => {
     expect(preparedElectronExecutable(paths.electron, 'linux')).toBe(join(paths.electron, 'electron'))
     const unpacked = join(paths.unsignedArtifacts, 'linux-unpacked')
     expect(unpackedDesktopPaths(paths.unsignedArtifacts, 'linux-x64')).toEqual({
-      executable: join(unpacked, 'deepseek-harness'), resources: join(unpacked, 'resources'),
+      executable: join(unpacked, 'shanqiao-ai-platform'), resources: join(unpacked, 'resources'),
     })
   })
 

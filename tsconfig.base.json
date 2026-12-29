@@ -158,6 +158,8 @@
       "@deepseek-ai/dsh-experimental-claude-code-mods/examples/*": ["./packages/experimental/claude-code-mods/examples/*"],
       "@deepseek-ai/dsh/profile-boot": ["./apps/cli/src/profile-boot.ts"],
       "@deepseek-ai/dsh/lib/bin.js": ["./apps/cli/src/bin.ts"],
+      "@deepseek-ai/dsh-desktop-host/data-root": ["./apps/desktop-host/src/data-root.ts"],
+      "@deepseek-ai/dsh-desktop-host/ca-roots": ["./apps/desktop-host/src/ca-roots.ts"],
       "@deepseek-ai/dsh-desktop-host/types": ["./apps/desktop-host/src/types.ts"],
       "@deepseek-ai/dsh-shared-texture/client": ["./packages/shared-texture/shared-texture/src/client/index.ts"],
       "@deepseek-ai/dsh-shared-texture/types": ["./packages/shared-texture/shared-texture/src/types.ts"],

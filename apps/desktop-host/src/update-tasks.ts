@@ -27,9 +27,13 @@ const IDLE_GRACE_MS = 500
 /**
  * Register update admission on the owning Host context.
  * @param ctx - Booted Desktop profile context; disposal removes the request listener.
+ * @param changes - Optional profile mutation queue. Pause admission and drain before Host shutdown.
  * @returns Task inspector whose lock refuses new API requests, allows bounded time for admitted requests, and rechecks work.
  */
-export function installDesktopUpdateTaskControl(ctx: Context): (action: 'inspect' | 'lock' | 'unlock') => Promise<ReturnType<typeof desktopActiveWork>> {
+export function installDesktopUpdateTaskControl(ctx: Context, changes?: {
+  pauseAndDrain(): Promise<void>
+  resume(): void
+}): (action: 'inspect' | 'lock' | 'unlock') => Promise<ReturnType<typeof desktopActiveWork>> {
   let locked = false
   let lockGeneration = 0
   let stopped = false
@@ -48,13 +52,14 @@ export function installDesktopUpdateTaskControl(ctx: Context): (action: 'inspect
   })
   return async (action) => {
     if (stopped) throw new Error('desktop update: Host is stopping')
-    if (action === 'unlock') { locked = false; lockGeneration++ }
+    if (action === 'unlock') { locked = false; lockGeneration++; changes?.resume() }
     const agents = ctx.get('agents')
     const jobs = ctx.get('jobs')
     if (agents === undefined || jobs === undefined) throw new Error('desktop update: task services are unavailable')
     if (action === 'lock') {
       locked = true
       const generation = ++lockGeneration
+      await changes?.pauseAndDrain()
       // A long-lived response must not consume the shell's entire IPC deadline.
       const idle = pendingRequests.size === 0
       const deadline = Promise.withResolvers<undefined>()

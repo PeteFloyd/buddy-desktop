@@ -2,6 +2,7 @@
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
+import { captureNsisKit } from './nsis-replay-kit.mjs'
 
 const require = createRequire(import.meta.url)
 const templates = join(dirname(require.resolve('app-builder-lib/package.json')), 'templates/nsis')
@@ -72,6 +73,29 @@ export function installWindowsDirectoryInstaller() {
   const prototype = NsisTarget.prototype
   if (prototype[patched]) return
   prototype[patched] = true
+  const execute = prototype.executeMakensis
+  prototype.executeMakensis = async function (defines, commands, script, ...rest) {
+    const result = await execute.call(this, defines, commands, script, ...rest)
+    if (process.env.BUDDY_EXPORT_NSIS_KIT === '1' && !('BUILD_UNINSTALLER' in defines)) {
+      const toolset = this.packager.config.toolsets?.nsis
+      const customToolchain = this.options.customNsisBinary || this.options.customNsisResources ||
+        (toolset != null && toolset !== '0.0.0') || process.env.ELECTRON_BUILDER_NSIS_DIR || process.env.ELECTRON_BUILDER_NSIS_RESOURCES_DIR
+      if (process.env.DSH_DESKTOP_BUILD_DIRTY !== '0' || process.env.DSH_DESKTOP_UNSIGNED !== '1' || customToolchain) {
+        throw new Error('The replay kit requires a clean checkout and the pinned unsigned NSIS toolchain')
+      }
+      const { getNsisPluginsPath } = require('app-builder-lib/out/toolsets/windows.js')
+      const source = process.env.DSH_DESKTOP_BUILD_COMMIT
+      const digest = await captureNsisKit({
+        kit: join(dirname(this.outDir), 'nsis-replay-kit'), source, templates, desktop: dirname(import.meta.dirname),
+        output: this.outDir, plugins: join(await getNsisPluginsPath(), 'x86-unicode'),
+        sevenZip: dirname(dirname(await getPath7za())), compiler: process.env.BUDDY_NSIS_ARCHIVE, icon: await this.packager.getIconPath(),
+        compressedExtensions: this.getPreCompressedFileExtensions() ?? [],
+        defines, commands, script, warningsAsErrors: this.options.warningsAsErrors !== false,
+      })
+      console.log('Public NSIS replay kit: source=' + source + ' manifest-sha256=' + digest)
+    }
+    return result
+  }
   const compute = prototype.computeFinalScript
   prototype.computeFinalScript = async function (source, ...args) {
     const directory = join(this.outDir, '.nsis-directory-installer')

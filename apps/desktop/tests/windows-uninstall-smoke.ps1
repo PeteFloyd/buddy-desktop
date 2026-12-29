@@ -27,7 +27,8 @@ $protocolKey = "Software\Classes\dsh-test-$RegistryKey"
 $process = $null
 $setup = $null
 $held = $null
-$originalHome = [Environment]::GetEnvironmentVariable('DSH_HOME', 'Process')
+$originalHome = [Environment]::GetEnvironmentVariable('SHANQIAO_HOME', 'Process')
+$originalDshHome = [Environment]::GetEnvironmentVariable('DSH_HOME', 'Process')
 $strings = (Get-Content (Join-Path $PSScriptRoot "../installer/locales/$Language.json") -Encoding UTF8 -Raw | ConvertFrom-Json).strings
 function Wait-Text([string]$Text) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -125,13 +126,13 @@ try {
             $launchUninstaller = Join-Path $installPath ('Uninstall ' + $ProductName + '.exe')
             $arguments = '/S /KEEP_APP_DATA'
         }
-        if ($mode -eq 'home-inside') { $env:DSH_HOME = Join-Path $userDataPath 'home' } else { Remove-Item Env:DSH_HOME -ErrorAction SilentlyContinue }
-        if ($mode -eq 'home-slash') { $env:DSH_HOME = $homePath.Replace('\', '/') }
+        if ($mode -eq 'home-inside') { $env:SHANQIAO_HOME = Join-Path $userDataPath 'home' } else { Remove-Item Env:SHANQIAO_HOME -ErrorAction SilentlyContinue }
+        if ($mode -eq 'home-slash') { $env:SHANQIAO_HOME = $homePath.Replace('\', '/') }
         if ($mode -eq 'home-tilde') {
             if (-not $homePath.StartsWith($env:USERPROFILE + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Tilde fixture must be inside USERPROFILE' }
-            $env:DSH_HOME = '~/' + $homePath.Substring($env:USERPROFILE.Length + 1).Replace('\', '/')
+            $env:SHANQIAO_HOME = '~/' + $homePath.Substring($env:USERPROFILE.Length + 1).Replace('\', '/')
         }
-        if ($mode -eq 'home-slash-inside') { $env:DSH_HOME = (Join-Path $userDataPath 'home').Replace('\', '/') }
+        if ($mode -eq 'home-slash-inside') { $env:SHANQIAO_HOME = (Join-Path $userDataPath 'home').Replace('\', '/') }
         if ($mode -in @('registration-error', 'save-report')) {
             $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($environmentKey, $true)
             try { $key.SetValue('Path', 42, [Microsoft.Win32.RegistryValueKind]::DWord) } finally { $key.Dispose() }
@@ -223,7 +224,7 @@ try {
         }
         Wait-Exit
         $retained = $missingLocation -or $mode -in @('upgrade', 'replaced', 'self-copy')
-        # A DSH_HOME inside the Electron directory protects that directory (and its scope) but not the other roots.
+        # A SHANQIAO_HOME inside the Electron directory protects that directory (and its scope) but not the other roots.
         $userDataRetained = $retained -or $mode -in @('home-inside', 'home-slash-inside')
         if ([IO.File]::ReadAllText((Join-Path $externalPath 'keep.txt')) -ne 'outside data root') { throw 'Cleanup followed a junction into a project' }
         if (-not (Test-Path (Join-Path $homePath 'session.txt'))) { throw "Harness home retention failed: $mode" }
@@ -258,7 +259,7 @@ try {
     $relocationData = Join-Path $userDataPath 'relocation-state.txt'
     [IO.File]::WriteAllText($relocationData, 'retained during relocation')
     $newPath = Join-Path $OutputDirectory 'Replacement App'
-    $env:DSH_HOME = $homePath.Replace('\', '/')
+    $env:SHANQIAO_HOME = $homePath.Replace('\', '/')
     $setup = Start-Process $Installer -ArgumentList ('/S /D=' + $newPath) -PassThru -WindowStyle Hidden
     Wait-InstallerProcess $setup
     $setup.Dispose(); $setup = $null
@@ -365,7 +366,8 @@ try {
         $link = Join-Path ([Environment]::GetFolderPath($folder)) ($ProductName + '.lnk')
         if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
     }
-    [Environment]::SetEnvironmentVariable('DSH_HOME', $originalHome, 'Process')
+    [Environment]::SetEnvironmentVariable('SHANQIAO_HOME', $originalHome, 'Process')
+    [Environment]::SetEnvironmentVariable('DSH_HOME', $originalDshHome, 'Process')
     # Only unique test identities below known application-data parents are removed.
     foreach ($pair in @(@($productDataPath, $roaming), @($scopePath, $roaming), @($cachePath, $local))) {
         $target = [IO.Path]::GetFullPath($pair[0])

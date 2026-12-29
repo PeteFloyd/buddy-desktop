@@ -32,7 +32,7 @@ async function shown(operations: { show: ReturnType<typeof vi.fn> }): Promise<vo
   await vi.waitFor(() => { expect(operations.show).toHaveBeenCalled() })
 }
 
-const REPORT_PATH = 'C:\\Users\\someone\\AppData\\Roaming\\DeepSeek Harness\\logs\\crash-2026-09-22T10-30-00-000Z-host.log'
+const REPORT_PATH = 'C:\\Users\\someone\\AppData\\Roaming\\山桥AI平台\\logs\\crash-2026-09-22T10-30-00-000Z-host.log'
 
 afterEach(() => { vi.restoreAllMocks() })
 
@@ -582,7 +582,7 @@ it('falls back to the format reason for an entry with neither a name nor a posit
 })
 
 it('carries the reset notice into the restart that follows a reset and into no other restart', () => {
-  const launched = ['/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness', '--updated']
+  const launched = ['/Applications/山桥AI平台.app/Contents/MacOS/山桥AI平台', '--updated']
   expect(relaunchArguments(launched, 'credentials-reset')).toEqual(['--updated', CREDENTIALS_RESET_ARGUMENT])
   // The process a reset relaunched restarts again for another reason: the notice must not follow it.
   const afterReset = [...launched, CREDENTIALS_RESET_ARGUMENT]

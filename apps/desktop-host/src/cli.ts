@@ -1,7 +1,7 @@
 /** Public dsh commands using the immutable runtime carried by the Desktop installation. */
 
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
-import { runCli } from '@deepseek-ai/dsh/lib/bin.js'
+import { resolveShanqiaoHome } from './data-root.ts'
 
 /**
  * Locate the archive containing a packaged runtime.
@@ -19,6 +19,10 @@ export function runtimeArchivePath(runtimeDir: string): string | undefined {
  * @returns Completion of the selected CLI command; profile plugins own their process lifetime.
  */
 export async function runDesktopCli(supportDir: string): Promise<void> {
+  const root = resolveShanqiaoHome()
+  process.env.SHANQIAO_HOME = root
+  process.env.DSH_HOME = root
+  const { runCli } = await import('@deepseek-ai/dsh/lib/bin.js')
   await runCli({
     manageDesktopProfile: true,
     packageManager: {

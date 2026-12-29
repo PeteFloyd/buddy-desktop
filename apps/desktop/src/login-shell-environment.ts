@@ -96,7 +96,7 @@ export function parseLoginShellOutput(stdout: string): Record<string, string> | 
 export function mergeLoginShellEnvironment(base: NodeJS.ProcessEnv, shell: Readonly<Record<string, string>>): NodeJS.ProcessEnv {
   const merged = { ...base }
   for (const [key, value] of Object.entries(shell)) {
-    if (SHELL_SESSION_KEYS.has(key) || LAUNCHER_OWNED_PREFIXES.some(prefix => key.startsWith(prefix))) continue
+    if (key === 'SHANQIAO_HOME' || SHELL_SESSION_KEYS.has(key) || LAUNCHER_OWNED_PREFIXES.some(prefix => key.startsWith(prefix))) continue
     merged[key] = value
   }
   return merged

@@ -31,6 +31,7 @@ export async function prepareDesktopHome(root: string): Promise<{ home: string; 
   vi.stubEnv('DSH_CLIENT_VERSION', '1.2.3')
   const home = join(root, 'home')
   mkdirSync(home)
+  vi.stubEnv('SHANQIAO_HOME', home)
   vi.stubEnv('DSH_HOME', home)
   vi.stubEnv('DSH_TELEMETRY_MODE', 'DISABLED')
   const project = prepareDevelopmentProject({
