@@ -529,3 +529,21 @@ it.each([undefined, '', 7])('rejects malformed Platform account identity %s on p
   expect(changed.mock.calls).toEqual([[null]])
   await host.stop()
 })
+
+it('keeps a responsive child alive during a drain longer than the ordinary shutdown watchdog', async () => {
+  const runtime = projectWithHost(`
+    process.on('message', message => {
+      if (message.type === 'desktop-auth') process.send({type: 'ready', url: 'http://127.0.0.1:4567/'})
+      if (message.type !== 'shutdown') return
+      const heartbeat = setInterval(() => process.send({ type: 'shutdown-draining' }), 3000)
+      setTimeout(() => {
+        clearInterval(heartbeat)
+        process.send({ type: 'shutdown-complete' }, () => process.disconnect())
+      }, 10500)
+    })
+    process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+  `)
+  const host = hostProcess(runtime)
+  await host.start()
+  await host.stop(true)
+}, 20000)

@@ -1,7 +1,7 @@
 /** Shared profile package operations used by dsh plugin and the running manager. */
 import { once } from 'node:events'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, open, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readdir, rm, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { execa } from 'execa'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
@@ -310,6 +310,18 @@ export async function runProfilePnpm(
   const active = await activeRecordedRun(dir)
   const logRoot = join(dir, '.plugin-manager', 'logs')
   await mkdir(logRoot, { recursive: true, mode: 0o700 })
+  // Profile operations are serialized. Retain the newest 32 diagnostics, never an active run.
+  if (active === undefined) {
+    const logs = (await readdir(logRoot, { withFileTypes: true }))
+      .filter(entry => entry.isDirectory() && /^operation-[a-zA-Z0-9]{6}$/.test(entry.name))
+    if (logs.length >= 32) {
+      const dated = await Promise.all(logs.map(async (entry) => {
+        const path = join(logRoot, entry.name)
+        return { path, time: (await stat(path)).mtimeMs }
+      }))
+      for (const old of dated.sort((a, b) => b.time - a.time).slice(31)) await rm(old.path, { recursive: true })
+    }
+  }
   const logDir = await mkdtemp(join(logRoot, 'operation-'))
   const logPath = join(logDir, 'pnpm.log')
   await using log = await open(logPath, 'wx', 0o600)
@@ -333,6 +345,10 @@ export async function runProfilePnpm(
       output = output.subarray(output.length - options.outputBytes)
     }
   }
+  const localArchive = (spec: string) => /^file:.*\.(?:tgz|tar\.gz)$/i.test(spec)
+  const offline = args[0] === 'add' && args.slice(1).some(localArchive)
+    || args[0] === 'remove' && args.slice(1).some(name => localArchive(beforeDependencies[name] ?? ''))
+  const restrictions = offline ? ['--config.offline=true', '--config.ignore-scripts=true', '--config.ignore-pnpmfile=true', '--config.update-notifier=false'] : []
   const environment = { ...(options.execution === 'cli' ? process.env : scrubbedParentEnv()), ...options.env }
   const restore = async (): Promise<void> => {
     for (const file of savedFiles) {
@@ -383,7 +399,7 @@ export async function runProfilePnpm(
   // run is killed: a lifecycle script outlives the pnpm process that started it.
   // The CLI keeps the caller's process group, so an interrupt still reaches it.
   const grouped = leadsOwnGroup(options.execution)
-  const child = execa(options.command ?? 'pnpm', [...options.args ?? [], ...args.map(arg => anchorPathSpec(arg, context.cwd))], {
+  const child = execa(options.command ?? 'pnpm', [...options.args ?? [], ...args.map(arg => anchorPathSpec(arg, context.cwd)), ...restrictions], {
     cwd: dir, env: environment, extendEnv: false, reject: false,
     stdout: options.execution === 'cli' ? 'inherit' : 'pipe',
     stderr: options.execution === 'cli' ? 'inherit' : 'pipe',
@@ -549,7 +565,7 @@ export async function runProfilePnpm(
         await restore()
         const hadLockfile = savedFiles.some(file => file.path.endsWith('pnpm-lock.yaml') && file.text !== undefined)
         const repair = ['install', hadLockfile ? '--frozen-lockfile' : '--config.lockfile=false']
-        const repairing = execa(options.command ?? 'pnpm', [...options.args ?? [], ...repair], {
+        const repairing = execa(options.command ?? 'pnpm', [...options.args ?? [], ...repair, ...restrictions], {
           cwd: dir, env: environment, extendEnv: false, reject: false, stdin: 'ignore',
           ...options.idleTimeoutMs === undefined ? {} : { timeout: options.idleTimeoutMs },
         })

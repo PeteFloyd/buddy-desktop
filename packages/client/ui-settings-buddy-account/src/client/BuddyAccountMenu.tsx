@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Menu, Modal, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { CreditBalance } from '@deepseek-ai/dsh-plugin-sync/types'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { LogoutIcon } from './LogoutIcon.tsx'
@@ -10,7 +11,7 @@ import css from './AccountMenu.module.css'
 /** Operations the Buddy launcher needs from the client plugin. */
 export interface BuddyAccountInjected {
   /** Latest account state, delivered to the component as the `useAccount` selector hook. */
-  hooks: { readonly account: HostObservable<BuddyAccountState> }
+  hooks: { readonly account: HostObservable<BuddyAccountState>; readonly credits: HostObservable<CreditBalance | null> }
   /** @returns whether a running task currently uses the account. */
   hasRunningAccountTasks: () => Promise<boolean>
   /** @returns after the local session is removed and the sign-in window reopens. */
@@ -40,11 +41,12 @@ export function BuddyAccountSection(props: AccountProps) {
   return <AccountActions {...props} />
 }
 
-function AccountActions({ useAccount, hasRunningAccountTasks, signOut, t, launcher }: AccountProps & {
+function AccountActions({ useAccount, useCredits, hasRunningAccountTasks, signOut, t, launcher }: AccountProps & {
   launcher?: Pick<BuddyAccountMenuProps, 'wide' | 'openSettings'>
 }) {
   const wide = launcher?.wide
   const state = useAccount(value => value)
+  const balance = useCredits(value => value)
   const signedIn = state.status === 'signed_in'
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -88,6 +90,7 @@ function AccountActions({ useAccount, hasRunningAccountTasks, signOut, t, launch
         onClick={() => { setOpen(value => !value) }}>
         <span className={css.avatar} data-avatar-status="ready" aria-hidden="true">{displayName.slice(0, 1)}</span>
         {wide && <span className={css.label}>{displayName}</span>}
+        {wide && signedIn && balance?.enabled && <CreditCapsule balance={balance} label={t('credits')} exempt={t('exempt')} />}
       </button>}
       items={[{ id: 'settings', label: t('settings') }, { id: 'signout', label: t('signOut'), icon: <LogoutIcon />, disabled: busy || !signedIn }]}
       onClose={closeMenu}
@@ -122,4 +125,11 @@ function SessionExpiredNotice({ state, text }: { state: BuddyAccountState; text:
   const dismiss = useCallback(() => { setVisible(false) }, [])
   if (!visible) return null
   return <Toast text={text} onDone={dismiss} />
+}
+
+/** Balance follows the Host stream across billing and account changes. */
+function CreditCapsule({ balance, label, exempt }: { balance: CreditBalance; label: string; exempt: string }) {
+  return <span className={css.credits} data-credits={balance.remaining}>
+    {balance.exempt ? exempt : `${label} ${balance.remaining}`}
+  </span>
 }

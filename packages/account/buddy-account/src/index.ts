@@ -22,6 +22,7 @@ import type {
 } from './types.ts'
 
 export * from './types.ts'
+export * from './billing.ts'
 export { DEFAULT_AUTH_ORIGIN, resolveAuthOrigin, signInErrorCode } from './core.ts'
 
 declare module '@deepseek-ai/cordis' {

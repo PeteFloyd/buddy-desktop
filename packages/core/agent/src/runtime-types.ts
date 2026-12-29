@@ -402,6 +402,13 @@ declare module '@deepseek-ai/cordis' {
     'agent/inbox/discarded'(this: Scoped<Agent>, payload: { agent: Agent; message: UserMessage }): void
     // ---- the machine's extension points ----
     /**
+     * Wait for tool roster mutations before capturing declarations or assembling the prompt.
+     * @param payload.agent - Agent about to capture a step.
+     * @param payload.signal - Current turn cancellation.
+     * @mode serial
+     */
+    'agent/before-tool-capture'(this: Scoped<Agent>, payload: { agent: Agent; signal: AbortSignal }): undefined | Promise<undefined>
+    /**
      * Reject a proposed step or replace the messages that enter it. Calling
      * `next()` preserves the current messages.
      * @param payload.agent - the agent proposing the step.

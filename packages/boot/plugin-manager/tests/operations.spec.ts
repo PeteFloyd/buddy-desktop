@@ -1111,3 +1111,15 @@ it('uses application-owned executable arguments and environment for package oper
     [...runtime.args, 'view', 'example', 'name', 'version', 'description', 'dsh', '--json', '--config.fetch-retries=0'],
     expect.objectContaining({ env: expect.objectContaining(runtime.env) as unknown }))
 })
+
+it('keeps a refused file archive and the recovery install offline with scripts disabled', async () => {
+  const { context, pnpm } = fixture()
+  pnpm.mutate = (target) => { installGuarded(target, 'incompatible') }
+  const result = await runProfilePnpm(context, ['add', 'file:./incompatible.tgz'], { execution: 'service', outputBytes: 8192 })
+  expect(result.exitCode).toBe(1)
+  const commands = command.run.mock.calls.map(call => call[1] as string[])
+  expect(commands.map(args => args[0])).toEqual(['add', 'install'])
+  for (const args of commands) {
+    expect(args).toEqual(expect.arrayContaining(['--config.offline=true', '--config.ignore-scripts=true', '--config.ignore-pnpmfile=true']))
+  }
+})

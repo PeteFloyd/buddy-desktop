@@ -1057,6 +1057,7 @@ export class PluginManager extends TypertRemoteService {
       if (spec.trim() === '' || spec.startsWith('-')) throw new ManagementFailure('invalid-spec')
       if (stopped()) throw new InstallCancelledError()
       const before = readProfileManifest('dsh', this.profile.dir).dependencies ?? {}
+      if (options?.expected && Object.hasOwn(before, options.expected.name) && spec.startsWith('file:')) throw new ManagementFailure('already-installed')
       // With HMR, an installed package is removed before another version is installed, so its plugins stop first.
       const known = specPackageName(spec, before, this.profile.dir)
       if (this.ownerContext.get('hmr') !== undefined && known !== undefined && Object.hasOwn(before, known)) {
@@ -1104,7 +1105,8 @@ export class PluginManager extends TypertRemoteService {
         finally { this.packageOperations.delete(transport) }
         if (stopped()) throw new InstallCancelledError()
         // The last run is the result's; the registries asked stay listed whatever the outcome.
-        const plan = registryPlan(options?.registry, await this.registries())
+        const plan = parsed.kind === 'tarball' && parsed.path !== undefined
+          ? [null] : registryPlan(options?.registry, await this.registries())
         let run: PackageResult | undefined
         let used: Registry = null
         for (const [index, registry] of plan.entries()) {
@@ -1225,16 +1227,27 @@ export class PluginManager extends TypertRemoteService {
    */
   @Remote
   removeBundle(name: string): Promise<ChangeResult> {
+    return this.removeMatchingBundle(name)
+  }
+
+  /** Compare the dependency under the profile write lock before removing a managed copy.
+   * @param name - Installed name.
+   * @param source - Exact absolute file spec, omitted for an interactive removal.
+   * @param admit - Recheck work after acquiring the profile lock, before deactivation.
+   * @returns The recorded application result.
+   */
+  removeMatchingBundle(name: string, source?: string, admit?: () => void): Promise<ChangeResult> {
     return this.change(async (result) => {
       const installed = await this.configure(async () => {
         const bundle = this.listing(new Set([name])).find(item => item.name === name)
-        if (bundle === undefined || !bundle.removable) throw new ManagementFailure('not-removable')
+        if (bundle === undefined || !bundle.removable || (source !== undefined && bundle.source !== source)) throw new ManagementFailure('not-removable')
         if (this.ownerContext.get('hmr') === undefined && (this.profile.startedBundles.includes(name)
           || (bundle.error === undefined && this.bundleRows(name).some(row => [...this.ctx.loader.entries()]
             .some(entry => entry.options.id === row.id && entry.fiber !== undefined))))) {
           throw new ManagementFailure('stop-profile')
         }
         const contributions = bundle.error === undefined ? this.bundleRows(name) : []
+        admit?.()
         if (bundle.enabled) {
           await this.selectBundle(name, false)
           Object.assign(result, await this.reload())

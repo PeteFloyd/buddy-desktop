@@ -8,6 +8,7 @@ import userQuestionsRemote from '@deepseek-ai/dsh-user-questions/remote'
 import commandsRemote from '@deepseek-ai/dsh-commands/remote'
 import agentTeamsRemote from '@deepseek-ai/dsh-agent-team/remote'
 export type {} from '@deepseek-ai/dsh-agent-team/remote'
+import pluginSyncRemote from '@deepseek-ai/dsh-plugin-sync/remote'
 import buddyAccountRemote from '@deepseek-ai/dsh-buddy-account/remote'
 import policySourceRemote from '@deepseek-ai/dsh-knowledge-policy/remote'
 import accountRemote from '@deepseek-ai/dsh-deepseek-account/remote'
@@ -71,6 +72,7 @@ export type {} from '@deepseek-ai/dsh-user-questions/remote'
 export type {} from '@deepseek-ai/dsh-commands/remote'
 export type {} from '@deepseek-ai/dsh-web/remote'
 export type {} from '@deepseek-ai/dsh-api-settings-controller/remote'
+export type {} from '@deepseek-ai/dsh-plugin-sync/remote'
 export type {} from '@deepseek-ai/dsh-buddy-account/remote'
 export type {} from '@deepseek-ai/dsh-knowledge-policy/remote'
 export type {} from '@deepseek-ai/dsh-deepseek-account/remote'
@@ -212,7 +214,7 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
   try {
     for (const contribution of [
       productAnalyticsRemote, agentPresetsRemote, commandsRemote, agentTeamsRemote, settingsControllerRemote, accountRemote,
-      buddyAccountRemote, policySourceRemote,
+      pluginSyncRemote, buddyAccountRemote, policySourceRemote,
       goalsRemote, llmRemote, dynamicRemote, scheduleRemote,
       pluginInventoryRemote, pluginManagerRemote, mcpManagerRemote, pluginMarketRemote, pluginRegistryProbeRemote,
       connectorAccountsRemote,

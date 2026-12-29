@@ -34,3 +34,4 @@
 
 .dialog { padding: 16px; }
 .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+.credits { margin-inline-start: auto; padding: 2px 6px; border-radius: 12px; background: var(--dsw-alias-bg-skeleton); color: var(--dsw-alias-label-secondary); font-size: 12px; white-space: nowrap; }

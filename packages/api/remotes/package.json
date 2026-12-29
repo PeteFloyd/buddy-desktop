@@ -63,6 +63,7 @@
     "@deepseek-ai/dsh-scope": "workspace:*"
   },
   "devDependencies": {
+    "@deepseek-ai/dsh-plugin-sync": "workspace:*",
     "@deepseek-ai/dsh-buddy-account": "workspace:*",
     "@deepseek-ai/dsh-knowledge-policy": "workspace:*",
     "@deepseek-ai/dsh-agent": "workspace:*",

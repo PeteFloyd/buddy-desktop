@@ -29,6 +29,9 @@ export { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
  * against the real service.
  */
 export class TestRemote {
+  /** Both desktop namespaces use Cordis service keys in the production assembly. */
+  declare readonly pluginSync: Context['remote']['pluginSync']
+  declare readonly buddyAccount: Context['remote']['buddyAccount']
   private readonly subscriptions = new Map<string, Set<(...args: never[]) => void>>()
   /** One always-available Host generation; the double never loses or replaces its carrier. */
   private readonly connection: Pick<ConnectionHandle, 'generation'> = {

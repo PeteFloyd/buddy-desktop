@@ -158,6 +158,10 @@
 
     # Configuration-surface reads and writes over Typert Remote. Each method
     # reports an actionable error when its settings-domain provider is absent.
+    - id: plugin-sync
+      name: '@deepseek-ai/dsh-plugin-sync'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
     - id: ui-settings-buddy-account
       name: '@deepseek-ai/dsh-client-ui-settings-buddy-account'
       disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"

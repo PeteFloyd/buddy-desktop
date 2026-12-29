@@ -53,7 +53,7 @@ interface PlatformSessionEvent {
 type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
   readonly type: 'starting'
   readonly runId: PluginOperationRunId
-} | { readonly type: 'shutdown-complete' } | {
+} | { readonly type: 'shutdown-complete' } | { readonly type: 'shutdown-draining' } | {
   readonly type: 'file-drag-resource'
   readonly requestId: number
   readonly resource: { readonly path: string; readonly sha256: string; readonly size: number } | null
@@ -104,6 +104,7 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
   switch (candidate.type) {
     case 'starting':
       return runIdSchema.safeParse(candidate.runId).success
+    case 'shutdown-draining':
     case 'shutdown-complete':
       return true
     case 'ready':
@@ -231,6 +232,7 @@ export class DesktopHostProcess {
   private failureReported = false
   private stopping = false
   private shutdownCompleted = false
+  private draining = false
   private nextControlId = 1
   private readonly controlRequests = new Map<number, {
     resolve: (response: DesktopHostControlResponse) => void
@@ -318,6 +320,7 @@ export class DesktopHostProcess {
         })
       }
       else if (message.type === 'platform-session') this.options.onPlatformSession?.(message.session)
+      else if (message.type === 'shutdown-draining') this.draining = this.stopping
       else if (message.type === 'shutdown-complete') {
         if (this.stopping) this.shutdownCompleted = true
         else this.fail(new Error('dsh desktop host acknowledged an unrequested shutdown'))
@@ -355,7 +358,7 @@ export class DesktopHostProcess {
    * @returns Affected work or null when idle. Locking waits briefly for admitted requests before inspection.
    */
   async updateTasks(action: 'inspect' | 'lock' | 'unlock'): Promise<'session' | 'background' | null> {
-    const response = await this.control({ type: 'update-tasks', action }, 10_000, 'desktop update: task inspection timed out', 'desktop update')
+    const response = await this.control({ type: 'update-tasks', action }, action === 'lock' ? 900_000 : 10_000, 'desktop update: task inspection timed out', 'desktop update')
     if (response.type !== 'update-tasks') throw new Error('desktop update: Host answered with a different control response')
     return response.work
   }
@@ -430,7 +433,12 @@ export class DesktopHostProcess {
     this.options.onPlatformSession?.(null)
     if (child.connected) child.send({ type: 'shutdown' }, (error) => { if (error !== null) this.fail(error) })
     const exited = this.exitPromise ?? Promise.resolve()
-    const graceful = await exitsWithin(exited, 10_000)
+    // Preserve the normal watchdog for a hung Host. Only active drain heartbeats extend it.
+    let graceful = false
+    do {
+      this.draining = false
+      graceful = await exitsWithin(exited, 10_000)
+    } while (!graceful && this.draining)
     if (!graceful) child.kill('SIGTERM')
     if (!await exitsWithin(exited, 5_000)) {
       child.kill('SIGKILL')

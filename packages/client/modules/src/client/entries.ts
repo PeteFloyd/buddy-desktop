@@ -81,6 +81,14 @@ export class ClientEntries {
     this.release = new ReleaseChangeGate(modules.manifest.release)
   }
 
+  /** Active code only, including during initial boot when the manifest arrives before activation.
+   * @param id - Package name in the Host graph.
+   * @returns The revision of the running entry, if active.
+   */
+  activeRevision(id: string): string | undefined {
+    return this.managed.get(id)?.fiber?.state === ACTIVE ? this.revisions.get(id) : undefined
+  }
+
   /** Host release change to announce; undefined while the Host serves the page's boot release or a dismissed one. */
   get releaseChange(): ObservableSnapshot<ClientReleaseChange | undefined> {
     return this.release.change
@@ -143,6 +151,7 @@ export class ClientEntries {
       await Promise.all(manifest.plugins.filter(row => !this.managed.has(row.id)).map(create))
       await loader.await()
       for (const row of this.modules.manifest.modules) this.revisions.set(row.id, row.rev)
+      notifySubscribers(this.listeners, 'synchronization')
     })
   }
 

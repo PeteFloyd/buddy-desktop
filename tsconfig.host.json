@@ -60,6 +60,7 @@
     "scripts/fixtures/client-package-consumer/**"
   ],
   "references": [
+    { "path": "./packages/account/plugin-sync" },
     { "path": "./packages/account/buddy-account" },
     { "path": "./packages/llm/llm-buddy-account" },
     { "path": "./packages/knowledge/knowledge-policy/tsconfig.host.json" },

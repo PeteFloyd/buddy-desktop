@@ -15,6 +15,7 @@ import type {} from '@deepseek-ai/dsh-deepseek-account'
 import { localDragResource } from './file-drag.ts'
 import * as sharedTexture from './shared-texture.ts'
 
+import type {} from '@deepseek-ai/dsh-plugin-sync'
 import { installDesktopUpdateTaskControl } from './update-tasks.ts'
 import { installDesktopQuitInspection } from './quit-inspection.ts'
 import { installPlatformSessionPublisher } from './platform-session.ts'
@@ -86,6 +87,11 @@ async function main(): Promise<void> {
     await Promise.allSettled(dragTasks)
     // Startup failure is reported by main; shutdown only owns a tree that booted.
     const running = await application.catch(() => undefined)
+    const heartbeat = setInterval(() => {
+      void send({ type: 'shutdown-draining' }).catch(() => clearInterval(heartbeat))
+    }, 3_000)
+    try { await running?.ctx.get('pluginSync')?.pauseAndDrain() }
+    finally { clearInterval(heartbeat) }
     await running?.shutdown.shutdown(0)
     await send({ type: 'shutdown-complete' })
     if (process.connected) process.disconnect()
@@ -162,7 +168,10 @@ async function main(): Promise<void> {
     authentication.dispose()
   }, 'desktop-host: authentication channel')
   installOperationDiagnostics(ctx, record => send({ type: 'plugin-operation', record }), 32, runId)
-  control.updateTasks = installDesktopUpdateTaskControl(ctx)
+  control.updateTasks = installDesktopUpdateTaskControl(ctx, {
+    async pauseAndDrain() { await ctx.get('pluginSync')?.pauseAndDrain() },
+    resume() { ctx.get('pluginSync')?.resume() },
+  })
   control.quitInspection = installDesktopQuitInspection(ctx)
   if (receiverPath !== undefined) ctx.provide('desktopFrameReceiver', { path: receiverPath })
   await ctx.plugin(sharedTexture)

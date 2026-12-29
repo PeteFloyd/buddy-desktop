@@ -297,6 +297,8 @@ export class ReactLoopAgent implements Agent {
     if (selection === undefined) {
       throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
     }
+    await this.dispatch.serial('agent/before-tool-capture', { signal })
+    signal.throwIfAborted()
     const toolStep = ToolStep.capture(this.loopCtx.tools, this)
     const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: selection, toolStep })
     signal.throwIfAborted()

@@ -19,24 +19,7 @@ import {
   buildChatRequest, chunkDeltas, isChunkBody, parseModelListing, readStreamText, type BuddyModelInfo, type StreamCarry,
 } from './core.ts'
 
-/**
- * Structural view of the optional `plugin-sync` seam. The model route reads it
- * through `ctx.get()` instead of importing the desktop package: an import would
- * be a cycle, and augmenting `Context` here would collide with the required
- * `pluginSync` member that package already declares.
- */
-interface PluginSyncTurnLookup {
-  /** The turn one request belongs to, or nothing between turns. */
-  resolveTurnId(sessionId: string | undefined): string | undefined
-  /**
-   * Resolve once turn lookups are answerable. A host plugin that just reloaded
-   * is still replaying committed history; asking before that charges a request
-   * without the turn it belongs to.
-   */
-  whenTurnTrackingReady?(): Promise<void>
-  /** Tell the capsule the balance may have moved. */
-  notifyCreditsMayHaveChanged(): void
-}
+import { TURN_ID_HEADER, REQUEST_KIND_HEADER, REQUEST_KIND_TITLE, quotaExhaustedMessage, type PluginSyncTurnLookup } from '@deepseek-ai/dsh-buddy-account'
 
 export const name = 'llm-buddy-account'
 export const inject = ['llm', 'buddyAccount']
@@ -306,33 +289,6 @@ export class BuddyAdapter extends LlmAdapter {
 /** The failure a request reports when the account holds no usable session. */
 function signInRequired(message: string, cause?: unknown): LlmError {
   return new LlmError(message, 'ACCOUNT_SIGN_IN_REQUIRED', cause === undefined ? undefined : { cause })
-}
-
-/**
- * Wire names this route stamps on a request. They mirror the frozen
- * `@deepseek-ai/dsh-plugin-sync` contracts; duplicating the two strings here is
- * what keeps the model route free of a dependency on the desktop package.
- */
-const TURN_ID_HEADER = 'x-buddy-turn-id'
-const REQUEST_KIND_HEADER = 'x-buddy-request-kind'
-const REQUEST_KIND_TITLE = 'title'
-
-/**
- * The Chinese copy a 402 shows. Mirrors `quotaExhaustedMessage` from
- * `@deepseek-ai/dsh-plugin-sync` for the same reason as the header names: the
- * gateway body carries the reset instant and the remaining balance, and the
- * model route must not import the desktop package to read them.
- * @param body - parsed 402 body, when it was readable.
- */
-function quotaExhaustedMessage(body: unknown): string {
-  const record = typeof body === 'object' && body !== null ? body as Record<string, unknown> : {}
-  const resetAt = typeof record.resetAt === 'string' ? record.resetAt : ''
-  const remaining = typeof record.remaining === 'number' ? record.remaining : undefined
-  const base = '今日积分已用完，请明日再试或联系管理员调整额度。'
-  const parts = [base]
-  if (remaining !== undefined) parts.push(`剩余积分 ${String(remaining)}。`)
-  if (resetAt !== '') parts.push(`额度将于 ${resetAt} 重置。`)
-  return parts.join('')
 }
 
 /** Locate the first blank line ending one SSE frame. */

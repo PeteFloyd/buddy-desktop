@@ -11,6 +11,7 @@
     "src/types.ts"
   ],
   "references": [
+    { "path": "../../account/plugin-sync" },
     { "path": "../../account/buddy-account" },
     { "path": "../../knowledge/knowledge-policy/tsconfig.host.json" },
     { "path": "../../llm/auxiliary-model" },

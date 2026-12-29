@@ -26,16 +26,18 @@ it('keeps the original web roster and selects one desktop account and brand', ()
 it('shows a usable avatar, opens settings and reports expiry again after signing in', () => {
   const openSettings = vi.fn()
   const menu = (state: BuddyAccountState) => <BuddyAccountMenu {...({} as GlobalStandardProps)} wide settingsOpen={false}
-    useAccount={select => select(state)} t={key => zh[key as keyof typeof zh]} openSettings={openSettings}
+    useCredits={select => select({ principalKey: 'local:alice', remaining: 325, remainingRequests: 32, dailyLimit: 500, enabled: true, canRequest: true, resetAt: '', exempt: false })} useAccount={select => select(state)} t={key => zh[key as keyof typeof zh]} openSettings={openSettings}
     openOnboarding={() => {}} signOut={async () => {}} hasRunningAccountTasks={async () => false} />
   const signedIn = menu({ status: 'signed_in', user: { id: 'u', username: 'alice', displayName: '' } })
   const view = render(signedIn)
+  expect(view.container.querySelector('[data-credits="325"]')?.textContent).toContain('325')
   expect(view.getByText('a')).toBeTruthy()
   fireEvent.click(view.getByRole('button', { name: zh.menu }))
   fireEvent.click(view.getByRole('menuitem', { name: zh.settings }))
   expect(openSettings).toHaveBeenCalledWith('account')
   for (let index = 0; index < 2; index++) {
     view.rerender(menu({ status: 'signed_out', reason: 'session_expired' }))
+    expect(view.container.querySelector('[data-credits]')).toBeNull()
     expect(view.getByText(zh.sessionExpired)).toBeTruthy()
     view.rerender(signedIn)
     expect(view.queryByText(zh.sessionExpired)).toBeNull()
