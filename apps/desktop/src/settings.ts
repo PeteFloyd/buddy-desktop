@@ -10,12 +10,12 @@ export interface DesktopSettings {
 /**
  * Initialize the shared document explicitly at startup, then resolve shell preferences independently.
  * @param userData - Electron userData, independent of DSH_HOME.
- * @param defaultChannel - Package default for installations without a saved channel.
+ * @param defaultChannel - Package default. Null leaves the file untouched during a signing outage.
  * @returns Resolved startup preferences. The Linux tray defaults on and the test-auth popup defaults off.
  */
-export async function readDesktopSettings(userData: string, defaultChannel: DesktopUpdatePreferences['channel'] = 'stable', privateFeed = false): Promise<DesktopSettings> {
+export async function readDesktopSettings(userData: string, defaultChannel: DesktopUpdatePreferences['channel'] | null = 'stable', privateFeed = false): Promise<DesktopSettings> {
   const file = new DesktopSettingsFile(userData, privateFeed)
-  const initialized = await file.initialize(defaultChannel)
+  const initialized = defaultChannel === null ? await file.read() : await file.initialize(defaultChannel)
   const writeError = initialized.kind === 'error' && initialized.error.problem.kind === 'write' ? initialized.error : undefined
   const result = writeError ? await file.read() : initialized
   if (writeError) {

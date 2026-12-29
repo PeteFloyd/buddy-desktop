@@ -592,7 +592,7 @@ describe('desktop main startup', () => {
     writeFileSync(path, JSON.stringify({ updates: { channel: 'nightly' } }))
     await readyForUpdate()
     expect(harness.updateState).toMatchObject({ phase: 'error', failedOperation: 'configuration' })
-    expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ version: '1', updates: { channel: 'nightly' } })
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ updates: { channel: 'nightly' } })
     expect(await invoke(DESKTOP_IPC.updatesChannelGet, 'app')).toMatchObject({ channel: 'nightly' })
   })
 

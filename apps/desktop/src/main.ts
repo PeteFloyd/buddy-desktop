@@ -452,12 +452,10 @@ async function main(): Promise<void> {
   const internal = readInternalUpdateSetup(manifest, origin, app.isPackaged)
   // A damaged private build still owns private preferences. Never migrate it as a public build.
   const privateFeed = internal.kind !== 'absent'
-  const declaredChannel = typeof manifest === 'object' && manifest !== null && 'dshDesktopUpdateChannel' in manifest
-    ? manifest.dshDesktopUpdateChannel : undefined
-  const defaultChannel = privateFeed
-    ? (declaredChannel === 'stable' ? 'stable' : 'nightly')
-    : (declaredChannel === 'develop' ? 'develop' : 'stable')
-  const desktopSettings = await readDesktopSettings(app.getPath('userData'), defaultChannel, privateFeed)
+  const publicChannel = typeof manifest === 'object' && manifest !== null
+    && 'dshDesktopUpdateChannel' in manifest && manifest.dshDesktopUpdateChannel === 'develop' ? 'develop' : 'stable'
+  const defaultChannel = internal.kind === 'configured' ? internal.channel : publicChannel
+  const desktopSettings = await readDesktopSettings(app.getPath('userData'), internal.kind === 'invalid' ? null : defaultChannel, privateFeed)
   void pruneCrashReports(app.getPath('logs'))
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
