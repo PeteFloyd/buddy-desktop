@@ -1,11 +1,13 @@
 /** Shanqiao must own its data root even when the machine already runs DeepSeek Harness. */
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { join, normalize } from 'node:path'
 import { expect, it } from 'vitest'
 import {
   DEFAULT_SHANQIAO_HOME_DISPLAY,
   SHANQIAO_HOME_DIR_NAME,
   SHANQIAO_HOME_ENV,
+  protectedHomePaths,
   resolveShanqiaoHome,
   withShanqiaoHome,
 } from '../src/data-root.ts'
@@ -39,4 +41,16 @@ it('keeps every unrelated variable when it assigns the Host root', () => {
   expect(merged).toEqual({
     SHANQIAO_HOME: join(home, '.shanqiao'), DSH_HOME: join(home, '.shanqiao'), PATH: '/usr/bin', BUDDY_AUTH_ORIGIN: 'http://10.0.0.1:8787',
   })
+})
+
+it('protects both a launch-only junction and its actual target below Electron storage', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'shanqiao-home-'))
+  try {
+    const storage = join(dir, 'Electron 中文')
+    const link = join(dir, 'profile-link')
+    mkdirSync(storage)
+    symlinkSync(storage, link, 'junction')
+    const root = resolveShanqiaoHome({ SHANQIAO_HOME: join(link, 'sessions') })
+    expect(protectedHomePaths(root)).toEqual([root, realpathSync.native(join(storage, 'sessions'))])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

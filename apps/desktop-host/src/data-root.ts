@@ -11,6 +11,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { homedir, platform } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 
@@ -49,17 +50,30 @@ export function withShanqiaoHome(environment: NodeJS.ProcessEnv): NodeJS.Process
 }
 
 /**
+ * Preserve both the configured name and its target if the root or an ancestor is a junction.
+ * @param root - Absolute profile directory about to be used by the installed runtime.
+ * @returns Distinct paths that must survive even if the junction later moves.
+ */
+export function protectedHomePaths(root: string): string[] {
+  mkdirSync(root, { recursive: true })
+  return [...new Set([root, realpathSync.native(root)])]
+}
+
+/**
  * Windows Settings launches uninstall outside the environment of Desktop and CLI.
  * Keep every custom root under a per-user, product-owned key, even after switching
  * roots. The native guard only uses these paths to veto deletion.
  * @param root - Absolute data root selected before the first profile access.
  */
 export function registerShanqiaoHome(root: string): void {
-  if (platform() !== 'win32' || root === join(homedir(), SHANQIAO_HOME_DIR_NAME)) return
+  if (platform() !== 'win32') return
   const system = process.env.SystemRoot
   if (!system) throw new Error('desktop: Windows SystemRoot unavailable for data protection')
-  const id = createHash('sha256').update(root).digest('hex')
-  execFileSync(join(system, 'System32', 'reg.exe'), [
-    'add', 'HKCU\\Software\\Shanqiao\\AIPlatform\\ProtectedHomes', '/v', id, '/t', 'REG_SZ', '/d', root, '/f', '/reg:64',
-  ], { windowsHide: true, stdio: 'pipe' })
+  for (const path of protectedHomePaths(root)) {
+    if (path === join(homedir(), SHANQIAO_HOME_DIR_NAME)) continue
+    const id = createHash('sha256').update(path).digest('hex')
+    execFileSync(join(system, 'System32', 'reg.exe'), [
+      'add', 'HKCU\\Software\\Shanqiao\\AIPlatform\\ProtectedHomes', '/v', id, '/t', 'REG_SZ', '/d', path, '/f', '/reg:64',
+    ], { windowsHide: true, stdio: 'pipe' })
+  }
 }

@@ -92,6 +92,24 @@ inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
     return Normalize(value.c_str(), result);
 }
 
+// Compare the live junction target too, including default roots created by another product.
+inline DWORD CheckHomeTarget(const std::wstring& path, const std::wstring& home) {
+    if (Contains(path, home) || Contains(home, path)) return ERROR_ACCESS_DENIED;
+    HANDLE handle = CreateFileW((L"\\\\?\\" + home).c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
+    }
+    WCHAR buffer[32768];
+    const DWORD length = GetFinalPathNameByHandleW(handle, buffer, ARRAYSIZE(buffer), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(handle);
+    std::wstring actual;
+    if (length < 8 || length >= ARRAYSIZE(buffer) || wcsncmp(buffer, L"\\\\?\\", 4) != 0
+        || !Normalize(buffer + 4, actual)) return ERROR_INVALID_NAME;
+    return Contains(path, actual) || Contains(actual, path) ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+}
+
 // Enumerate all launch-time overrides, including roots no longer present in the environment.
 inline DWORD CheckRecordedHomes(HKEY key, const std::wstring& path) {
     for (DWORD index = 0;; ++index) {
@@ -105,7 +123,8 @@ inline DWORD CheckRecordedHomes(HKEY key, const std::wstring& path) {
             || value[bytes / sizeof(WCHAR) - 1] != L'\0' || wcslen(value) + 1 != bytes / sizeof(WCHAR)) return ERROR_INVALID_DATA;
         std::wstring home;
         if (!Normalize(value, home)) return ERROR_INVALID_NAME;
-        if (Contains(path, home) || Contains(home, path)) return ERROR_ACCESS_DENIED;
+        const DWORD separation = CheckHomeTarget(path, home);
+        if (separation) return separation;
     }
 }
 
@@ -114,7 +133,8 @@ inline DWORD CheckHomeSeparation(const std::wstring& path, LPCWSTR protectedRoot
     for (LPCWSTR root : {protectedRoot, L"~/.shanqiao", L"~/.dsh"}) {
         std::wstring home;
         if (!NormalizeHome(root, home)) return ERROR_INVALID_NAME;
-        if (Contains(path, home) || Contains(home, path)) return ERROR_ACCESS_DENIED;
+        const DWORD separation = CheckHomeTarget(path, home);
+        if (separation) return separation;
     }
     HKEY key = nullptr;
     const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Shanqiao\\AIPlatform\\ProtectedHomes",

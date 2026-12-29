@@ -27,6 +27,19 @@ $protocolKey = "Software\Classes\dsh-test-$RegistryKey"
 $process = $null
 $setup = $null
 $held = $null
+$launchLink = Join-Path $OutputDirectory 'launch-junction'
+$launchTarget = Join-Path $userDataPath 'launch-home'
+function Clear-LaunchFixture {
+    if (Test-Path -LiteralPath $launchLink) { [IO.Directory]::Delete($launchLink) }
+    $records = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Shanqiao\AIPlatform\ProtectedHomes', $true)
+    if ($records) {
+        try {
+            foreach ($name in $records.GetValueNames()) {
+                if ($records.GetValue($name) -in @($launchLink, $launchTarget)) { $records.DeleteValue($name) }
+            }
+        } finally { $records.Dispose() }
+    }
+}
 $originalHome = [Environment]::GetEnvironmentVariable('SHANQIAO_HOME', 'Process')
 $originalDshHome = [Environment]::GetEnvironmentVariable('DSH_HOME', 'Process')
 $strings = (Get-Content (Join-Path $PSScriptRoot "../installer/locales/$Language.json") -Encoding UTF8 -Raw | ConvertFrom-Json).strings
@@ -116,7 +129,7 @@ try {
         try { $key.SetValue('', '"' + (Join-Path $integrationRoot ($ProductName + '.exe')) + '" "%1"') } finally { $key.Dispose() }
         $launchUninstaller = $uninstaller
         $arguments = '_?=' + $installPath
-        if ($mode -in @('silent', 'missing-location', 'missing-location-short', 'missing-location-foreign', 'unowned', 'owned-retained', 'home-inside', 'home-slash', 'home-tilde', 'home-slash-inside', 'registration-error', 'main-locked', 'auxiliary-locked', 'unsafe-root')) { $arguments = '/S ' + $arguments }
+        if ($mode -in @('silent', 'missing-location', 'missing-location-short', 'missing-location-foreign', 'unowned', 'owned-retained', 'home-inside', 'home-slash', 'home-tilde', 'home-slash-inside', 'home-junction-launch', 'registration-error', 'main-locked', 'auxiliary-locked', 'unsafe-root')) { $arguments = '/S ' + $arguments }
         # electron-builder's installUtil.nsh runs an older uninstaller with exactly these flags when replacing it.
         if ($mode -eq 'upgrade') {
             Set-ItemProperty -LiteralPath ('HKCU:\Software\' + $RegistryKey) -Name InstallLocation -Value ($installPath + '\')
@@ -133,6 +146,16 @@ try {
             $env:SHANQIAO_HOME = '~/' + $homePath.Substring($env:USERPROFILE.Length + 1).Replace('\', '/')
         }
         if ($mode -eq 'home-slash-inside') { $env:SHANQIAO_HOME = (Join-Path $userDataPath 'home').Replace('\', '/') }
+        if ($mode -eq 'home-junction-launch') {
+            New-Item -ItemType Directory -Path $launchTarget | Out-Null
+            New-Item -ItemType Junction -Path $launchLink -Target $launchTarget | Out-Null
+            $env:SHANQIAO_HOME = $launchLink
+            $module = Join-Path $PSScriptRoot '../../desktop-host/src/data-root.ts'
+            'import {pathToFileURL} from "node:url"; const api = await import(pathToFileURL(process.argv[2])); api.registerShanqiaoHome(api.resolveShanqiaoHome())' | & node --input-type=module - $module
+            if ($LASTEXITCODE -ne 0) { throw 'Could not register the launch-only home' }
+            [IO.File]::WriteAllText((Join-Path $launchLink 'session.txt'), 'retained')
+            Remove-Item Env:SHANQIAO_HOME
+        }
         if ($mode -in @('registration-error', 'save-report')) {
             $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($environmentKey, $true)
             try { $key.SetValue('Path', 42, [Microsoft.Win32.RegistryValueKind]::DWord) } finally { $key.Dispose() }
@@ -225,7 +248,11 @@ try {
         Wait-Exit
         $retained = $missingLocation -or $mode -in @('upgrade', 'replaced', 'self-copy')
         # A SHANQIAO_HOME inside the Electron directory protects that directory (and its scope) but not the other roots.
-        $userDataRetained = $retained -or $mode -in @('home-inside', 'home-slash-inside')
+        $userDataRetained = $retained -or $mode -in @('home-inside', 'home-slash-inside', 'home-junction-launch')
+        if ($mode -eq 'home-junction-launch') {
+            if ([IO.File]::ReadAllText((Join-Path $launchTarget 'session.txt')) -ne 'retained') { throw 'Junction target lost during uninstall' }
+            Clear-LaunchFixture
+        }
         if ([IO.File]::ReadAllText((Join-Path $externalPath 'keep.txt')) -ne 'outside data root') { throw 'Cleanup followed a junction into a project' }
         if (-not (Test-Path (Join-Path $homePath 'session.txt'))) { throw "Harness home retention failed: $mode" }
         if ((Test-Path (Join-Path $productDataPath 'state.txt')) -ne $retained) { throw "Product data retention failed: $mode" }
@@ -359,6 +386,7 @@ try {
     if ($setup) { Stop-InstallerProcess $setup; $setup.Dispose() }
     if ($process) { Stop-InstallerProcess $process; $process.Dispose() }
     if ($ProductName -ne ('Harness Installer Test ' + ([Guid]$RegistryKey).ToString('N').Substring(0, 8))) { throw 'Unexpected fixture identity' }
+    Clear-LaunchFixture
     foreach ($key in @("Software\DSHUninstallTests\$RegistryKey", $protocolKey, "Software\$RegistryKey", "Software\Microsoft\Windows\CurrentVersion\Uninstall\$RegistryKey")) {
         [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($key, $false)
     }
