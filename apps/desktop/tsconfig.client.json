@@ -10,6 +10,7 @@
     "src/locale.ts"
   ],
   "references": [
+    { "path": "../../packages/account/buddy-account" },
     {
       "path": "../../vendor/cordis"
     },

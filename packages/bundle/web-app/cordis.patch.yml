@@ -158,10 +158,24 @@
 
     # Configuration-surface reads and writes over Typert Remote. Each method
     # reports an actionable error when its settings-domain provider is absent.
+    - id: ui-settings-buddy-account
+      name: '@deepseek-ai/dsh-client-ui-settings-buddy-account'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
+    - id: knowledge-policy
+      name: '@deepseek-ai/dsh-knowledge-policy'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
+    - id: ui-brand-shanqiao
+      name: '@deepseek-ai/dsh-client-ui-brand-shanqiao'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
     - id: ui-settings-account
+      disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
       name: '@deepseek-ai/dsh-client-ui-settings-account'
 
     - id: ui-account-notifications
+      disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
       name: '@deepseek-ai/dsh-client-ui-account-notifications'
 
     - id: settings-controller
@@ -431,6 +445,7 @@
 
     # Official occupants for the sidebar brand slots and the home whale frame layer.
     - id: ui-brand-official
+      disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
       name: '@deepseek-ai/dsh-client-ui-brand-official'
 
     - id: ui-attachment

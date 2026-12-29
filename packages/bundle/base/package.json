@@ -37,6 +37,8 @@
     }
   },
   "dependencies": {
+    "@deepseek-ai/dsh-buddy-account": "workspace:*",
+    "@deepseek-ai/dsh-llm-buddy-account": "workspace:*",
     "@deepseek-ai/cordis-plugin-timer": "workspace:~",
     "@deepseek-ai/dsh-agent": "workspace:*",
     "@deepseek-ai/dsh-agent-default-model": "workspace:*",

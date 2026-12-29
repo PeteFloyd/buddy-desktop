@@ -1,6 +1,6 @@
 import { parsePluginOperationRecord } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
 import type { DesktopHostProcessOptions } from '../src/host-process.ts'
-import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
+import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
 import { WINDOWS_TITLEBAR_HEIGHT } from '../src/windows-layout.ts'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { IpcMainInvokeEvent } from 'electron'
@@ -9,7 +9,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os'
 import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
 import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
-import { WELCOME_IPC } from '../src/welcome-api.ts'
 import { MANDATORY_IPC } from '../src/mandatory-update-ipc.ts'
 import { DesktopHostFatalError, DesktopHostUncleanExitError } from '../src/host-process.ts'
 import { en, zh } from '../src/locale.ts'
@@ -110,6 +109,7 @@ const harness = await vi.hoisted(async () => {
       }),
     })
     readonly shown = deferred()
+    readonly showInactive = vi.fn()
     readonly show = vi.fn(() => { this.shown.resolve() })
     readonly hide = vi.fn()
     readonly focus = vi.fn()
@@ -176,7 +176,7 @@ const harness = await vi.hoisted(async () => {
     readonly updateTasks = vi.fn(async (_action: 'inspect' | 'lock' | 'unlock'): Promise<'session' | 'background' | null> => null)
     readonly inspectQuit = vi.fn(async () => ({ activeTasks: false, scheduledTasks: false }))
     url = 'http://127.0.0.1:3080/'
-    fetch = vi.fn(async () => Response.json({ hasApiKey: true, writable: true, localePreference: null, themePreference: 'system' }))
+    fetch = vi.fn(async () => Response.json({ loggedIn: true, writable: true, localePreference: null, themePreference: 'system' }))
     readonly ready = deferred()
     readonly exited = deferred()
     readonly stopping = deferred()
@@ -218,7 +218,7 @@ const harness = await vi.hoisted(async () => {
       }
     }),
   })
-  let accountListener: ((state: AccountView) => void) | undefined
+  let accountListener: ((state: BuddyAccountState) => void) | undefined
   let analyticsEnabled = true
   let analyticsEnabledListener: ((enabled: boolean) => void) | undefined
   const analytics = vi.fn(async (_event: unknown) => {})
@@ -249,14 +249,14 @@ const harness = await vi.hoisted(async () => {
     get analyticsEnabled() { return analyticsEnabled },
     set analyticsEnabled(value: boolean) { analyticsEnabled = value; analyticsEnabledListener?.(value) },
     watchAccount: (
-      listener: (state: AccountView) => void, _failed: () => void, _expired: () => void,
+      listener: (state: BuddyAccountState) => void, _failed: () => void, _expired: () => void,
       onAnalyticsEnabledChanged?: (enabled: boolean) => void,
     ) => {
       analyticsEnabledListener = onAnalyticsEnabledChanged
       accountListener = listener
       return () => { accountListener = undefined; analyticsEnabledListener = undefined }
     },
-    publishAccount(state: AccountView) { accountListener?.(state) },
+    publishAccount(state: BuddyAccountState) { accountListener?.(state) },
     ipcOn: vi.fn<(channel: string, listener: (event: { sender: unknown; senderFrame: unknown }, ...args: unknown[]) => void) => void>(),
     get updateState() { return updateState },
     set updateState(value: DesktopUpdateState) { updateState = value },
@@ -341,6 +341,7 @@ vi.mock('../src/policy-test-auth.ts', () => ({ DesktopPolicyTestAuth: class {
 
 vi.mock('electron', () => ({
   app: harness.app,
+  screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1280, height: 800 } }) },
   BrowserWindow: harness.FakeWindow,
   WebContentsView: harness.FakeView,
   dialog: harness.dialog,
@@ -469,7 +470,7 @@ vi.mock('../src/welcome-backend.ts', () => ({
       readLocalePreference: async () => null,
       read: async (): Promise<unknown> => (await harness.hosts.at(-1)!.fetch()).json() as Promise<unknown>,
       save: async () => ({ ok: true }),
-      account: { watch: harness.watchAccount, state: async () => ({ status: 'signed-out', attempt: null }) },
+      account: { watch: harness.watchAccount, state: async () => ({ status: 'signed_out', reason: 'initial' }) },
     }
   },
 }))
@@ -1317,7 +1318,7 @@ describe('desktop main startup', () => {
       harness.prepared.resolve()
       await harness.hostStarted.promise
       const host = harness.hosts[0]!
-      host.fetch.mockResolvedValue(Response.json({ hasApiKey: true, localePreference: null, themePreference: source }))
+      host.fetch.mockResolvedValue(Response.json({ loggedIn: true, localePreference: null, themePreference: source }))
       window.show.mockImplementation(() => {
         expect(harness.nativeTheme.themeSource).toBe(source)
         if (platform === 'win32') expect(window.setBackgroundColor).toHaveBeenLastCalledWith(color)
@@ -1622,11 +1623,10 @@ describe('desktop main startup', () => {
     harness.prepared.resolve()
     await harness.hostStarted.promise
     const host = harness.hosts[0]!
-    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, hasApiKey: false, writable: true, localePreference: null, themePreference: 'system' }))
+    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, writable: true, localePreference: null, themePreference: 'system' }))
     host.ready.resolve()
     await vi.waitFor(() => { expect(harness.windows).toHaveLength(2) })
     const mainWindow = harness.windows[0]!
-    const welcomeWindow = harness.windows[1]!
     const registered = await Promise.resolve(invoke(DESKTOP_IPC.shortcutsGet, 'app', [
       { id: 'settings.open', defaults: { 'desktop:macos': { code: 'Comma', modifiers: ['primary'] }, 'desktop:windows': { code: 'Comma', modifiers: ['primary'] } } },
     ])) as { revision: string }
@@ -1639,7 +1639,8 @@ describe('desktop main startup', () => {
     expect(mainWindow.show).not.toHaveBeenCalled()
     expect(mainWindow.webContents.send).not.toHaveBeenCalled()
 
-    await harness.handlers.get(WELCOME_IPC.skip)!({ sender: welcomeWindow.webContents, senderFrame: welcomeWindow.webContents.mainFrame })
+    harness.publishAccount({ status: 'signed_in', user: { id: '1', username: 'local', displayName: 'Local' } })
+    await vi.waitFor(() => expect(settingsItem().enabled).toBe(true))
     expect(settingsItem()).toMatchObject({ label: en.settingsMenu, enabled: true, accelerator: expectedAccelerator })
 
     mainWindow.minimized = true
@@ -1657,16 +1658,12 @@ describe('desktop main startup', () => {
       kind: 'menu', commandId: 'settings.open', revision: registered.revision,
     })
 
-    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, hasApiKey: false }))
-    harness.publishAccount({ status: 'credential-stored', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
-    harness.publishAccount({ status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
+    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false }))
+    harness.publishAccount({ status: 'signed_out', reason: 'manual_logout' })
     await vi.waitFor(() => { expect(settingsItem().enabled).toBe(false) })
     expect(harness.windows.length).toBeGreaterThanOrEqual(3)
-    const reopenedWelcome = harness.windows[2]!
-    await harness.handlers.get(WELCOME_IPC.skip)!({
-      sender: reopenedWelcome.webContents, senderFrame: reopenedWelcome.webContents.mainFrame,
-    })
-    expect(settingsItem().enabled).toBe(true)
+    harness.publishAccount({ status: 'signed_in', user: { id: '1', username: 'local', displayName: 'Local' } })
+    await vi.waitFor(() => expect(settingsItem().enabled).toBe(true))
 
     policyFetch.mockResolvedValueOnce(Response.json({ code: 40005,
       data: { show_content: { title: 'Update', detail: 'Required' }, desktop_app_link: 'https://downloads.example.com/' } }))
@@ -1719,15 +1716,13 @@ describe('desktop main startup', () => {
     expect(harness.connectWelcome).toHaveBeenCalled()
   })
 
-  it('shares login key discovery with onboarding and rejects foreign renderers', async () => {
+  it('disables official key onboarding and rejects foreign renderers', async () => {
     await readyForUpdate()
     const window = harness.windows[0]!
     const handler = harness.handlers.get(DESKTOP_IPC.onboardingApiKey)!
     const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
-    await vi.waitFor(async () => { expect(await handler(event)).toBe(true) })
-    harness.hosts.at(-1)!.fetch.mockResolvedValueOnce(Response.json({ hasApiKey: false }))
-    await expect(handler(event)).resolves.toBe(false)
-    await expect(handler({ ...event, sender: {} })).rejects.toThrow()
+    expect(handler(event)).toBe(false)
+    expect(() => handler({ ...event, sender: {} })).toThrow()
   })
 
   it('enlarges only an active onboarding window and keeps its size after completion', async () => {
@@ -2170,7 +2165,7 @@ describe('desktop main startup', () => {
     harness.prepared.resolve()
     await harness.hostStarted.promise
     const host = harness.hosts[0]!
-    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, hasApiKey: false, writable: true, localePreference: null, themePreference: 'system' }))
+    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, writable: true, localePreference: null, themePreference: 'system' }))
     host.ready.resolve()
     await vi.waitFor(() => { expect(harness.windows).toHaveLength(2) })
     const welcome = harness.windows[1]!
@@ -2187,7 +2182,7 @@ describe('desktop main startup', () => {
     expect(host.stop).not.toHaveBeenCalled()
     expect(welcome.show).not.toHaveBeenCalled()
     expect(welcome.focus).not.toHaveBeenCalled()
-    expect(harness.windows).toHaveLength(state === 'destroyed' ? 3 : 2)
+    await vi.waitFor(() => expect(harness.windows).toHaveLength(state === 'destroyed' ? 3 : 2))
     if (state === 'destroyed') expect(harness.windows[2]!.isDestroyed()).toBe(false)
   })
 
@@ -3520,7 +3515,7 @@ describe('desktop main startup', () => {
     host.exited.resolve()
     host.options.onFailure!(new Error('backend exited during startup preferences'))
     await harness.dialogShown.promise
-    preferences.resolve(Response.json({ hasApiKey: true, localePreference: null }))
+    preferences.resolve(Response.json({ loggedIn: true, localePreference: null }))
     await startup
     expect(harness.windows[0]!.urls).not.toContain('http://127.0.0.1:3080/')
     const failureDialog = harness.dialog.showMessageBox.mock.calls[0]![0] as { detail: string }
@@ -3549,7 +3544,7 @@ describe('desktop main startup', () => {
   })
 })
 
-it.each(['failed', 'expired'] as const)('focuses DSH once when browser authorization becomes %s', async (phase) => {
+it.each(['INVALID_CREDENTIALS', 'ACCOUNT_DISABLED', 'NETWORK_ERROR'] as const)('leaves %s feedback to Welcome without opening Platform', async (errorCode) => {
   await import('../src/main.ts')
   await harness.preparing.promise
   harness.prepared.resolve()
@@ -3558,31 +3553,9 @@ it.each(['failed', 'expired'] as const)('focuses DSH once when browser authoriza
   await Promise.resolve(invoke(DESKTOP_IPC.boot))
   const window = harness.windows[0]!
   window.focus.mockClear()
-  const state: AccountView = {
-    status: 'signed-out', links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' },
-    attempt: { id: 'test-failed-attempt' as NonNullable<AccountView['attempt']>['id'], phase },
-  }
-  harness.publishAccount(state)
-  harness.publishAccount(state)
-  expect(window.focus).toHaveBeenCalledTimes(1)
-})
-
-it.each([['light', false], ['dark', true]] as const)('opens Platform authorization in the effective %s palette', async (theme, shouldUseDarkColors) => {
-  await import('../src/main.ts')
-  await harness.preparing.promise
-  harness.prepared.resolve()
-  await harness.hostStarted.promise
-  harness.hosts[0]!.ready.resolve()
-  await Promise.resolve(invoke(DESKTOP_IPC.boot))
-  harness.nativeTheme.shouldUseDarkColors = shouldUseDarkColors
-  const state: AccountView = {
-    status: 'signed-out', links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' },
-    attempt: { id: 'test-theme-attempt' as NonNullable<AccountView['attempt']>['id'], phase: 'waiting-browser',
-      authorizeUrl: 'https://platform.deepseek.com/dsh/authorize?state=state-1' },
-  }
-  harness.publishAccount(state)
-  harness.publishAccount(state)
-  expect(harness.openExternal).toHaveBeenCalledExactlyOnceWith(`https://platform.deepseek.com/dsh/authorize?state=state-1&theme=${theme}`)
+  harness.publishAccount({ status: 'sign_in_failed', username: 'local', errorCode })
+  expect(window.focus).not.toHaveBeenCalled()
+  expect(harness.openExternal).not.toHaveBeenCalled()
 })
 
 it('disables native product events for a disabled Desktop launch', async () => {

@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -23,6 +23,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { bundlePatchPaths, composeEntries } from '@deepseek-ai/dsh-app-boot'
+import { gatewayPath, localGateway } from '../../desktop/tests/local-gateway.ts'
 import { createPluginProfile } from '../../desktop/src/project-manager.ts'
 /** Profile entry ids whose volatile fields these scenarios edit through Settings. */
 const SETTINGS_NAMESPACE = 'agent-preset-registry'
@@ -173,7 +174,6 @@ async function bootWeb(
     // composition has no browser roster, so it composes no surface row.
     { id: 'directory-picker', disabled: true },
     { insert: [{ id: 'directory-picker-browse', name: '@deepseek-ai/dsh-host-directory-picker-browse' }] },
-    { id: 'agent-preset-registry', config: { default: 'standard' } },
     ...extra,
   ]
   const home = profileHome
@@ -949,6 +949,84 @@ describe.each(['web', 'desktop'] as const)('%s native subagent bundles', (surfac
       '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', ...installed.map(product => `@deepseek-ai/dsh-subagent-${product}`),
     ], surface)
   }
+
+  it.skipIf(surface !== 'desktop' || !existsSync(gatewayPath))('forwards the signed-in employee through both policy tools', async () => {
+    const platform = await localGateway()
+    onTestFinished(() => platform.close())
+    const root = await mkdtemp(join(tmpdir(), 'dsh-policy-account-'))
+    onTestFinished(async () => { await rm(root, { recursive: true, force: true }) })
+    const ctx = await bootSelected([], [
+      { id: 'buddy-account', config: { authOrigin: platform.origin } },
+      { id: 'credentials', config: { path: join(root, 'credentials.yaml'), watch: false } },
+    ])
+    try {
+      expect((await ctx.buddyAccount.signIn('local', platform.password)).status).toBe('signed_in')
+      const handle = await ctx.agents.create({
+        sessionId: brandString<SessionId>('policy-employee'),
+        agentOptions: { provider: 'buddy-account', model: 'retired-model' },
+        setup: owner => ctx.agentPresets.mount(owner, undefined).then(() => undefined),
+      })
+      try {
+        const { agent } = handle
+        const selected = { provider: 'buddy-account', model: 'local-catalog-model' }
+        expect(agent.model.current()).toMatchObject(selected)
+        expect(await ctx.llm.resolveModelInfo(selected.provider, selected.model)).toMatchObject({ context: { contextWindow: 131072 } })
+        // Stop at admission. The isolated gateway has no inference backend.
+        const stop = ctx.on('session/event', (session, event) => {
+          if (session === agent.session && event.type === 'request/header') agent.cancel({ kind: 'user' })
+        })
+        agent.followup(createUserMessage({ content: [{ type: 'text', text: '校验会话模型' }], source: { kind: 'user' } }))
+        await agent.whenIdle()
+        stop()
+        expect(agent.session.requestHeader()?.config).toMatchObject(selected)
+        const execute = async (name: string, args: Record<string, string>) => {
+          const call = await ctx.tools.execute({ agent: handle.agent, signal: new AbortController().signal,
+            calls: [{ type: 'tool-call', id: brandString<ToolCallId>(name), name, arguments: JSON.stringify(args) }] })
+          return call.results[0]?.result
+        }
+        expect(await execute('search_policy', { query: '差旅费报销制度' })).toMatchObject({
+          isError: false, value: { state: 'unavailable', text: expect.stringContaining('identity-unbound') },
+        })
+        expect(await execute('read_policy_source', { doc: 'handbook', chunk: 'section1' })).toMatchObject({
+          isError: false, value: expect.stringContaining('identity-unbound'),
+        })
+      } finally { await handle.dispose() }
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('exposes the shipped account, preset and tools without manual setup', async () => {
+    const ctx = await bootSelected(['codex'])
+    try {
+      const ids = (await ctx.agentPresets.list()).map(item => item.id)
+      expect(ctx.agentPresets.defaultId).toBe('standard')
+      expect(ids.includes('chat')).toBe(surface === 'web')
+      const desktop = surface === 'desktop'
+      expect(ctx.agentDefaultModel.currentSelection().provider).toBe(desktop ? 'buddy-account' : 'deepseek-official')
+      const providers = ctx.llm.listProviders().map(item => item.id)
+      expect(providers.includes('buddy-account')).toBe(desktop)
+      expect(providers.includes('deepseek-account')).toBe(!desktop)
+      for (const preset of [undefined, 'ptc', ...desktop ? [] : ['chat']]) {
+        const handle = await ctx.agents.create({
+          sessionId: brandString<SessionId>(`account-${surface}-${preset ?? 'default'}`),
+          setup: owner => ctx.agentPresets.mount(owner, preset).then(() => undefined),
+        })
+        try {
+          const names = await toolNames(ctx, handle.agent)
+          if (preset === 'chat') {
+            expect(names).toContain('web_fetch')
+            expect(names.every(name => name === 'web_fetch' || name === 'web_search')).toBe(true)
+          }
+          else expect(names).toEqual(expect.arrayContaining(['present', 'subagent_codex']))
+          for (const name of ['search_policy', 'read_policy_source']) expect(names.includes(name)).toBe(desktop)
+          if (desktop && preset === undefined) {
+            const call = await ctx.tools.execute({ agent: handle.agent, signal: new AbortController().signal,
+              calls: [{ type: 'tool-call', id: brandString<ToolCallId>('policy'), name: 'search_policy', arguments: JSON.stringify({ query: '差旅费报销制度' }) }] })
+            expect(call.results[0]?.result).toMatchObject({ isError: false, value: { state: 'denied' } })
+          }
+        } finally { await handle.dispose() }
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
 
   async function presetTools(productCtx: Context, preset: string): Promise<string[]> {
     const handle = await productCtx.agents.create({

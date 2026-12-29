@@ -63,6 +63,9 @@
     }
   },
   "dependencies": {
+    "@deepseek-ai/dsh-client-ui-settings-buddy-account": "workspace:*",
+    "@deepseek-ai/dsh-knowledge-policy": "workspace:*",
+    "@deepseek-ai/dsh-client-ui-brand-shanqiao": "workspace:*",
     "@deepseek-ai/dsh-frame-forwarding": "workspace:*",
     "@deepseek-ai/dsh-cua": "workspace:*",
     "@deepseek-ai/dsh-computer-use": "workspace:*",

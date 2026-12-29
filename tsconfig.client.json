@@ -54,6 +54,9 @@
     "packages/client/*/tests/**/*.host.ts"
   ],
   "references": [
+    { "path": "./packages/client/ui-brand-shanqiao" },
+    { "path": "./packages/client/ui-settings-buddy-account" },
+    { "path": "./packages/knowledge/knowledge-policy/tsconfig.client.json" },
     { "path": "./packages/computer-use/app-cast/tsconfig.client.json" },
     { "path": "./packages/computer-use/cua-animations/tsconfig.client.json" },
     { "path": "./packages/client/ui-action-cards" },

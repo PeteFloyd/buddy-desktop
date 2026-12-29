@@ -3,6 +3,7 @@
 # `config.plugins` by id from the profile patch.
 - insert:
     - id: preset-chat
+      disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: chat

@@ -9,7 +9,7 @@ export type { AssemblyPlan, ClientPluginModule, ClientRosterRow } from './roster
 export { TestClient } from './test-client.ts'
 export type { TestClientOptions } from './test-client.ts'
 export { remoteDefaultResponses } from './remote-default-responses.ts'
-export { bundleRoster, webApp } from './bundle-roster.ts'
+export { bundleRoster, desktopRoster, webApp } from './bundle-roster.ts'
 export { createClientTest } from './vitest.ts'
 export type { ClientTestFixtures } from './vitest.ts'
 export { mountReactTestProvider, REACT_TEST_PROVIDER_ENTRY, REACT_TEST_PROVIDER_ID } from './react-test-provider.ts'

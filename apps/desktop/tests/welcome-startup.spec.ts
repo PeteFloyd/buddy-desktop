@@ -6,8 +6,8 @@ vi.mock('../src/web-document.ts', () => ({
 import { afterEach, expect, it, vi } from 'vitest'
 import type { BrowserWindowConstructorOptions } from 'electron'
 import type { DesktopLocale } from '../src/locale.ts'
-import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
-import type { WelcomeOperations } from '../src/welcome-api.ts'
+import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
+import type { WelcomeHostOperations as WelcomeOperations, WelcomeSsoOperations } from '../src/welcome-api.ts'
 import { DESKTOP_IPC } from '../src/ipc.ts'
 
 const state = vi.hoisted(() => ({
@@ -15,11 +15,10 @@ const state = vi.hoisted(() => ({
   dialogLocale: undefined as (() => DesktopLocale) | undefined,
   beforeRead: vi.fn(async () => {}),
   beforeWelcome: vi.fn(async () => {}),
-  copy: vi.fn(),
   expiryListener: undefined as (() => void) | undefined,
-  accountListener: undefined as ((value: AccountView) => void) | undefined,
-  accountState: vi.fn<() => Promise<AccountView>>().mockResolvedValue({
-    status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' },
+  accountListener: undefined as ((value: BuddyAccountState) => void) | undefined,
+  accountState: vi.fn<() => Promise<BuddyAccountState>>().mockResolvedValue({
+    status: 'signed_out', reason: 'initial',
   }),
   quit: vi.fn(),
   startHost: vi.fn().mockResolvedValue({ url: 'http://127.0.0.1:3080/', injections: [], authenticationCookie: 'dsh-desktop-session=fixture' }),
@@ -31,21 +30,18 @@ const state = vi.hoisted(() => ({
   moveTopWorkspace: vi.fn(),
   openDevTools: vi.fn(),
   closeWelcome: vi.fn(),
-  welcomeClose: vi.fn(),
-  workspaceClose: vi.fn(),
-  welcomeContents: { mainFrame: {}, send: vi.fn() },
-  minimizeWelcome: vi.fn(),
   welcomeLocale: undefined as DesktopLocale | undefined,
   preference: 'zh',
   themePreference: 'system',
-  hasApiKey: false,
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   listeners: new Map<string, (...args: unknown[]) => void>(),
   contents: undefined as { mainFrame: { url: string } } | undefined,
   windowOptions: undefined as BrowserWindowConstructorOptions | undefined,
   menu: vi.fn(),
   operations: undefined as WelcomeOperations | undefined,
-  nativeTheme: { themeSource: 'system', shouldUseDarkColors: false, on: vi.fn(), removeListener: vi.fn() },
+  sso: undefined as WelcomeSsoOperations | undefined,
+  ssoStart: vi.fn(async () => ({ ok: false as const, errorCode: 'SSO_UNAVAILABLE' as const })),
+  nativeTheme: { themeSource: 'system', shouldUseDarkColors: false, on: vi.fn(), off: vi.fn(), removeListener: vi.fn() },
 }))
 
 vi.mock('../src/crash-report.ts', async importOriginal => ({
@@ -54,14 +50,13 @@ vi.mock('../src/crash-report.ts', async importOriginal => ({
   pruneCrashReports: vi.fn(async () => {}),
 }))
 vi.mock('electron', () => ({
-  clipboard: { writeText: state.copy },
+  clipboard: { writeText: vi.fn() },
   app: {
+    commandLine: { getSwitchValue: () => '' },
     isPackaged: false,
     name: 'Harness',
-    setName: vi.fn(),
     requestSingleInstanceLock: () => true,
     setAsDefaultProtocolClient: vi.fn(),
-    commandLine: { getSwitchValue: () => '' },
     whenReady: () => Promise.resolve(),
     getLocale: () => 'en',
     getVersion: () => '1.0.0',
@@ -69,6 +64,7 @@ vi.mock('electron', () => ({
     getAppPath: () => '/development-app',
     getPath: (name: string) => name === 'userData' ? '/desktop-user-data' : `/development-${name}`,
     setAppLogsPath: vi.fn(),
+    setName: vi.fn(),
     getPreferredSystemLanguages: () => ['en-US'],
     on: (name: string, callback: (...args: unknown[]) => void) => { state.appListeners.set(name, callback) },
     quit: state.quit,
@@ -82,10 +78,7 @@ vi.mock('electron', () => ({
       on: vi.fn(), once: vi.fn(), send: vi.fn(), openDevTools: state.openDevTools }
     static getAllWindows() { return [] }
     once(name: string, callback: () => void) { if (name === 'ready-to-show') this.ready = callback; return this }
-    on(name: string, callback: () => void) {
-      if (name === 'close') state.workspaceClose.mockImplementation(callback)
-      return this
-    }
+    on() { return this }
     isDestroyed() { return false }
     isMinimized() { return false }
     restore = vi.fn()
@@ -98,6 +91,7 @@ vi.mock('electron', () => ({
     async loadURL(url: string) { state.contents = this.webContents; await state.loadWorkspace(url); this.ready?.() }
   },
   nativeTheme: state.nativeTheme,
+  screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1920, height: 1080 } }) },
   session: { defaultSession: {
     on: vi.fn(), cookies: {},
     setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: vi.fn() },
@@ -130,7 +124,7 @@ vi.mock('../src/host-process.ts', () => ({
     stop = state.stopHost
     fetch() {
       return Promise.resolve(Response.json({
-        loggedIn: false, hasApiKey: state.hasApiKey, writable: true, localePreference: state.preference,
+        loggedIn: false, writable: true, localePreference: state.preference,
         themePreference: state.themePreference,
       }))
     }
@@ -142,12 +136,14 @@ vi.mock('../src/welcome-backend.ts', () => ({
     readLocalePreference: async () => state.preference,
     read: async () => {
       await state.beforeRead()
-      return { loggedIn: false, hasApiKey: state.hasApiKey, writable: true,
+      return { loggedIn: false, writable: true,
         localePreference: state.preference, themePreference: state.themePreference }
     },
-    save: async () => ({ ok: true }),
+    signIn: async () => ({ ok: false, errorCode: 'INVALID_CREDENTIALS' }),
+    startSso: state.ssoStart,
+    cancelSso: async () => {},
     account: {
-      watch: (listener: (value: AccountView) => void, _failed: () => void, expired: () => void) => {
+      watch: (listener: (value: BuddyAccountState) => void, _failed: () => void, expired: () => void) => {
         state.accountListener = listener
         state.expiryListener = expired
         return () => {}
@@ -170,14 +166,13 @@ vi.mock('../src/update-coordinator.ts', () => ({ DesktopUpdateCoordinator: class
   dispose = vi.fn()
 } }))
 vi.mock('../src/welcome-window.ts', () => ({
-  openWelcomeWindow: async (locale: DesktopLocale, operations: WelcomeOperations) => {
+  openWelcomeWindow: async (locale: DesktopLocale, operations: WelcomeOperations, sso: WelcomeSsoOperations) => {
+    state.sso = sso
     state.welcomeLocale = locale
     state.operations = operations
     await state.beforeWelcome()
-    return { on: (name: string, callback: () => void) => {
-      if (name === 'close') state.welcomeClose.mockImplementation(callback)
-    }, once: vi.fn(), minimize: state.minimizeWelcome, close: state.closeWelcome, isDestroyed: () => false,
-    show: vi.fn(), focus: vi.fn(), webContents: state.welcomeContents }
+    return { on: vi.fn(), once: vi.fn(), isVisible: () => true, close: state.closeWelcome, isDestroyed: () => false,
+      show: vi.fn(), focus: vi.fn(), webContents: { send: vi.fn() } }
   },
 }))
 
@@ -189,15 +184,14 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts welcome onboarding without carrying update focus into login or skip (%s, updated=%s)', async (platform, updated) => {
+it.each([false, true])('starts welcome onboarding without carrying update focus into login or skip (Windows update=%s)', async (updated) => {
   vi.resetModules()
   vi.clearAllMocks()
   state.preference = 'zh'
   state.themePreference = updated ? 'dark' : 'light'
-  state.hasApiKey = false
   state.operations = undefined
-  state.accountState.mockResolvedValue({ status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
-  vi.stubGlobal('process', { ...process, platform, argv: updated ? ['desktop', '--updated'] : ['desktop'] })
+  state.accountState.mockResolvedValue({ status: 'signed_out', reason: 'initial' })
+  if (updated) vi.stubGlobal('process', { ...process, platform: 'win32', argv: ['desktop', '--updated'] })
   vi.useFakeTimers()
   vi.stubEnv('DSH_CLIENT_VERSION', '1.2.3')
   vi.stubEnv('DSH_DESKTOP_DEV_PROJECT_DIR', '/development-profile')
@@ -238,50 +232,19 @@ it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts
   expect(state.loadWorkspace).toHaveBeenCalledExactlyOnceWith('dsh-app://app/')
   expect(state.showWorkspace).not.toHaveBeenCalled()
   state.loadWorkspace.mockClear()
+  expect(await state.sso!.start()).toEqual({ ok: false, errorCode: 'SSO_UNAVAILABLE' })
+  expect(state.ssoStart).toHaveBeenCalledOnce()
   expect(state.welcomeLocale).toMatchObject({ id: 'zh-CN' })
   expect(await state.operations!.takeNotice()).toBeUndefined()
   expect(state.dialogLocale!().id).toBe('zh-CN')
-  const attemptId = 'login' as NonNullable<AccountView['attempt']>['id']
-  const account: AccountView = { status: 'signed-out', links: { usageUrl: '', topUpUrl: '' },
-    attempt: { id: attemptId, phase: 'waiting-browser', authorizeUrl: 'https://example.test/login' } }
-  state.accountState.mockResolvedValue(account)
-  await state.operations!.copySignInLink(attemptId)
-  expect(state.copy).toHaveBeenCalledExactlyOnceWith('https://example.test/login?theme=light')
-  state.nativeTheme.shouldUseDarkColors = true
-  await state.operations!.copySignInLink(attemptId)
-  expect(state.copy).toHaveBeenLastCalledWith('https://example.test/login?theme=dark')
-  state.nativeTheme.shouldUseDarkColors = false
-  await expect(state.operations!.copySignInLink('stale' as typeof attemptId)).rejects.toThrow('login link is unavailable')
-  state.accountState.mockResolvedValue({ ...account, attempt: { id: attemptId, phase: 'expired' } })
-  await expect(state.operations!.copySignInLink(attemptId)).rejects.toThrow('login link is unavailable')
-  expect(state.copy).toHaveBeenCalledTimes(2)
-  if (platform === 'linux') {
-    const sender = state.welcomeContents
-    const caption = state.listeners.get(DESKTOP_IPC.linuxCaption)!
-    caption({ sender, senderFrame: {} }, 'dismiss')
-    expect(state.minimizeWelcome).not.toHaveBeenCalled()
-    caption({ sender, senderFrame: sender.mainFrame }, 'dismiss')
-    expect(state.minimizeWelcome).toHaveBeenCalledOnce()
-    expect(state.quit).not.toHaveBeenCalled()
-    const preventDefault = vi.fn()
-    state.welcomeClose({ preventDefault })
-    expect(preventDefault).toHaveBeenCalledOnce()
-    expect(state.quit).toHaveBeenCalledOnce()
-    state.quit.mockClear()
-  }
-  await state.operations!.skip()
-  if (platform === 'linux') {
-    const preventDefault = vi.fn()
-    state.welcomeClose({ preventDefault })
-    expect(preventDefault).not.toHaveBeenCalled()
-    expect(state.quit).not.toHaveBeenCalled()
-    state.workspaceClose({ preventDefault })
-    expect(preventDefault).toHaveBeenCalledOnce()
-    expect(state.quit).toHaveBeenCalledOnce()
-    state.quit.mockClear()
-  }
+  // The form's submit goes straight to the account service; nothing in the renderer keeps a token.
+  expect(await state.operations!.signIn('demo', 'wrong')).toEqual({ ok: false, errorCode: 'INVALID_CREDENTIALS' })
   expect(state.loadWorkspace).not.toHaveBeenCalled()
-  expect(state.showWorkspace).toHaveBeenCalledOnce()
+  expect(state.showWorkspace).not.toHaveBeenCalled()
+  // A successful sign-in opens the workspace without stealing focus from a background update.
+  state.accountListener!({ status: 'signed_in', user: { id: 'u1', username: 'demo', displayName: '演示用户' } })
+  await vi.waitFor(() => { expect(state.showInactiveWorkspace).toHaveBeenCalledOnce() })
+  expect(state.showWorkspace).not.toHaveBeenCalled()
   expect(state.moveTopWorkspace).not.toHaveBeenCalled()
   expect(state.focusWorkspace).not.toHaveBeenCalled()
   expect(state.windowOptions).toMatchObject({
@@ -290,7 +253,8 @@ it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts
   })
   expect(state.closeWelcome).toHaveBeenCalledOnce()
   activate()
-  expect(state.showWorkspace).toHaveBeenCalledTimes(3)
+  // Activation shows the workspace; the sign-in itself opened it inactive.
+  expect(state.showWorkspace).toHaveBeenCalledTimes(2)
   expect(state.quit).not.toHaveBeenCalled()
   expect(state.stopHost).not.toHaveBeenCalled()
   const contents = state.contents as { mainFrame: { url: string }; send: ReturnType<typeof vi.fn> }
@@ -310,31 +274,27 @@ it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts
   expect(state.menu).toHaveBeenCalledTimes(initialMenus + 1)
   expect(await bootstrap(event)).toEqual({ languages: ['en-US'], preference: 'en' })
   const welcomeCount = state.beforeWelcome.mock.calls.length
-  state.hasApiKey = true
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: null })
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
-  state.expiryListener!()
-  await vi.advanceTimersByTimeAsync(0)
-  expect(state.beforeWelcome).toHaveBeenCalledTimes(welcomeCount)
-  expect(await state.operations!.takeNotice()).toBeUndefined()
-  state.hasApiKey = false
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: null })
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
-  state.expiryListener!()
+  // A manual sign-out returns to the sign-in window without an expiry banner.
+  state.accountListener!({ status: 'signed_in', user: { id: 'u1', username: 'demo', displayName: '演示用户' } })
+  state.accountListener!({ status: 'signed_out', reason: 'manual_logout' })
   await vi.waitFor(() => { expect(state.beforeWelcome).toHaveBeenCalledTimes(welcomeCount + 1) })
+  expect(await state.operations!.takeNotice()).toBeUndefined()
+  // A rejected session does carry the banner.
+  state.accountListener!({ status: 'signed_in', user: { id: 'u1', username: 'demo', displayName: '演示用户' } })
+  state.expiryListener!()
+  await vi.waitFor(() => { expect(state.beforeWelcome).toHaveBeenCalledTimes(welcomeCount + 2) })
   expect(await state.operations!.takeNotice()).toBe('session-expired')
   expect(await state.operations!.takeNotice()).toBeUndefined()
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
+  // A repeated signed-out state without a prior sign-in neither reopens the window nor notifies.
+  state.accountListener!({ status: 'signed_out', reason: 'session_expired' })
   await vi.advanceTimersByTimeAsync(0)
-  expect(await state.operations!.takeNotice()).toBeUndefined()
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: null })
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
-  await vi.advanceTimersByTimeAsync(0)
+  expect(state.beforeWelcome).toHaveBeenCalledTimes(welcomeCount + 2)
   expect(await state.operations!.takeNotice()).toBeUndefined()
   state.showWorkspace.mockClear()
   state.focusWorkspace.mockClear()
+  state.showInactiveWorkspace.mockClear()
   vi.stubEnv('DSH_DESKTOP_OPEN_DEVTOOLS', '1')
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: { id: attemptId, phase: 'succeeded' } })
+  state.accountListener!({ status: 'signed_in', user: { id: 'u1', username: 'demo', displayName: '演示用户' } })
   await vi.waitFor(() => { expect(state.showInactiveWorkspace).toHaveBeenCalledOnce() })
   expect(state.showWorkspace).not.toHaveBeenCalled()
   expect(state.focusWorkspace).not.toHaveBeenCalled()

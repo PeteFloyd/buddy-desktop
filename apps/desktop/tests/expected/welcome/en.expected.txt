@@ -1,6 +1,10 @@
 Shanqiao AI Platform
 Shanqiao AI Platform
-Welcome to Shanqiao AI Platform
-Build potential. Explore intelligence.
+Single sign-on
+Welcome back
+Bring company knowledge
+to every part of your work.
+Company accounts only
+Enter your email or account [text]
+Enter your password [password]
 Sign in
-Add API Key

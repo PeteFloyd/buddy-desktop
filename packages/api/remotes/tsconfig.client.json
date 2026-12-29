@@ -11,6 +11,8 @@
     "src/types.ts"
   ],
   "references": [
+    { "path": "../../account/buddy-account" },
+    { "path": "../../knowledge/knowledge-policy/tsconfig.host.json" },
     { "path": "../../llm/auxiliary-model" },
     { "path": "../../team/agent-team" },
     { "path": "../../client/product-analytics/tsconfig.client.json" },

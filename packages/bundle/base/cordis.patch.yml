@@ -69,6 +69,7 @@
 
     - id: auxiliary-model-session-title
       name: '@deepseek-ai/dsh-auxiliary-model/slot'
+      config: !!js "ctx.get('profileContext')?.name === 'desktop' ? { model: 'primary' } : {}"
     - id: auxiliary-model-timeline-report
       name: '@deepseek-ai/dsh-auxiliary-model/slot'
     - id: auxiliary-model-translation
@@ -85,7 +86,7 @@
         # A ceiling against runaway output, not a length target: the prompt
         # keeps titles short, while reasoning a model cannot switch off also
         # counts as output. Stays within common model output limits.
-        maxOutputTokens: 4096
+        maxOutputTokens: !!js "ctx.get('profileContext')?.name === 'desktop' ? 64 : 4096"
         timeoutMs: 60000
 
     - id: user-questions
@@ -102,8 +103,8 @@
     - id: agent-default-model
       name: '@deepseek-ai/dsh-agent-default-model'
       config:
-        provider: deepseek-official
-        model: deepseek-flash
+        provider: !!js "ctx.get('profileContext')?.name === 'desktop' ? 'buddy-account' : 'deepseek-official'"
+        model: !!js "ctx.get('profileContext')?.name === 'desktop' ? 'deepseek-v41-flash-1214' : 'deepseek-flash'"
 
     - id: jobs
       name: '@deepseek-ai/dsh-jobs-local'
@@ -129,7 +130,16 @@
     - id: authorization
       name: '@deepseek-ai/dsh-authorization'
 
+    - id: buddy-account
+      name: '@deepseek-ai/dsh-buddy-account'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
+    - id: llm-buddy-account
+      name: '@deepseek-ai/dsh-llm-buddy-account'
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+
     - id: deepseek-account
+      disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
       name: '@deepseek-ai/dsh-deepseek-account'
       config:
         desktopPlatform: !!js "ctx.get('profileContext')?.name === 'desktop' && ['darwin', 'win32', 'linux'].includes(process.platform) ? process.platform : null"
@@ -586,4 +596,5 @@
       name: '@deepseek-ai/dsh-llm-deepseek-api-key'
 
     - id: llm-deepseek-account
+      disabled: !!js "ctx.get('profileContext')?.name === 'desktop'"
       name: '@deepseek-ai/dsh-llm-deepseek-account'

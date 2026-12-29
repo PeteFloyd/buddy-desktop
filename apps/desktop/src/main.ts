@@ -21,7 +21,6 @@ import { fileURLToPath } from 'node:url'
 import {
   app,
   BrowserWindow,
-  clipboard,
   dialog,
   ipcMain,
   Menu,
@@ -57,8 +56,12 @@ import { CREDENTIALS_RESET_ARGUMENT, DesktopFatalRecovery, relaunchArguments } f
 import { pruneCrashReports, RendererConsoleTail, writeCrashReport, type CrashReportSource } from './crash-report.ts'
 import { OperationJournal } from './operation-journal.ts'
 import { runOperationReportJob, type OperationReportJobResult } from './operation-report-job.ts'
+import { desktopDirectSsoOperations, readDesktopDirectSsoConfig } from './desktop-direct-sso.ts'
+import { CompanySsoLog, type CompanySsoStageEvent } from './company-sso-log.ts'
+import { createSsoCoordinator, resolveSsoCallback } from './sso-coordinator.ts'
+import { raiseWindowToForeground } from './window-raise.ts'
 import { openWelcomeWindow } from './welcome-window.ts'
-import { WELCOME_IPC, needsWelcome, type WelcomeNotice } from './welcome-api.ts'
+import { WELCOME_IPC, needsWelcome, type WelcomeNotice, type WelcomeSsoResult } from './welcome-api.ts'
 import { connectDesktopWelcome, type DesktopWelcomeBackend } from './welcome-backend.ts'
 import { DesktopUpdateJournal } from './update-journal.ts'
 import { DesktopUpdatePreparationError } from './update-error.ts'
@@ -288,20 +291,6 @@ function chromeFallbackFill(): string {
   return nativeTheme.shouldUseDarkColors ? '#1b1b1c' : '#f9fafb'
 }
 
-/**
- * Add the effective Desktop palette to a Platform authorization URL so the
- * login page opens in the application's theme. `system` resolves through
- * `nativeTheme.shouldUseDarkColors`, which follows the theme source the
- * application preload publishes.
- * @param authorizeUrl - validated Platform authorization URL.
- * @returns the authorization URL carrying `theme=light` or `theme=dark`.
- */
-function platformLoginUrl(authorizeUrl: string): string {
-  const url = new URL(authorizeUrl)
-  url.searchParams.set('theme', nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
-  return url.href
-}
-
 function createWindow(preload: string, show = false, primary = false): BrowserWindow {
   const window = new BrowserWindow({
     width: 1280,
@@ -490,6 +479,10 @@ async function main(): Promise<void> {
   let workspaceRecovery: Promise<void> | undefined
   let mainWindow: BrowserWindow | undefined
   let welcomeWindow: BrowserWindow | undefined
+  let welcomeSsoActive = false
+  let disposeWelcomeSso: (() => Promise<void>) | undefined
+  const companySsoLog = new CompanySsoLog(app.getPath('logs'))
+  const ssoWorkspaceWrites = new Set<Promise<void>>()
   const installFileDrag = (): (() => Promise<void>) => installDesktopFileDrag(
     event => assertProductSender(event),
     (address, signal) => {
@@ -585,8 +578,6 @@ async function main(): Promise<void> {
     } catch (_error) { /* Analytics cannot interrupt native actions. */ }
   }
   let stopAccount: (() => void) | undefined
-  let openedAttempt: string | undefined
-  let returnedAttempt: string | undefined
   let pendingWelcomeNotice: WelcomeNotice | undefined = process.argv.includes(CREDENTIALS_RESET_ARGUMENT) ? 'credentials-reset' : undefined
   let previousAccountStatus: string | undefined
   const assertProductSender = (event: IpcMainInvokeEvent): BrowserWindow => {
@@ -660,17 +651,10 @@ async function main(): Promise<void> {
         stopAccount = accountBackend.watch((state) => {
           if (quitting) return
           if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
-          const attempt = state.attempt
-          if (attempt?.phase === 'waiting-browser' && attempt.authorizeUrl !== undefined && openedAttempt !== attempt.id) {
-            openedAttempt = attempt.id
-            void shell.openExternal(platformLoginUrl(attempt.authorizeUrl)).catch(() => undefined)
-          }
-          if ((attempt?.phase === 'failed' || attempt?.phase === 'expired') && returnedAttempt !== attempt.id) {
-            returnedAttempt = attempt.id
-            focusPrimaryWindow()
-          }
-          if (state.status === 'credential-stored' && attempt?.phase === 'succeeded' && welcomeWindow !== undefined) void enterWorkspace({ activate: false }).catch(() => undefined)
-          if (previousAccountStatus === 'credential-stored' && state.status === 'signed-out') {
+          // The SSO RPC publishes account state before its result settles the coordinator.
+          // Closing Welcome during that interval cancels and revokes the newly adopted session.
+          if (state.status === 'signed_in' && welcomeWindow !== undefined && !welcomeSsoActive) void enterWorkspace({ activate: false }).catch(() => undefined)
+          if (previousAccountStatus === 'signed_in' && state.status === 'signed_out' && state.reason === 'manual_logout') {
             void readWelcomeState().then(async (value) => {
               if (needsWelcome(value) && !quitting) {
                 if (enteredWorkspace) {
@@ -703,6 +687,8 @@ async function main(): Promise<void> {
       stop: async () => {
         analyticsEnabled = false
         stopAccount?.()
+        await disposeWelcomeSso?.()
+        welcomeSsoActive = false
         try { await host.stop(requireCleanStop) }
         catch (error) {
           if (!requireCleanStop || !(error instanceof DesktopHostUncleanExitError)) throw error
@@ -1093,9 +1079,9 @@ async function main(): Promise<void> {
     assertProductSender(event)
     return readDeviceInfo()
   })
-  ipcMain.handle(DESKTOP_IPC.onboardingApiKey, async (event) => {
+  ipcMain.handle(DESKTOP_IPC.onboardingApiKey, (event) => {
     assertProductSender(event)
-    return (await readWelcomeState()).hasApiKey
+    return false
   })
   const fromProductDocument = (event: IpcMainEvent): boolean => {
     const window = mainWindow
@@ -1626,11 +1612,11 @@ async function main(): Promise<void> {
     })
     return window
   }
-  const enterWorkspace = async ({ activate = true }: { activate?: boolean } = {}): Promise<void> => {
-    if (quitting) return
+  const enterWorkspace = async ({ activate = true, focus = false }: { activate?: boolean; focus?: boolean } = {}): Promise<boolean> => {
+    if (quitting) return false
     const window = mainWindow ?? createMainWindow()
     await navigateMain(applicationUrl)
-    if (isQuitting() || recovery.active || window.isDestroyed()) return
+    if (isQuitting() || recovery.active || window.isDestroyed()) return false
     if (process.platform === 'win32') window.setBackgroundColor(chromeFallbackFill())
     if (activate) window.show()
     else window.showInactive()
@@ -1647,9 +1633,11 @@ async function main(): Promise<void> {
       window.moveTop()
       window.focus()
     }
+    else if (focus) raiseWindowToForeground(window, process.platform)
     if (activate && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
       window.webContents.openDevTools({ mode: 'detach' })
     }
+    return true
   }
   let openingWelcome: Promise<void> | undefined
   const showWelcome = (): Promise<void> => {
@@ -1661,47 +1649,82 @@ async function main(): Promise<void> {
       return Promise.resolve()
     }
     openingWelcome ??= (async () => {
-      welcomeWindow = await openWelcomeWindow(locale, {
-        analytics: track,
-        analyticsEnabled: () => Promise.resolve(analyticsEnabled),
-        takeNotice: () => {
-          const notice = pendingWelcomeNotice
-          pendingWelcomeNotice = undefined
-          return Promise.resolve(notice)
-        },
-        startSignIn: async () => {
-          if (welcomeBackend === undefined) throw new Error('desktop welcome: backend unavailable')
-          return welcomeBackend.account.start(desktopClientMetadata(locale.id))
-        },
-        cancelSignIn: async (id) => {
-          if (welcomeBackend === undefined) throw new Error('desktop welcome: backend unavailable')
-          return welcomeBackend.account.cancel(id)
-        },
-        copySignInLink: async (id) => {
-          const state = await welcomeBackend?.account.state()
-          if (state?.attempt?.id !== id || state.attempt.phase !== 'waiting-browser' || state.attempt.authorizeUrl === undefined) {
-            throw new Error('desktop welcome: login link is unavailable')
+      const initiatingBackend = welcomeBackend
+      if (initiatingBackend === undefined) throw new Error('desktop welcome: backend unavailable')
+      const ssoResults = new Set<(result: WelcomeSsoResult) => void>()
+      const recordSso = (event: CompanySsoStageEvent): void => {
+        if (!companySsoLog.write(event)) console.warn('desktop SSO: diagnostic event was not recorded')
+        void companySsoLog.flush().then((saved) => { if (!saved) console.warn('desktop SSO: sso.log unavailable') })
+      }
+      const directConfig = await readDesktopDirectSsoConfig(app.getPath('userData'))
+      const operations = directConfig.mode === 'server' ? {
+        start: () => initiatingBackend.startSso(),
+        complete: (input: Parameters<DesktopWelcomeBackend['completeSso']>[0]) => initiatingBackend.completeSso(input),
+        cancel: (attemptId: string, proof: string) => initiatingBackend.cancelSso(attemptId, proof),
+      } : desktopDirectSsoOperations(directConfig, initiatingBackend, recordSso)
+      const sso = createSsoCoordinator({
+        ...operations,
+        record: recordSso,
+        address: resolveSsoCallback(),
+        openUrl: async (url) => { await shell.openExternal(url) },
+        onResult: (result, traceId) => {
+          if (!result.ok) welcomeSsoActive = false
+          for (const listener of ssoResults) listener(result)
+          if (result.ok) {
+            const recording = enterWorkspace({ activate: welcomeSsoActive, focus: welcomeSsoActive }).then((entered) => {
+              companySsoLog.write(entered ? { traceId, stage: 'workspace', status: 'succeeded' } : { traceId, stage: 'workspace', status: 'not_attempted' })
+            }, () => { companySsoLog.write({ traceId, stage: 'workspace', status: 'failed', errorCode: 'SSO_FAILED' }) })
+            ssoWorkspaceWrites.add(recording)
+            void recording.finally(async () => {
+              ssoWorkspaceWrites.delete(recording)
+              if (!await companySsoLog.flush()) console.warn('desktop SSO: sso.log unavailable')
+            })
           }
-          await clipboard.writeText(platformLoginUrl(state.attempt.authorizeUrl))
         },
-        saveApiKey: async (apiKey) => {
-          if (backend.host === undefined || welcomeBackend === undefined) return { ok: false }
-          const saved = await welcomeBackend.save(apiKey)
-          if (!saved.ok) return saved
-          await enterWorkspace()
-          return { ok: true }
-        },
-        skip: enterWorkspace,
+        // A cancellation the gateway refused still ends the wait locally, so
+        // the window is told the outcome instead of staying busy forever. The
+        // coordinator only reports it while that attempt still owns the window.
+        onCancelFailure: () => { ssoResults.forEach((listener) => { listener({ ok: false, errorCode: 'SSO_UNAVAILABLE' }) }) },
       })
+      disposeWelcomeSso = () => sso.dispose()
+      try {
+        welcomeWindow = await openWelcomeWindow(locale, {
+          analytics: track,
+          analyticsEnabled: () => Promise.resolve(analyticsEnabled),
+          takeNotice: () => {
+            const notice = pendingWelcomeNotice
+            pendingWelcomeNotice = undefined
+            return Promise.resolve(notice)
+          },
+          signIn: async (username, password) => {
+            if (welcomeBackend === undefined) return { ok: false, errorCode: 'NETWORK_ERROR' }
+            const result = await welcomeBackend.signIn(username, password)
+            // The workspace opens from the account watch; this only reports the form's outcome.
+            return result
+          },
+        }, {
+          start: async () => {
+            welcomeSsoActive = true
+            const result = await sso.begin()
+            if (!result.ok) welcomeSsoActive = false
+            return result
+          },
+          cancel: async (attemptId) => { await sso.cancel(attemptId); welcomeSsoActive = false },
+          subscribe: (listener) => {
+            ssoResults.add(listener)
+            return () => { ssoResults.delete(listener) }
+          },
+        })
+      } catch (error) {
+        await sso.dispose()
+        throw error
+      }
       const window = welcomeWindow
       if (process.platform === 'linux') bindLinuxClose(window, () => enteredWorkspace)
       window.once('closed', () => {
-        void welcomeBackend?.account.state().then((state) => {
-          if (state.attempt !== null && !enteredWorkspace) return welcomeBackend?.account.cancel(state.attempt.id)
-          return undefined
-        }).catch(() => undefined)
-      })
-      window.once('closed', () => {
+        welcomeSsoActive = false
+        void sso.dispose().catch(() => { console.warn('desktop SSO: window cleanup failed') })
+        ssoResults.clear()
         if (welcomeWindow === window) welcomeWindow = undefined
         if (enteredWorkspace || recovery.active || (process.platform === 'linux' && (quitting || shellInstallerOwnsQuit || sessionEnding))) return
         // Nothing runs before the workspace opens. macOS keeps the Dock convention and drops the
@@ -1723,7 +1746,7 @@ async function main(): Promise<void> {
     writeDesktopLocaleCache(app.getPath('userData'), locale.id)
     windowsLanguage = locale.id
     refreshApplicationMenu()
-    if (!enteredWorkspace && needsWelcome({ loggedIn: state.loggedIn, hasApiKey: state.hasApiKey })) {
+    if (!enteredWorkspace && needsWelcome({ loggedIn: state.loggedIn })) {
       // A later login must retain its own activation policy instead of replaying startup focus.
       raiseAfterUpdate = false
       await showWelcome()
@@ -1792,13 +1815,16 @@ async function main(): Promise<void> {
     updateSchedule.dispose()
     updateDialog.dispose()
     mandatoryUI?.dispose()
-    void Promise.all([stopOperationReports(), Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()),
-      backend.close().then(async () => { await operationJournal?.drain(500) }, async (error: unknown) => {
-        await operationJournal?.drain(500)
-        throw error
-      }),
-      platformView.dispose(),
-      disposeFileDrag(),
+    void Promise.all([Promise.resolve(disposeWelcomeSso?.()).finally(async () => {
+      await Promise.allSettled([...ssoWorkspaceWrites])
+      await companySsoLog.close()
+    }), stopOperationReports(), Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()),
+    backend.close().then(async () => { await operationJournal?.drain(500) }, async (error: unknown) => {
+      await operationJournal?.drain(500)
+      throw error
+    }),
+    platformView.dispose(),
+    disposeFileDrag(),
     ].map(cleanup => cleanup.catch((error: unknown) => { console.error(error) })))
       .then(() => { app.quit() })
   }

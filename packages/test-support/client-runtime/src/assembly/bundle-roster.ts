@@ -155,3 +155,10 @@ const webProfileServices: Readonly<Record<string, object | undefined>> = { profi
 export const webApp: ClientRoster = bundleRoster(WEB_PROFILE_BUNDLES, undefined, {
   get: (name: string) => webProfileServices[name],
 })
+
+/** Read the actual desktop browser roster without adding Host services. */
+export function desktopRoster(): ClientRoster {
+  return bundleRoster(WEB_PROFILE_BUNDLES, undefined, {
+    get: (name: string) => name === 'profileContext' ? { name: 'desktop' } : undefined,
+  })
+}

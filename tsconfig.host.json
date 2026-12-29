@@ -60,6 +60,9 @@
     "scripts/fixtures/client-package-consumer/**"
   ],
   "references": [
+    { "path": "./packages/account/buddy-account" },
+    { "path": "./packages/llm/llm-buddy-account" },
+    { "path": "./packages/knowledge/knowledge-policy/tsconfig.host.json" },
     { "path": "./packages/boot/remote-config" },
     { "path": "./packages/experimental/im-bundle" },
     { "path": "./packages/experimental/im" },

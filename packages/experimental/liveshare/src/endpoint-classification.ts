@@ -94,6 +94,18 @@ export const VIEWER_ENDPOINT_CLASSES = {
   // No reader role names these, so the conservative class is owner-only. A share's method policy
   // decides whether one installed plugin's method reaches its viewers; this table only decides what
   // the core share roles grant.
+  'buddyAccount/getState': 'owner-only',
+  'buddyAccount/signIn': 'owner-only',
+  'buddyAccount/startSso': 'owner-only',
+  'buddyAccount/startDesktopSso': 'owner-only',
+  'buddyAccount/completeDesktopSso': 'owner-only',
+  'buddyAccount/completeSso': 'owner-only',
+  'buddyAccount/cancelSso': 'owner-only',
+  'buddyAccount/refreshMe': 'owner-only',
+  'buddyAccount/signOut': 'owner-only',
+  'buddyAccount/hasRunningAccountTasks': 'owner-only',
+  'buddyAccount/watchState': 'owner-only',
+  'policySource/read': 'owner-only',
   'account/cancelSignIn': 'owner-only', // owner account and sign-in; the served page never reads it
   'account/getBalance': 'owner-only', // owner account and sign-in; the served page never reads it
   'account/getProfile': 'owner-only', // owner account and sign-in; the served page never reads it

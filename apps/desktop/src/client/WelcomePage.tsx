@@ -1,53 +1,56 @@
-/** Desktop welcome presentation; account and credential operations stay in the preload. */
+/** Desktop welcome presentation; account operations stay in the preload. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { SyntheticEvent } from 'react'
+import type { FormEvent } from 'react'
 import { Toast } from '@deepseek-ai/dsh-client-ui-primitives/src/client/Toast.tsx'
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives/src/client/StateDot.tsx'
-import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
-import type { WelcomeApi, WelcomeNotice } from '../welcome-api.ts'
+import type { BuddyAccountState, BuddySignInErrorCode, BuddySsoErrorCode } from '@deepseek-ai/dsh-buddy-account/types'
+import type { WelcomeApi, WelcomeNotice, WelcomeSsoAttempt } from '../welcome-api.ts'
 
-type Page = 'entry' | 'key' | 'account'
+/** One of the two sign-in methods; single sign-on is the first screen. */
+type Method = 'sso' | 'password'
 
 /**
- * Render the standalone welcome flow using shell-owned operations and localized copy.
- * Clearing the account attempt returns the sign-in status page to the initial choices.
- * @param props.api - isolated preload API; no account credentials reach the renderer.
- * @returns welcome pages with fixed bottom actions.
+ * Turn an SSO failure into the copy that tells the employee what to do next.
+ * Cancellation and expiry both invite an immediate retry; the rest do not.
+ */
+function ssoFeedback(error: BuddySsoErrorCode, copy: WelcomeApi['messages']): { text: string; retry: boolean } {
+  switch (error) {
+    case 'SSO_CANCELLED': return { text: copy.welcomeSsoCancelled, retry: true }
+    case 'SSO_ATTEMPT_EXPIRED': return { text: copy.welcomeSsoExpired, retry: true }
+    case 'SSO_IDENTITY_UNBOUND': return { text: copy.welcomeSsoUnbound, retry: false }
+    case 'SSO_ACCOUNT_DISABLED': return { text: copy.welcomeSsoDisabled, retry: false }
+    case 'SSO_UNAVAILABLE': return { text: copy.welcomeSsoUnavailable, retry: true }
+    case 'SSO_CALLBACK_UNAVAILABLE': return { text: copy.welcomeSsoCallbackUnavailable, retry: true }
+    case 'SSO_FAILED': return { text: copy.welcomeSsoFailed, retry: true }
+  }
+}
+
+/**
+ * Render the standalone welcome flow: single sign-on by default with the other
+ * method one click away, the expired-session banner, and the three
+ * distinguishable password failures.
+ * @param props.api - isolated preload API; no session token reaches the renderer.
+ * @returns the sign-in page with fixed bottom actions.
  */
 export function Welcome({ api }: { api: WelcomeApi }) {
   const { messages: m } = api
+  const [method, setMethod] = useState<Method>('sso')
   const [notice, setNotice] = useState<WelcomeNotice>()
-  const [page, setPage] = useState<Page>('entry')
-  const pageRef = useRef<Page>('entry')
-  const visiblePage = useRef<Page>('entry')
-  const [attempt, setAttempt] = useState<AccountView['attempt']>(null)
-  const attemptRef = useRef<AccountView['attempt']>(null)
-  const [starting, setStarting] = useState(false)
-  const [cancelling, setCancelling] = useState(false)
-  const [copyFeedback, setCopyFeedback] = useState<{ status: 'idle' | 'busy' | 'copied' | 'failed' }>({ status: 'idle' })
-  const copyState = copyFeedback.status
-  const [draft, setDraft] = useState('')
-  const [error, setError] = useState('')
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState<BuddySignInErrorCode | 'blank' | ''>('')
+  const [ssoAttempt, setSsoAttempt] = useState<WelcomeSsoAttempt | undefined>(undefined)
+  const [ssoError, setSsoError] = useState<{ text: string; retry: boolean } | undefined>(undefined)
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
   const mounted = useRef(true)
-  const revision = useRef(0)
-  const input = useRef<HTMLInputElement>(null)
-  const keyButton = useRef<HTMLButtonElement>(null)
-  const focusEntry = useRef(false)
-
-  function navigate(next: Page) {
-    pageRef.current = next
-    setPage(next)
-  }
-  function showAccount(state: AccountView) {
-    if (pageRef.current === 'key' || (state.attempt === null && pageRef.current === 'entry')) return
-    attemptRef.current = state.attempt
-    setAttempt(state.attempt)
-    setStarting(false)
-    setCopyFeedback({ status: 'idle' })
-    navigate(state.attempt === null || state.attempt.phase === 'cancelled' ? 'entry' : 'account')
-  }
+  const usernameInput = useRef<HTMLInputElement>(null)
+  const passwordInput = useRef<HTMLInputElement>(null)
+  const ssoButton = useRef<HTMLButtonElement>(null)
+  /** Identity of the renderer request, including before the Host returns its id. */
+  const startedAttempt = useRef<{ attemptId?: string } | undefined>(undefined)
+  /** Set when a failed attempt should return focus to the password field once it is enabled. */
+  const refocusPassword = useRef(false)
 
   useEffect(() => {
     mounted.current = true
@@ -61,167 +64,193 @@ export function Welcome({ api }: { api: WelcomeApi }) {
       })
     }
     takeNotice()
-    const stop = api.onAccountState((state) => {
-      revision.current++
+    const stop = api.onAccountState((state: BuddyAccountState) => {
       takeNotice()
-      showAccount(state)
+      // Failure is reported by the submit result; a live state only ends this page.
+      if (state.status === 'signing_in') setBusy(true)
     })
     return () => { mounted.current = false; stop() }
   }, [api, m.welcomeTitle])
 
   useEffect(() => {
-    if (page === 'entry' && visiblePage.current !== 'entry') void api.analytics?.('auth_page_view', {})
-    visiblePage.current = page
-    if (page === 'key') input.current?.focus()
-    else if (page === 'entry' && focusEntry.current) {
-      focusEntry.current = false
-      keyButton.current?.focus()
-    }
-  }, [page, api])
+    const stopSso = api.onSsoResult((result) => {
+      if (!mounted.current) return
+      // A result for an attempt this window never started must not change its screen.
+      if (startedAttempt.current === undefined) return
+      startedAttempt.current = undefined
+      busyRef.current = false
+      setBusy(false)
+      setSsoAttempt(undefined)
+      if (result.ok) return
+      setSsoError(ssoFeedback(result.errorCode, m))
+    })
+    return () => { stopSso() }
+  }, [api, m])
 
   useEffect(() => {
-    if (copyState !== 'copied' && copyState !== 'failed') return
-    const timer = setTimeout(() => { setCopyFeedback({ status: 'idle' }) }, 2000)
-    return () => { clearTimeout(timer) }
-  }, [copyFeedback])
+    if (method === 'password') usernameInput.current?.focus()
+    else ssoButton.current?.focus()
+  }, [method])
 
-  async function saveKey(event: SyntheticEvent) {
+  useEffect(() => {
+    if (busy || !refocusPassword.current) return
+    refocusPassword.current = false
+    passwordInput.current?.focus()
+  }, [busy])
+
+  async function submit(event: FormEvent) {
     event.preventDefault()
     if (busyRef.current) return
-    void api.analytics?.('api_key_save_click', {})
-    const value = draft.trim()
-    if (!/^[\x21-\x7e]+$/.test(value) || /^[A-Z][A-Z0-9_]*=[^=]/.test(value)
-      || ((value.startsWith('"') || value.startsWith("'") || value.charCodeAt(0) === 96) && value.at(-1) === value[0])) {
-      setError(value === '' ? m.welcomeKeyBlank : m.welcomeKeyInvalid)
-      input.current?.focus()
+    const account = username.trim()
+    if (account === '' || password === '') {
+      setError('blank')
+      ;(account === '' ? usernameInput : passwordInput).current?.focus()
       return
     }
+    void api.analytics?.('auth_page_click', { button_name: 'sign_in' })
     busyRef.current = true
     setBusy(true)
     setError('')
+    // Clear the password immediately; it is never kept in renderer state longer than the submit.
+    setPassword('')
     try {
-      const result = await api.saveApiKey(value)
-      if (!mounted.current) return
-      if (result.ok) setDraft('')
-      else setError(m.welcomeKeyFailed)
+      const result = await api.signIn(account, password)
+      if (mounted.current && !result.ok) {
+        setError(result.errorCode)
+        refocusPassword.current = true
+      }
     } catch {
-      if (mounted.current) setError(m.welcomeKeyFailed)
+      if (mounted.current) {
+        setError('NETWORK_ERROR')
+        refocusPassword.current = true
+      }
     } finally {
       busyRef.current = false
       if (mounted.current) setBusy(false)
     }
   }
-  async function skip() {
+
+  async function startSso(): Promise<void> {
     if (busyRef.current) return
+    void api.analytics?.('auth_page_click', { button_name: 'sign_in' })
     busyRef.current = true
     setBusy(true)
+    setSsoError(undefined)
+    const request: { attemptId?: string } = {}
+    startedAttempt.current = request
     try {
-      await api.skip()
-      if (mounted.current) setDraft('')
+      const result = await api.startSso()
+      if (!mounted.current || startedAttempt.current !== request) return
+      if (!result.ok) {
+        startedAttempt.current = undefined
+        setSsoError(ssoFeedback(result.errorCode, m))
+        return
+      }
+      request.attemptId = result.attempt.attemptId
+      setSsoAttempt(result.attempt)
     } catch {
-      if (mounted.current) setError(m.welcomeContinueFailed)
+      if (mounted.current && startedAttempt.current === request) {
+        startedAttempt.current = undefined
+        setSsoError(ssoFeedback('SSO_UNAVAILABLE', m))
+      }
     } finally {
-      busyRef.current = false
-      if (mounted.current) setBusy(false)
-    }
-  }
-  async function start() {
-    navigate('account')
-    setStarting(true)
-    setAttempt(null)
-    attemptRef.current = null
-    const current = ++revision.current
-    try {
-      const state = await api.startSignIn()
-      if (mounted.current && revision.current === current) showAccount(state)
-    } catch {
-      if (mounted.current && revision.current === current) setStarting(false)
-    }
-  }
-  async function cancel() {
-    if (cancelling || attemptRef.current === null) return
-    setCancelling(true)
-    const current = ++revision.current
-    let state: AccountView | undefined
-    try {
-      state = await api.cancelSignIn(attemptRef.current.id)
-    } catch (_cancelFailed) {
-      // The current attempt remains visible so cancellation can be retried.
-    } finally {
-      if (mounted.current) setCancelling(false)
-    }
-    if (state !== undefined && mounted.current && revision.current === current) showAccount(state)
-  }
-  async function copyLink() {
-    const current = attemptRef.current
-    if (current?.phase !== 'waiting-browser' || (copyState === 'busy' || copyState === 'copied')) return
-    setCopyFeedback({ status: 'busy' })
-    try {
-      await api.copySignInLink(current.id)
-      if (mounted.current && attemptRef.current === current) setCopyFeedback({ status: 'copied' })
-    } catch {
-      if (mounted.current && attemptRef.current === current) setCopyFeedback({ status: 'failed' })
+      if (mounted.current && startedAttempt.current === undefined) {
+        busyRef.current = false
+        setBusy(false)
+      }
     }
   }
 
-  const phase = starting ? 'initializing' : attempt?.phase ?? 'failed'
-  const waiting = phase === 'waiting-browser'
-  const failed = phase === 'expired' || phase === 'failed'
-  const title = phase === 'initializing' ? m.welcomeAuthStarting
-    : waiting ? m.welcomeAuthWaiting : phase === 'expired' ? m.welcomeAuthExpired
-      : phase === 'failed' ? m.welcomeAuthFailed : m.welcomeAuthExchanging
-  const heading = page === 'entry' ? 'welcome-heading' : page === 'key' ? 'key-title' : 'auth-status'
-  const dismissNotice = useCallback((): void => { setNotice(undefined) }, [])
+  async function cancelSso(): Promise<void> {
+    const attempt = ssoAttempt
+    if (attempt === undefined) return
+    setSsoError(undefined)
+    try {
+      await api.cancelSso(attempt.attemptId)
+    } catch {
+      if (mounted.current) setSsoError(ssoFeedback('SSO_UNAVAILABLE', m))
+    }
+  }
 
+  const errorText = error === '' ? ''
+    : error === 'blank' ? m.welcomeErrorCredentials
+      : error === 'INVALID_CREDENTIALS' ? m.welcomeErrorCredentials
+        : error === 'ACCOUNT_DISABLED' ? m.welcomeErrorDisabled
+          : m.welcomeErrorNetwork
+
+  const switchMethod = (): void => {
+    setMethod(method === 'sso' ? 'password' : 'sso')
+    setError('')
+    setSsoError(undefined)
+  }
+
+  const dismissNotice = useCallback(() => { setNotice(undefined) }, [])
   return <>
-    {notice !== undefined && <Toast text={notice === 'session-expired' ? m.welcomeSessionExpired : m.welcomeCredentialsReset} onDone={dismissNotice} />}
-    <div className="titlebar" aria-hidden="true" />
-    <main className="welcome" aria-labelledby={heading}>
-      <img className="brand" src="assets/welcome-brand.svg" alt={m.welcomeBrand} width="472" height="40" />
-      <div id="tagline" className="tagline" hidden={page !== 'entry'}>
-        <h1 id="welcome-heading"><span>{m.welcomeTaglineBefore}</span><em>{m.welcomeTaglineBrand}</em><span>{m.welcomeTaglineAfter}</span></h1>
-        <p id="welcome-description">{m.welcomeDescription}</p>
-      </div>
-      <form id="key-form" className="key-form" hidden={page !== 'key'} noValidate onSubmit={(event) => { void saveKey(event) }} aria-busy={busy}>
-        <header className="key-heading"><h1 id="key-title">{m.welcomeKeyTitle}</h1><p id="key-description">{m.welcomeKeyDescription}</p></header>
-        <div className="key-field">
-          <label className="visually-hidden" htmlFor="key-input">{m.welcomeKeyPlaceholder}</label>
-          <input ref={input} id="key-input" type="password" autoComplete="new-password" autoCapitalize="off" spellCheck={false} required
-            aria-describedby="key-description key-error" aria-invalid={error !== ''} placeholder={m.welcomeKeyPlaceholder}
-            value={draft} disabled={busy} onChange={(event) => { setDraft(event.target.value); setError('') }} />
-          <p id="key-error" className="key-error" role="alert" hidden={error === ''}>{error}</p>
+    {notice && <Toast text={notice === 'credentials-reset' ? m.welcomeCredentialsReset : m.welcomeSessionExpired} onDone={dismissNotice} />}
+    <div className="titlebar" data-platform={navigator.platform.toLowerCase().includes('mac') ? 'darwin' : 'other'}>
+      <span className="titlebar-brand">{m.welcomeBrand}</span>
+      <span className="titlebar-note">{m.welcomeSecureLogin}</span>
+    </div>
+    <main className="welcome" aria-labelledby="welcome-heading">
+      <aside className="brand-panel">
+        <img className="bridge-art" src="assets/welcome-brand.svg" alt="" aria-hidden="true" />
+        <span className="brand-name">{m.welcomeBrand}</span>
+        <div className="brand-statement">
+          <p>{m.welcomeBrandStatement}</p>
+          <small>{m.welcomeBrandSubtitle}</small>
         </div>
-      </form>
-      <section id="auth-page" className={`key-heading ${waiting ? 'auth-waiting' : phase === 'expired' ? 'auth-expired' : ''}`}
-        hidden={page !== 'account'} aria-live="polite">
-        <h1 id="auth-status">{title}</h1>
-        <p id="auth-description" hidden={!waiting && phase !== 'expired'}>{waiting ? m.welcomeAuthWaitingDescription : m.welcomeAuthExpiredDescription}</p>
-        <button id="auth-copy" className="copy-link" type="button" hidden={!waiting} disabled={!waiting || (copyState === 'busy' || copyState === 'copied')} onClick={() => { void copyLink() }}>
-          {copyState === 'copied' ? m.welcomeAuthCopied : copyState === 'failed' ? m.welcomeAuthCopyFailed : m.welcomeAuthCopyLink}
+        <span className="brand-foot">{m.welcomeInternalUse}</span>
+      </aside>
+      <section className="auth-panel" data-method={method}>
+        <button id="auth-method-switch" className="method-switch" type="button" disabled={busy} onClick={switchMethod}>
+          {method === 'sso' ? m.welcomeSwitchToPassword : m.welcomeSwitchToSso}
         </button>
+        <div className="auth-frame">
+          <div className="auth-heading">
+            <h1 id="welcome-heading">{method === 'sso' ? m.welcomeSsoHeading : m.welcomePasswordHeading}</h1>
+          </div>
+          {method === 'sso'
+            ? <form id="sso-form" className="auth-form" aria-busy={busy} onSubmit={(event) => { event.preventDefault(); void startSso() }}>
+              <p id="sso-feedback" className="form-feedback" role="alert" hidden={ssoError === undefined}>{ssoError?.text ?? ''}</p>
+              <button id="sso-login-button" ref={ssoButton} className="primary" type="submit" disabled={busy}>
+                {busy ? <StateDot state="ongoing" size={16} className="welcome-loading" /> : null}
+                <span>{busy ? m.welcomeSsoBusy : m.welcomeSsoButton}</span>
+              </button>
+              {ssoAttempt !== undefined && <p className="auth-progress" role="status">{m.welcomeSsoProgress}</p>}
+              {ssoAttempt !== undefined
+                ? <button id="sso-cancel" className="secondary" type="button" onClick={() => { void cancelSso() }}>
+                  {m.cancel}
+                </button>
+                : null}
+            </form>
+            : <form id="password-form" className="auth-form" noValidate onSubmit={(event) => { void submit(event) }} aria-busy={busy}>
+              <div className="form-field">
+                <label htmlFor="account-input">{m.welcomeAccountLabel}</label>
+                <input ref={usernameInput} id="account-input" name="account" type="text" autoComplete="username"
+                  autoCapitalize="off" spellCheck={false} required disabled={busy}
+                  placeholder={m.welcomeAccountPlaceholder} value={username} onChange={(event) => {
+                    setUsername(event.target.value)
+                    setError('')
+                  }} />
+              </div>
+              <div className="form-field">
+                <label htmlFor="password-input">{m.welcomePasswordLabel}</label>
+                <input ref={passwordInput} id="password-input" name="password" type="password" autoComplete="current-password"
+                  required disabled={busy} aria-describedby="form-feedback" aria-invalid={error !== ''}
+                  placeholder={m.welcomePasswordPlaceholder} value={password} onChange={(event) => {
+                    setPassword(event.target.value)
+                    setError('')
+                  }} />
+              </div>
+              <p id="form-feedback" className="form-feedback" role="alert" hidden={errorText === ''}>{errorText}</p>
+              <button id="login-button" className="primary" type="submit" disabled={busy}>
+                {busy ? <StateDot state="ongoing" size={16} className="welcome-loading" /> : null}
+                <span>{busy ? m.welcomeSigningIn : m.welcomeSignIn}</span>
+              </button>
+            </form>}
+        </div>
+        <p className="auth-foot">{m.welcomeInternalAccounts}</p>
       </section>
-      <div id="auth-actions" className="actions" hidden={page !== 'account'}>
-        <button id="auth-loading" className="primary" type="button" hidden={failed} disabled aria-label={m.welcomeAuthExchanging}>
-          <StateDot state="ongoing" size={16} className="welcome-loading" />
-        </button>
-        <button id="auth-retry" className="primary" type="button" hidden={!failed} onClick={() => { void api.analytics?.('auth_page_click', { button_name: 'sign_in' }); void start() }}>{m.welcomeAuthRetry}</button>
-        <button id="auth-api-key" className="secondary" type="button" hidden={!failed} onClick={() => { void api.analytics?.('auth_page_click', { button_name: 'api-key' }); navigate('key') }}>{m.welcomeApiKey}</button>
-        <button id="auth-cancel" className="secondary" type="button" hidden={failed}
-          disabled={cancelling || phase === 'committing' || phase === 'succeeded' || (phase === 'initializing' && !attempt?.id)}
-          onClick={() => { void cancel() }}>{m.welcomeAuthCancel}</button>
-      </div>
-      <div id="entry-actions" className="actions" hidden={page !== 'entry'}>
-        <button id="sign-in" className="primary" type="button" onClick={() => { void api.analytics?.('auth_page_click', { button_name: 'sign_in' }); void start() }}>{m.welcomeSignIn}</button>
-        <button ref={keyButton} id="api-key" className="secondary" type="button" onClick={() => { void api.analytics?.('auth_page_click', { button_name: 'api-key' }); navigate('key') }}>{m.welcomeApiKey}</button>
-      </div>
-      <div id="key-actions" className="actions" hidden={page !== 'key'}>
-        <button id="save-key" className="primary" type="submit" form="key-form" disabled={busy || draft.trim() === ''}>{m.welcomeKeySave}</button>
-        <button id="skip-key" className="secondary" type="button" disabled={busy} onClick={() => { void skip() }}>{m.welcomeKeyLater}</button>
-        <button id="back-to-login" className="back" type="button" disabled={busy} onClick={() => {
-          if (busyRef.current) return
-          setDraft(''); setError(''); focusEntry.current = true; navigate('entry')
-        }}>{m.welcomeKeyBack}</button>
-      </div>
     </main>
   </>
 }
