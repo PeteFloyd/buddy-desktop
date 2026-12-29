@@ -130,7 +130,7 @@ Function un.CleanData
   ${IfNot} ${Errors}
     Return
   ${EndIf}
-  ; Only a home published as a Windows environment variable is visible here.
+  ; The native guard also checks roots recorded by earlier Desktop and CLI launches.
   ReadEnvStr $UnHome SHANQIAO_HOME
   ClearErrors
   ; Every directory selected here is Shanqiao's own: the packaged manifest

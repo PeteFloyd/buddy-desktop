@@ -102,6 +102,11 @@ it('keeps both home trees out of Electron cache cleanup and rejects uninstaller 
   expect(data).toContain('Contains(path, home) || Contains(home, path)')
   expect(data).not.toContain('L"DSH_HOME"')
   expect(data).toContain('{protectedRoot, L"~/.shanqiao", L"~/.dsh"}')
+  const shared = readFileSync(new URL('../../desktop-host/src/data-root.ts', import.meta.url), 'utf8')
+  const key = 'Software\\\\Shanqiao\\\\AIPlatform\\\\ProtectedHomes'
+  expect(shared).toContain(`HKCU\\\\${key}`)
+  expect(data).toContain(`RegOpenKeyExW(HKEY_CURRENT_USER, L"${key}"`)
+  expect(data).toContain('CheckRecordedHomes(key, path)')
   const preflight = readFileSync(new URL('../installer/path.nsh', import.meta.url), 'utf8')
   expect(preflight).toContain('ReadEnvStr $1 SHANQIAO_HOME')
   expect(preflight).toContain('::InstallerCheckHome(w "$InstallerPath", w r1)')

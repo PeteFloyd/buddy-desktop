@@ -1,7 +1,7 @@
 /** Electron shell: desktop project ownership, custom protocol, windows, and lifecycle. */
 
 import { PRODUCT_NAME, PRODUCT_SCHEME } from './product-identity.ts'
-import { resolveShanqiaoHome } from './data-root.ts'
+import { registerShanqiaoHome, resolveShanqiaoHome } from './data-root.ts'
 import { packagedAuthOriginOf, readInternalUpdateSetup } from './updates/internal-update-setup.ts'
 import { prepareInternalCaEnvironment } from './internal-ca.ts'
 import { installInternalCa, internalCaPemOf } from './internal-ca-certificate.ts'
@@ -432,6 +432,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
 }
 
 async function main(): Promise<void> {
+  if (app.isPackaged) registerShanqiaoHome(shanqiaoHome)
   const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
   const origin = packagedAuthOriginOf(manifest)
   const ca = internalCaPemOf(manifest)
@@ -449,10 +450,13 @@ async function main(): Promise<void> {
     }
   }
   const internal = readInternalUpdateSetup(manifest, origin, app.isPackaged)
-  const privateFeed = internal.kind === 'configured'
-  const publicChannel = typeof manifest === 'object' && manifest !== null
-    && 'dshDesktopUpdateChannel' in manifest && manifest.dshDesktopUpdateChannel === 'develop' ? 'develop' : 'stable'
-  const defaultChannel = privateFeed ? internal.channel : publicChannel
+  // A damaged private build still owns private preferences. Never migrate it as a public build.
+  const privateFeed = internal.kind !== 'absent'
+  const declaredChannel = typeof manifest === 'object' && manifest !== null && 'dshDesktopUpdateChannel' in manifest
+    ? manifest.dshDesktopUpdateChannel : undefined
+  const defaultChannel = privateFeed
+    ? (declaredChannel === 'stable' ? 'stable' : 'nightly')
+    : (declaredChannel === 'develop' ? 'develop' : 'stable')
   const desktopSettings = await readDesktopSettings(app.getPath('userData'), defaultChannel, privateFeed)
   void pruneCrashReports(app.getPath('logs'))
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
@@ -877,7 +881,7 @@ async function main(): Promise<void> {
     updateChannel,
     undefined,
     () => ({ configVersion, unlocked: channelState?.unlocked ?? false, bundledDshVersion: readBundledDshVersion() }),
-    privateFeed ? internal.gate : undefined,
+    internal.kind === 'configured' ? internal.gate : undefined,
   )
 
   if (internal.kind === 'invalid') updates.suspendInternalConfiguration(internal.detail)

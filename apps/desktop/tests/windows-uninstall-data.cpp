@@ -64,6 +64,18 @@ int wmain(int argc, wchar_t** argv) {
         assert(uninstall_data::CheckHomeSeparation(home + L"\\nested", L"custom") == ERROR_ACCESS_DENIED);
         assert(uninstall_data::CheckHomeSeparation(userRoot, L" ") == ERROR_ACCESS_DENIED);
     }
+    // No launch-time environment survives into Windows Settings. Exercise a private volatile key.
+    HKEY records = nullptr;
+    const std::wstring testKey = L"Software\\ShanqiaoHomeTest-" + std::to_wstring(GetCurrentProcessId());
+    assert(RegCreateKeyExW(HKEY_CURRENT_USER, testKey.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
+        KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &records, nullptr) == ERROR_SUCCESS);
+    assert(RegSetValueExW(records, L"custom", 0, REG_SZ, reinterpret_cast<const BYTE*>(cache.c_str()),
+        static_cast<DWORD>((cache.size() + 1) * sizeof(WCHAR))) == ERROR_SUCCESS);
+    assert(uninstall_data::CheckRecordedHomes(records, data) == ERROR_ACCESS_DENIED);
+    assert(uninstall_data::CheckRecordedHomes(records, cache + L"\\nested") == ERROR_ACCESS_DENIED);
+    assert(uninstall_data::CheckRecordedHomes(records, installation) == ERROR_SUCCESS);
+    RegCloseKey(records);
+    assert(RegDeleteKeyW(HKEY_CURRENT_USER, testKey.c_str()) == ERROR_SUCCESS);
     std::wstring slashHome = cache;
     for (auto& character : slashHome) if (character == L'\\') character = L'/';
     assert(uninstall_data::Remove(data.c_str(), installation.c_str(), slashHome.c_str()) == ERROR_ACCESS_DENIED);

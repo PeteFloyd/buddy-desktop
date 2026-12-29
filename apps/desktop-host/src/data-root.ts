@@ -9,7 +9,9 @@
  * is a sibling directory so both products can run at once.
  */
 
-import { homedir } from 'node:os'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { homedir, platform } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 
 /** Directory name for Shanqiao's default home under the OS home. */
@@ -44,4 +46,20 @@ export function resolveShanqiaoHome(env: NodeJS.ProcessEnv = process.env): strin
 export function withShanqiaoHome(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const root = resolveShanqiaoHome(environment)
   return { ...environment, SHANQIAO_HOME: root, DSH_HOME: root }
+}
+
+/**
+ * Windows Settings launches uninstall outside the environment of Desktop and CLI.
+ * Keep every custom root under a per-user, product-owned key, even after switching
+ * roots. The native guard only uses these paths to veto deletion.
+ * @param root - Absolute data root selected before the first profile access.
+ */
+export function registerShanqiaoHome(root: string): void {
+  if (platform() !== 'win32' || root === join(homedir(), SHANQIAO_HOME_DIR_NAME)) return
+  const system = process.env.SystemRoot
+  if (!system) throw new Error('desktop: Windows SystemRoot unavailable for data protection')
+  const id = createHash('sha256').update(root).digest('hex')
+  execFileSync(join(system, 'System32', 'reg.exe'), [
+    'add', 'HKCU\\Software\\Shanqiao\\AIPlatform\\ProtectedHomes', '/v', id, '/t', 'REG_SZ', '/d', root, '/f', '/reg:64',
+  ], { windowsHide: true, stdio: 'pipe' })
 }

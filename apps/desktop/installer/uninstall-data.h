@@ -92,6 +92,23 @@ inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
     return Normalize(value.c_str(), result);
 }
 
+// Enumerate all launch-time overrides, including roots no longer present in the environment.
+inline DWORD CheckRecordedHomes(HKEY key, const std::wstring& path) {
+    for (DWORD index = 0;; ++index) {
+        WCHAR name[65], value[32768];
+        DWORD length = ARRAYSIZE(name), bytes = sizeof(value), type = 0;
+        const LSTATUS status = RegEnumValueW(key, index, name, &length, nullptr, &type,
+            reinterpret_cast<BYTE*>(value), &bytes);
+        if (status == ERROR_NO_MORE_ITEMS) return ERROR_SUCCESS;
+        if (status != ERROR_SUCCESS) return status;
+        if (type != REG_SZ || bytes < sizeof(WCHAR) || bytes % sizeof(WCHAR)
+            || value[bytes / sizeof(WCHAR) - 1] != L'\0' || wcslen(value) + 1 != bytes / sizeof(WCHAR)) return ERROR_INVALID_DATA;
+        std::wstring home;
+        if (!Normalize(value, home)) return ERROR_INVALID_NAME;
+        if (Contains(path, home) || Contains(home, path)) return ERROR_ACCESS_DENIED;
+    }
+}
+
 // Neither the installation nor any cleanup target may own either product's data.
 inline DWORD CheckHomeSeparation(const std::wstring& path, LPCWSTR protectedRoot) {
     for (LPCWSTR root : {protectedRoot, L"~/.shanqiao", L"~/.dsh"}) {
@@ -99,7 +116,14 @@ inline DWORD CheckHomeSeparation(const std::wstring& path, LPCWSTR protectedRoot
         if (!NormalizeHome(root, home)) return ERROR_INVALID_NAME;
         if (Contains(path, home) || Contains(home, path)) return ERROR_ACCESS_DENIED;
     }
-    return ERROR_SUCCESS;
+    HKEY key = nullptr;
+    const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Shanqiao\\AIPlatform\\ProtectedHomes",
+        0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+    if (status == ERROR_FILE_NOT_FOUND) return ERROR_SUCCESS;
+    if (status != ERROR_SUCCESS) return status;
+    const DWORD result = CheckRecordedHomes(key, path);
+    RegCloseKey(key);
+    return result;
 }
 
 // Listing access takes part in share checks, so the open handle refuses the DELETE access a rename or removal needs.
