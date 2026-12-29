@@ -4,7 +4,8 @@
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { load } from 'js-yaml'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { verifyInternalUpdate } from '../src/updates/internal-signature.ts'
 import { parseInternalUpdateTarget } from '../src/updates/internal-signature.ts'
@@ -90,7 +91,7 @@ describe('sign-internal-update', () => {
 
     const parsed = parseInternalUpdateTarget({
       version: signed.version,
-      files: [{ url: `http://192.0.2.10:8788/updates/${encodeURIComponent(a.exe.split('/').pop()!)}`, size: signed.size, sha512: signed.sha512 }],
+      files: [{ url: `http://192.0.2.10:8788/updates/${encodeURIComponent(basename(a.exe))}`, size: signed.size, sha512: signed.sha512 }],
       [INTERNAL_UPDATE_SIGNATURE_FIELD]: signed.signature,
     }, 'nightly', 'http://192.0.2.10:8788')
     expect('target' in parsed).toBe(true)
@@ -134,7 +135,7 @@ describe('sign-internal-update', () => {
     // bytes is caught by the digest.
     await expect(verifyInstaller({ verifyOnly: true, exe: tampered, out: a.out, channel: 'nightly', publicKey: k.publicBase64 }))
       .rejects.toThrow(/different file/u)
-    const sameName = join(a.dir, a.exe.split('/').pop()!)
+    const sameName = join(a.dir, basename(a.exe))
     await expect(verifyInstaller({ verifyOnly: true, exe: sameName, out: a.out, channel: 'nightly', publicKey: k.publicBase64 }))
       .resolves.toMatchObject({ size: a.bytes.length })
   })
@@ -165,63 +166,16 @@ describe('sign-internal-update', () => {
 })
 
 describe('signer and runtime agree on the wire', () => {
-  it('a manifest signed here is fetched and verified by the runtime path', async () => {
-    const { createServer } = await import('node:http')
-    const { createPublicKey } = await import('node:crypto')
+  it('parses the complete emitted YAML, including the duplicate path and hash', async () => {
     const k = keypair()
     vi.stubEnv('BUDDY_UPDATE_PRIVATE_KEY', k.privatePem)
-    const a = installer(Buffer.from('wire bytes for the internal channel'))
+    const a = installer()
     const { signInstaller } = await signer()
     const signed = await signInstaller({ verifyOnly: false, exe: a.exe, out: a.out, channel: 'nightly' })
-    const manifest = readFileSync(signed.manifestPath, 'utf8')
-
-    // A feed shaped like the auth-server's `/updates/` directory.
-    const dir = mkdtempSync(join(tmpdir(), 'internal-feed-'))
-    dirs.push(dir)
-    const name = a.exe.split('/').pop()!
-    writeFileSync(join(dir, name), a.bytes)
-    writeFileSync(join(dir, 'nightly.yml'), manifest)
-    const server = createServer((req, res) => {
-      const path = new URL(req.url ?? '/', 'http://x').pathname
-      const file = path.startsWith('/updates/') ? join(dir, decodeURIComponent(path.slice('/updates/'.length))) : undefined
-      if (file === undefined) { res.writeHead(404).end(); return }
-      try { const body = readFileSync(file); res.writeHead(200).end(body) } catch { res.writeHead(404).end() }
-    })
-    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', () => { resolve() }) })
-    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
-    try {
-      // Fetch the manifest the runtime would read.
-      const fetched = await (await fetch(`${base}/updates/nightly.yml`)).text()
-      expect(fetched).toBe(manifest)
-
-      const signature = new RegExp(`^${INTERNAL_UPDATE_SIGNATURE_FIELD}: (.+)$`, 'mu').exec(fetched)?.[1]?.trim() ?? ''
-      const version = /^version: (.+)$/mu.exec(fetched)?.[1]?.trim() ?? ''
-      const size = Number(/^\s+size: (\d+)$/mu.exec(fetched)?.[1])
-      const sha512 = /^\s+sha512: (.+)$/mu.exec(fetched)?.[1]?.trim() ?? ''
-      const url = /^\s+- url: (.+)$/mu.exec(fetched)?.[1]?.trim() ?? ''
-
-      // The feed entry parses into a target the runtime accepts…
-      // The runtime is given the origin it was built for; here that is the feed.
-      const parsed = parseInternalUpdateTarget({
-        version, files: [{ url, size, sha512 }], [INTERNAL_UPDATE_SIGNATURE_FIELD]: signature,
-      }, 'nightly', base)
-      expect('target' in parsed).toBe(true)
-      if (!('target' in parsed)) return
-
-      // …and the bytes fetched from the feed verify against that target.
-      // electron-updater resolves a bare file name against the feed URL; the
-      // test does the same rather than inventing an absolute URL.
-      const downloadUrl = new URL(url, `${base}/updates/`).href
-      const downloaded = join(dir, 'downloaded.exe')
-      writeFileSync(downloaded, Buffer.from(await (await fetch(downloadUrl)).arrayBuffer()))
-      const key = createPublicKey({ key: Buffer.from(k.publicBase64, 'base64'), format: 'der', type: 'spki' })
-      expect(await verifyInternalUpdate(downloaded, parsed.target, key)).toMatchObject({ ok: true })
-    } finally {
-      await new Promise<void>((resolve) => {
-        server.close(() => { resolve() })
-        server.closeAllConnections()
-      })
-    }
+    const info = load(readFileSync(signed.manifestPath, 'utf8'))
+    const parsed = parseInternalUpdateTarget(info, 'nightly', 'https://gateway.example.com')
+    expect(parsed).toMatchObject({ target: { file: basename(a.exe), expectedSize: a.bytes.length,
+      signatureBase64: signed.signature, expectedSha512: signed.sha512, version: signed.version } })
   })
 })
 

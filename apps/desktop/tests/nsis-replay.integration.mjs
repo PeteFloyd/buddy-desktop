@@ -122,29 +122,54 @@ const { load } = await import('js-yaml')
 const { signInstaller, verifyInstaller } = await import('../scripts/sign-internal-update.mjs')
 const { writeInternalAppUpdateConfig } = await import('../scripts/internal-app-update-config.mjs')
 const { readInternalUpdateSetup } = await import('../src/updates/internal-update-setup.ts')
-const origin = 'https://gateway.example.com'
+// An isolated gateway checkout can serve the replayed PE through its actual /updates handler.
+async function serveFeed(root) {
+  const { pathToFileURL } = await import('node:url')
+  const { createServer, AuthStore } = await import(pathToFileURL(join(root, 'src/server.ts')).href)
+  const env = { BUDDY_UPDATES_DIR: base }
+  const store = new AuthStore(':memory:', Date.now, { env })
+  const server = createServer(store, { env })
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+  return { origin: `http://127.0.0.1:${server.address().port}`, close() { server.close(); store.close() } }
+}
+const gateway = process.env.GATEWAY_ROOT ? await serveFeed(process.env.GATEWAY_ROOT) : undefined
+const origin = gateway?.origin ?? 'https://gateway.example.com'
 const keys = generateKeyPairSync('ed25519')
 const publicKey = keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
 const exe = join(base, '山桥AI平台-1.2.3-win-x64-internal.exe')
 await copyFile(privateOutput, exe)
 process.resourcesPath = join(base, 'resources')
-for (const channel of ['stable', 'nightly']) {
-  const request = { exe, channel, out: base, publicKey }
-  process.env.BUDDY_UPDATE_VERSION = '1.2.3'
-  process.env.BUDDY_UPDATE_PRIVATE_KEY = keys.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64')
-  const signed = await signInstaller(request)
-  delete process.env.BUDDY_UPDATE_PRIVATE_KEY
-  await verifyInstaller(request)
-  await writeInternalAppUpdateConfig(process.resourcesPath, { channel, origin }, 'shanqiao-ai-platform-updater')
-  const setup = readInternalUpdateSetup({ dshBuddyUpdatePublicKey: publicKey, dshDesktopUpdateChannel: channel }, origin, true)
-  assert.equal(setup.kind, 'configured')
-  const parsed = setup.gate.readTarget(load(await readFile(signed.manifestPath, 'utf8')), channel)
-  assert.ok(parsed.target, parsed.problem)
-  assert.deepEqual(await setup.gate.verify(exe, parsed.target), { ok: true })
-  const altered = await readFile(exe)
-  altered[altered.length - 1] ^= 1
-  const damaged = join(base, 'damaged.exe')
-  await writeFile(damaged, altered)
-  assert.deepEqual(await setup.gate.verify(damaged, parsed.target), { ok: false, reason: 'sha512-mismatch' })
-  console.log(`NSIS ${channel} verified ${signed.size} bytes, rejected one changed byte`)
+try {
+  for (const channel of ['stable', 'nightly']) {
+    const request = { exe, channel, out: base, publicKey }
+    process.env.BUDDY_UPDATE_VERSION = '1.2.3'
+    process.env.BUDDY_UPDATE_PRIVATE_KEY = keys.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64')
+    const signed = await signInstaller(request)
+    delete process.env.BUDDY_UPDATE_PRIVATE_KEY
+    await verifyInstaller(request)
+    await writeInternalAppUpdateConfig(process.resourcesPath, { channel, origin }, 'shanqiao-ai-platform-updater')
+    const setup = readInternalUpdateSetup({ dshBuddyUpdatePublicKey: publicKey, dshDesktopUpdateChannel: channel }, origin, true)
+    assert.equal(setup.kind, 'configured')
+    const yaml = await readFile(signed.manifestPath, 'utf8')
+    if (gateway) {
+      const metadata = await fetch(`${origin}/updates/${channel}.yml`)
+      assert.equal(metadata.status, 200)
+      assert.equal(await metadata.text(), yaml)
+      const binary = await fetch(`${origin}/updates/${encodeURIComponent(load(yaml).files[0].url)}`)
+      assert.equal(binary.status, 200)
+      assert.deepEqual(Buffer.from(await binary.arrayBuffer()), await readFile(exe))
+      console.log(`Gateway /updates/${channel}.yml and installer returned matching bytes`)
+    }
+    const parsed = setup.gate.readTarget(load(yaml), channel)
+    assert.ok(parsed.target, parsed.problem)
+    assert.deepEqual(await setup.gate.verify(exe, parsed.target), { ok: true })
+    const altered = await readFile(exe)
+    altered[altered.length - 1] ^= 1
+    const damaged = join(base, 'damaged.exe')
+    await writeFile(damaged, altered)
+    assert.deepEqual(await setup.gate.verify(damaged, parsed.target), { ok: false, reason: 'sha512-mismatch' })
+    console.log(`NSIS ${channel} verified ${signed.size} bytes, rejected one changed byte`)
+  }
+} finally {
+  gateway?.close()
 }
