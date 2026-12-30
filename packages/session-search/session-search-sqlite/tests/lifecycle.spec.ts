@@ -177,7 +177,8 @@ describe('index lifecycle', () => {
     const paced = await s.mount({
       indexPath: join(s.root, 'paced.sqlite'), warmup: true, warmupDelayMs: 5, backgroundPauseMs: 5, warmupCooldownMultiplier: 3, buildSessions: 1,
     })
-    await vi.waitFor(() => { expect(indexedSessions(join(s.root, 'paced.sqlite'))).toBe(4) })
+    // The proportional cooldown includes cold SQLite initialization on slower filesystems.
+    await vi.waitFor(() => { expect(indexedSessions(join(s.root, 'paced.sqlite'))).toBe(4) }, { timeout: 10_000 })
     await paced.close()
 
     // Zero cooldown multiplier uses backgroundPauseMs directly during warmup.

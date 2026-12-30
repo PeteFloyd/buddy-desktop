@@ -49,3 +49,12 @@ it('reports a confirmed restoration without leaking the internal diagnostic', ()
   expect(card.container.textContent).not.toContain(plugin.packageName)
   expect(card.getByText(zh.retry)).toBeTruthy()
 })
+
+it('offers retry after an optional rollback without gating the conversation', async () => {
+  const card = view({ ...snapshot, capabilities: [{ ...plugin, required: false, status: 'failed',
+    detail: '激活插件失败', restoredVersion: '1.0.0' }] })
+  expect(card.queryByRole('dialog')).toBeNull()
+  expect(card.getByRole('alert').textContent).toContain('已自动恢复至 v1.0.0')
+  fireEvent.click(card.getByText(zh.retry))
+  await waitFor(() => expect(card.request).toHaveBeenCalledWith('retry', 'update'))
+})

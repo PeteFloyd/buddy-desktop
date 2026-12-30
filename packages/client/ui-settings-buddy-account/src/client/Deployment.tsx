@@ -17,8 +17,12 @@ export interface DeploymentFace {
   request: (action: Action, operationId: string) => Promise<void>
 }
 type Props = InjectFace<DeploymentFace> & PropsLocale<'settings.buddyAccount'>
+function optionalWarning(c: Capability) {
+  return !c.required && ['failed', 'unavailable', 'conflict'].includes(c.status)
+}
 function active(s: PluginSyncSnapshot) {
-  return !s.canEnterApp || s.restartRequired || s.phase === 'updates-available' || s.phase === 'updating' || s.phase === 'error' || s.capabilities.some(c => !c.required && ['failed', 'unavailable'].includes(c.status))
+  return !s.canEnterApp || s.restartRequired || s.phase === 'updates-available' || s.phase === 'updating' || s.phase === 'error'
+    || s.capabilities.some(optionalWarning)
 }
 function label(status: Capability['status']) {
   if (status === 'failed') return 'error'
@@ -52,7 +56,7 @@ export function DeploymentOverlay(props: Props & PropsRuntime<'shell.overlay'>) 
   const visibility = props.useVisibility(value => value)
   const [gateEpoch, setGateEpoch] = useState<number>()
   const [inert, setInert] = useState(() => document.getElementById('root')?.inert ?? false)
-  const gated = s && !s.canEnterApp && visibility !== 'hidden'
+  const gated = s && !s.canEnterApp && visibility !== 'hidden' && !inert
   useEffect(() => {
     if (gated) { setGateEpoch(s.epoch); return }
     const timer = setTimeout(() => setGateEpoch(undefined), 180)
@@ -69,7 +73,7 @@ export function DeploymentOverlay(props: Props & PropsRuntime<'shell.overlay'>) 
     return () => observer.disconnect()
   }, [])
   const dismiss = useCallback(() => setSeen(s?.operationId ?? ''), [s?.operationId])
-  if (!s || (inert && s.canEnterApp)) return null
+  if (!s || inert) return null
   if (s.canEnterApp && gateEpoch === s.epoch && visibility !== 'hidden') {
     return <Card {...props} key={s.epoch} state={s} finishing />
   }
@@ -89,7 +93,7 @@ function Card({ state: s, t, show, request, busy, finishing = false }: Props & {
   const [leaving, setLeaving] = useState(false)
   const [sending, setSending] = useState(false)
   const updating = s.phase === 'updating'
-  const failed = s.phase === 'error'
+  const failed = s.phase === 'error' || (!updating && s.capabilities.some(optionalWarning))
   const offers = s.pendingUpdates
   const current = s.capabilities.find(item => item.packageName === s.progress.packageName)
   const restart = (window as Window & { dshDesktop?: { restart?: () => Promise<void> } }).dshDesktop?.restart
@@ -124,9 +128,9 @@ function Card({ state: s, t, show, request, busy, finishing = false }: Props & {
   const fraction = total ? received / total : 0
   const progress = updating ? s.updated / Math.max(1, offers.length + s.updated) : ready / Math.max(1, required)
   const title = t(s.restartRequired ? 'restartTitle' : failed ? 'incomplete' : gate ? 'preparing' : updating ? 'updating' : s.cancelled ? 'cancelled' : 'offer')
-  const problems = s.capabilities.filter(c => ['failed', 'conflict', 'unavailable'].includes(c.status))
+  const problems = s.capabilities.filter(c => ['failed', 'conflict', 'unavailable'].includes(c.status) || (c.required && c.status === 'disabled'))
   const sharedFailure = gate && problems.length > 1 && problems.every(c => c.detail === problems[0]?.detail)
-  const canApply = s.phase === 'updates-available' || (failed && offers.length > 0 && !problems.some(p => p.status === 'failed'))
+  const canApply = !gate && offers.length > 0 && !updating && !problems.some(p => p.status === 'failed')
   const content = <>
     <header><h2>{title}</h2>{gate && <span>{t('readyCount')} {ready} / {required}</span>}</header>
     {(gate || updating) && <>
@@ -139,7 +143,6 @@ function Card({ state: s, t, show, request, busy, finishing = false }: Props & {
       </details>}
     </>}
     {!gate && !updating && !s.restartRequired && <>
-      {s.capabilities.filter(c => !c.required && ['failed', 'unavailable'].includes(c.status)).map(item => <p key={item.packageName} role="status">{item.displayName} · {reason(item.detail, t)}</p>)}
       {offers.slice(0, expanded ? undefined : 2).map(item => <section key={item.packageName}>
         <div className={css.row}><strong>{item.displayName}</strong><span>v{item.from} → v{item.version}</span></div>
         <p>{item.releaseNote.replace(/@shanqiao\/[\w.-]+/g, item.displayName)}</p>

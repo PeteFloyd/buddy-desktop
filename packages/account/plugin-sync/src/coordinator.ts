@@ -259,7 +259,10 @@ export class Coordinator {
         failed(cap, error)
       }
     }
-    const initial = missing.length > 0 || capabilities.some(c => c.required && c.status !== 'applied')
+    // An accepted replacement still has its installed version throughout download.
+    const replacing = new Set(upgrades.map(item => item.packageName))
+    const needsSetup = () => capabilities.some(c => c.required && !replacing.has(c.packageName) && c.status !== 'applied')
+    const initial = needsSetup()
     const targets = [...missing, ...upgrades]
     progress.total = targets.reduce((sum, item) => sum + item.byteSize, 0)
     progress.stage = 'download'
@@ -300,7 +303,7 @@ export class Coordinator {
         for (const item of missing) failed(capFor(item.packageName), error)
       }
     }
-    const blocked = capabilities.some(c => c.required && !upgrades.some(item => item.packageName === c.packageName) && c.status !== 'applied')
+    const blocked = needsSetup()
     if (upgrades.length && !blocked) this.change(login, { phase: 'updating', canEnterApp: true })
     for (const p of upgrades) {
       if (blocked || this.snapshot.cancelled) break
