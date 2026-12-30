@@ -111,6 +111,8 @@ jobs:
 
       - name: Package the unsigned .exe
         env:
+          # VS 18 (windows-latest) requires this macro for app-cast's C++17 WinRT coroutine headers.
+          CL: '/D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS'
           BUDDY_EXPORT_NSIS_KIT: '1'
           BUDDY_NSIS_ARCHIVE: ${{ runner.temp }}/nsis-3.0.4.1.7z
           DSH_DESKTOP_UNSIGNED: '1'
