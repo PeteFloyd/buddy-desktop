@@ -8,6 +8,9 @@
     "src"
   ],
   "references": [
+    { "path": "../../util/crypto" },
+    { "path": "../ui-layout" },
+    { "path": "../ui-sidebar" },
     { "path": "../../account/plugin-sync" },
     {
       "path": "../../../vendor/cordis"

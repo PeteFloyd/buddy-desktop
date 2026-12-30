@@ -1075,6 +1075,15 @@ async function main(): Promise<void> {
     assertProductSender(event)
     return updatePresentation(updates.state)
   })
+  ipcMain.handle(DESKTOP_IPC.restart, async (event) => {
+    assertMainApplication(event)
+    const { restartApplication, cancel } = currentDesktopLocale().messages
+    const { response } = await dialog.showMessageBox({ type: 'question', message: restartApplication,
+      buttons: [cancel, restartApplication], defaultId: 0, cancelId: 0 })
+    if (response !== 1 || quitting) return
+    app.relaunch({ args: relaunchArguments(process.argv) })
+    quitWithoutConfirmation()
+  })
   ipcMain.handle(DESKTOP_IPC.deviceInfo, (event) => {
     assertProductSender(event)
     return readDeviceInfo()

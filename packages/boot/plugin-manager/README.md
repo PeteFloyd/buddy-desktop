@@ -223,3 +223,5 @@ Restoration rewrites only the two snapshotted files; user-authored patch configu
 None.
 
 </details>
+
+`installMissingBundles` is a Host-only operation for new local archives. It checks each manifest, runs one offline add under the profile lock, compares the complete set of changed dependencies, and reloads the selected rows together. The calling deployment journal owns recovery after activation failure.

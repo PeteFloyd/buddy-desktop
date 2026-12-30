@@ -1123,3 +1123,23 @@ it('keeps a refused file archive and the recovery install offline with scripts d
     expect(args).toEqual(expect.arrayContaining(['--config.offline=true', '--config.ignore-scripts=true', '--config.ignore-pnpmfile=true']))
   }
 })
+
+it.each(['omitted', 'extra', 'renamed', 'broken patch', 'existing removed'])('restores all dependencies after an invalid batch: %s', async (fault) => {
+  const { dir, context, pnpm } = fixture()
+  install(dir, 'prior')
+  const original = readFileSync(join(dir, 'package.json'), 'utf8')
+  pnpm.mutate = (target) => {
+    install(target, 'one')
+    if (fault !== 'omitted') install(target, 'two')
+    if (fault === 'extra') install(target, 'other')
+    if (fault === 'renamed') installGuarded(target, 'two', 'alias', '1', '*')
+    if (fault === 'broken patch') writeFileSync(join(target, 'node_modules/two/cordis.patch.yml'), '[broken')
+    if (fault === 'existing removed') rmSync(join(target, 'node_modules/prior/package.json'))
+  }
+  const outcome = await runProfilePnpm(context, ['add', 'file:/one.tgz', 'file:/two.tgz'], {
+    execution: 'service', outputBytes: 8192, expectedBatch: ['one', 'two'].map(name => ({ name, version: '1' })),
+  })
+  expect(outcome.exitCode).toBe(1)
+  expect(readFileSync(join(dir, 'package.json'), 'utf8')).toBe(original)
+  expect(command.run).toHaveBeenLastCalledWith(expect.anything(), expect.arrayContaining(['install', '--config.offline=true']), expect.anything())
+})

@@ -13,7 +13,7 @@ export function accountId(login: Login) {
   return createHash('sha256').update(JSON.stringify([login.origin, login.userId])).digest('hex')
 }
 export interface Artifact { packageName: string; version: string; sha256: string; byteSize: number; hasClientUi: boolean }
-export interface Release extends Artifact { url: string; releaseNote: string; installMode: 'optional' | 'required' }
+export interface Release extends Artifact { displayName: string; url: string; releaseNote: string; installMode: 'optional' | 'required' }
 const target = `${process.platform}-${process.arch}`
 const maxBytes = 32 * 1024 * 1024
 
@@ -81,13 +81,14 @@ export function parseManifest(value: unknown, principal: string, origin: string)
     if (row.requiredBuddyApi !== '1' || !list(row.platforms).includes(target) ||
       evaluatePluginCompatibility({ name: id.packageName, version: id.version, engines: { dsh } })) throw new Error(`${id.packageName} 与桌面版本不兼容`)
     if (row.installMode !== 'required' && row.installMode !== 'optional') throw new Error('未知的插件安装方式')
-    return { ...id, url: url.href, releaseNote: text(row.releaseNote), installMode: row.installMode }
+    return { ...id, displayName: text(row.displayName), url: url.href, releaseNote: text(row.releaseNote), installMode: row.installMode }
   })
-  const unavailable = list(data.unavailable).flatMap((value) => {
+  const unavailable = list(data.unavailable).map((value) => {
     const row = object(value)
     if (row.reason !== 'unpublished') throw new Error('插件包暂不可用')
     const name = unique(row.packageName)
-    return row.installMode === 'optional' ? [] : [name]
+    if (row.installMode !== 'required' && row.installMode !== 'optional') throw new Error('未知的插件安装方式')
+    return { packageName: name, required: row.installMode === 'required' }
   })
   if (flag(data.complete) !== (list(data.unavailable).length === 0)) throw new Error('清单完整性标记不一致')
   return { plugins, unavailable, revoked: list(data.revoked).map(unique), generation: count(data.generation) }
@@ -144,7 +145,8 @@ export async function cached(path: string, item: Artifact) {
   }
 }
 
-export async function download(path: string, item: Release, login: Login, progress: (delta: number) => void) {
+export async function download(path: string, item: Release, login: Login, progress: (delta: number) => void, verifying: () => void) {
+  verifying()
   if (await cached(path, item)) { progress(item.byteSize); return }
   const response = await fetch(item.url, { redirect: 'error', signal: AbortSignal.any([login.revoked, AbortSignal.timeout(90_000)]) })
   if (response.status !== 200 || !response.body) throw new Error(`下载失败（HTTP ${response.status}）`)
@@ -156,6 +158,7 @@ export async function download(path: string, item: Release, login: Login, progre
     size += chunk.length
     progress(chunk.length)
   }
+  verifying()
   if (size !== item.byteSize || !verified(bytes, item)) throw new Error('插件包校验失败')
   login.revoked.throwIfAborted()
   await writeFileAtomic(path, bytes, { mode: 0o600, dirMode: 0o700 })

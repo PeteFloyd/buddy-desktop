@@ -5,11 +5,11 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-jobs'
 import type {} from '@deepseek-ai/dsh-client-modules'
 import { accountId, credits, download, manifest, type Artifact, type Login, type Release } from './gateway.ts'
-import { Transactions } from './transactions.ts'
+import { Restored, Transactions } from './transactions.ts'
 import type { Capability, ClientReceipt, PluginSyncSnapshot } from './types.ts'
 
 function empty(epoch: number, sequence: number): PluginSyncSnapshot {
-  return { epoch, sequence, generation: 0, operationId: '', phase: 'idle', error: '', credits: null, capabilities: [],
+  return { epoch, sequence, userId: '', generation: 0, operationId: '', phase: 'idle', cancelled: false, updated: 0, error: '', credits: null, capabilities: [],
     pendingUpdates: [], restartRequired: false, restartReason: '', canEnterApp: true, dismissed: false, receipts: [], awaitingClient: null,
     progress: { stage: '', packageName: '', received: 0, total: 0, ready: 0, required: 0 } }
 }
@@ -20,7 +20,8 @@ export class Coordinator {
   private readonly listeners = new Set<() => void>()
   private account: Login | undefined
   private snapshot = empty(0, 0)
-  private receipt: ((value: ClientReceipt | null) => void) | undefined
+  private readonly windows = new Map<string, AbortSignal>()
+  private receipt: ((value: ClientReceipt | null) => boolean) | undefined
   private operation: Promise<PluginSyncSnapshot> | undefined
   private command = ''
   private readonly waiting = new WeakSet<Agent>()
@@ -50,13 +51,14 @@ export class Coordinator {
     if (login === this.account && !login.revoked.aborted) this.publish(patch)
   }
   switch(login?: Login) {
-    this.receipt?.(null)
     this.account = login
+    this.receipt?.(null)
     this.operation = undefined
     this.creditRead = undefined
-    this.publish(empty(this.snapshot.epoch + 1, this.snapshot.sequence))
+    this.publish({ ...empty(this.snapshot.epoch + 1, this.snapshot.sequence), userId: login?.userId ?? '' })
   }
-  async *watch(signal: AbortSignal) {
+  async *watch(signal: AbortSignal, windowId?: string) {
+    if (windowId) this.windows.set(windowId, signal)
     let next = Promise.withResolvers<void>()
     const wake = () => next.resolve()
     this.listeners.add(wake)
@@ -67,7 +69,18 @@ export class Coordinator {
         yield this.snapshot
         if (!signal.aborted) await next.promise
       }
-    } finally { this.listeners.delete(wake); signal.removeEventListener('abort', wake) }
+    } finally {
+      if (windowId && this.windows.get(windowId) === signal) {
+        this.windows.delete(windowId)
+        this.receipt?.(null)
+      }
+      this.listeners.delete(wake)
+      signal.removeEventListener('abort', wake)
+    }
+  }
+  cancel(operationId: string) {
+    if (operationId === this.snapshot.operationId && this.snapshot.phase === 'updating') this.publish({ cancelled: true })
+    return this.snapshot
   }
   dismiss() { this.publish({ dismissed: true }); return this.snapshot }
   refreshCredits() {
@@ -87,8 +100,7 @@ export class Coordinator {
       || request.packageName !== receipt.packageName
       || request.graphRevision !== receipt.graphRevision || request.entryRevision !== receipt.entryRevision
       || this.ctx.clientModules.graph().rev !== request.graphRevision) return false
-    this.receipt?.(receipt)
-    return true
+    return this.receipt?.(receipt) ?? false
   }
   private async confirm(login: Login, item: Artifact) {
     if (!item.hasClientUi) return ''
@@ -97,17 +109,24 @@ export class Coordinator {
     const graph = this.ctx.clientModules.graph()
     const entry = graph.entries.find(entry => entry.id === item.packageName)
     if (!entry) throw new Error('窗口模块未进入加载列表')
-    const wait = Promise.withResolvers<ClientReceipt | null>()
-    const timer = setTimeout(() => wait.resolve(null), this.receiptMs)
-    this.receipt = wait.resolve
-    this.change(login, { awaitingClient: { epoch: login.epoch, operationId: this.snapshot.operationId, packageName: item.packageName,
+    const wait = Promise.withResolvers<string>()
+    const timer = setTimeout(() => wait.resolve('client-timeout'), this.receiptMs)
+    const seen = new Set<string>()
+    this.receipt = (value) => {
+      if (!value && (this.paused || this.account !== login || login.revoked.aborted)) { wait.resolve('client-timeout'); return false }
+      if (value) {
+        if (!this.windows.has(value.windowId) || seen.has(value.windowId)) return false
+        seen.add(value.windowId)
+        this.change(login, { receipts: [...this.snapshot.receipts, value] })
+        if (value.failure) wait.reject(new Error(`窗口加载失败：${value.failure}`))
+      }
+      if (seen.size && [...this.windows.keys()].every(id => seen.has(id))) wait.resolve('')
+      return true
+    }
+    this.change(login, { awaitingClient: { windowId: '', epoch: login.epoch, operationId: this.snapshot.operationId, packageName: item.packageName,
       graphRevision: graph.rev, entryRevision: entry.rev, failure: '' }, progress: { ...this.snapshot.progress, stage: 'client', packageName: item.packageName } })
     try {
-      const receipt = await wait.promise
-      if (!receipt) return 'client-timeout'
-      this.change(login, { receipts: [...this.snapshot.receipts, receipt] })
-      if (receipt.failure) throw new Error(`窗口加载失败：${receipt.failure}`)
-      return ''
+      return await wait.promise
     } finally {
       clearTimeout(timer)
       this.receipt = undefined
@@ -144,7 +163,7 @@ export class Coordinator {
     const operation = this.tail.then(async () => {
       if (this.account !== login || this.paused) return this.snapshot
       try { await this.sync(login, command, shown) }
-      catch (error) { this.change(login, { phase: 'error', error: detail(error), canEnterApp: true }) }
+      catch (error) { this.change(login, { phase: 'error', error: detail(error) }) }
       return this.snapshot
     }).finally(() => { if (this.operation === operation) this.operation = undefined })
     this.tail = operation
@@ -153,7 +172,7 @@ export class Coordinator {
   }
   private async sync(login: Login, command: 'check' | 'apply' | 'retry', shown: PluginSyncSnapshot) {
     const progress = empty(0, 0).progress
-    this.change(login, { phase: 'checking', operationId: randomUUID(), progress: { ...progress, stage: 'manifest' }, error: '', receipts: [] })
+    this.change(login, { phase: 'checking', updated: 0, cancelled: false, operationId: randomUUID(), progress: { ...progress, stage: 'manifest' }, error: '', receipts: [] })
     const admit = () => this.admit(login)
     const account = accountId(login)
     await this.mutate(() => this.transactions.recover(account, admit))
@@ -162,66 +181,103 @@ export class Coordinator {
     const owner = `${login.origin}/${balance.principalKey}`
     const data = await manifest(login, balance.principalKey)
     login.revoked.throwIfAborted()
-    const required = data.plugins.filter(p => p.installMode === 'required')
-    const capabilities: Capability[] = data.unavailable.map(packageName => ({ packageName, version: '', status: 'unavailable', detail: '尚未发布' }))
+    const capabilities: Capability[] = data.unavailable.map(({ packageName, required }) => ({ packageName, required,
+      displayName: required ? '必装插件' : '可选插件', hasClientUi: false, version: '', status: 'unavailable', detail: '尚未发布' }))
     const pendingUpdates: PluginSyncSnapshot['pendingUpdates'] = []
-    const targets: Release[] = []
-    const confirm = (item: Artifact) => this.confirm(login, item)
-    let initial = false
+    const missing: Release[] = []
+    const upgrades: Release[] = []
     let restartReason = ''
+    let updated = 0
     const errors: string[] = []
-    for (const p of required) {
-      const cap: Capability = { packageName: p.packageName, version: p.version, status: 'unavailable', detail: '等待安装' }
-      capabilities.push(cap)
+    const capFor = (name: string) => {
+      const cap = capabilities.find(c => c.packageName === name)
+      if (!cap) throw new Error('清单缺少安装状态')
+      return cap
+    }
+    const report = () => {
+      const required = capabilities.filter(c => c.required)
+      progress.required = required.length
+      progress.ready = required.filter(c => c.status === 'applied').length
+      this.change(login, { capabilities: capabilities.map(c => ({ ...c })), pendingUpdates: [...pendingUpdates], updated,
+        progress: { ...progress }, restartRequired: Boolean(restartReason), restartReason })
+    }
+    const stage = (cap: Capability, status: 'download' | 'verify' | 'install' | 'client') => {
+      cap.status = status
+      progress.stage = status
+      progress.packageName = cap.packageName
+      report()
+    }
+    const confirm = async (item: Artifact) => {
+      if (item.hasClientUi) stage(capFor(item.packageName), 'client')
+      const result = await this.confirm(login, item)
+      if (missing.some(p => p.packageName === item.packageName)) {
+        settled(capFor(item.packageName), result)
+        report()
+      }
+      return result
+    }
+    const settled = (cap: Capability, reason: string) => {
+      restartReason ||= reason
+      cap.status = reason ? 'restart-required' : 'applied'
+      cap.detail = reason
+    }
+    const failed = (cap: Capability, error: unknown) => {
+      cap.status = 'failed'
+      cap.detail = detail(error)
+      if (/EBUSY|EPERM|file-lock/i.test(cap.detail)) restartReason ||= 'file-lock'
+      if (error instanceof Restored) cap.restoredVersion = error.version
+    }
+    this.change(login, { generation: data.generation, dismissed: command === 'check' && shown.dismissed && data.generation === shown.generation })
+    for (const p of data.plugins) {
+      const { displayName, packageName, hasClientUi, version } = p
+      const required = p.installMode === 'required'
+      const cap: Capability = { packageName, displayName, hasClientUi, version, required, status: 'waiting', detail: '' }
       try {
-        const { row, bundle, conflict } = await this.transactions.inspect(p.packageName, owner)
+        const { row, bundle, conflict } = await this.transactions.inspect(packageName, owner)
+        if (!required && !row) continue
+        capabilities.push(cap)
         if (conflict) { cap.status = 'conflict'; cap.detail = '已有其他来源的同名插件'; continue }
-        if (!row || !bundle) { initial = true; targets.push(p); continue }
+        if (!row || !bundle) {
+          if (required) missing.push(p)
+          else { cap.status = 'unavailable'; cap.detail = '可选插件未安装' }
+          continue
+        }
         if (!bundle.enabled) { cap.status = 'disabled'; cap.detail = '插件已停用'; continue }
         if (row.item.sha256 !== p.sha256) {
-          pendingUpdates.push({ packageName: p.packageName, from: row.item.version, version: p.version, releaseNote: p.releaseNote })
-          const apply = command === 'apply' || (command === 'retry' && shown.capabilities.some(c => c.packageName === p.packageName && c.status === 'failed'))
+          pendingUpdates.push({ packageName, displayName, hasClientUi, from: row.item.version, version, releaseNote: p.releaseNote })
+          const apply = command === 'apply' || (command === 'retry' && shown.capabilities.some(c => c.packageName === packageName && c.status === 'failed'))
           if (apply && shown.generation === data.generation
-            && shown.pendingUpdates.some(u => u.packageName === p.packageName && u.version === p.version)) {
-            targets.push(p)
+            && shown.pendingUpdates.some(u => u.packageName === packageName && u.version === version)) {
+            upgrades.push(p)
             continue
           }
           cap.version = row.item.version
         }
-        const reason = await this.transactions.settle(row, confirm)
-        restartReason ||= reason
-        cap.status = reason ? 'restart-required' : 'applied'
-        cap.detail = reason
-      } catch (error) { cap.status = 'failed'; cap.detail = detail(error) }
+        settled(cap, await this.transactions.settle(row, confirm))
+      } catch (error) {
+        if (!capabilities.includes(cap)) capabilities.push(cap)
+        failed(cap, error)
+      }
     }
-    progress.required = capabilities.length
-    const report = () => {
-      progress.ready = capabilities.filter(c => c.status === 'applied').length
-      this.change(login, { capabilities: capabilities.map(c => ({ ...c })), pendingUpdates: [...pendingUpdates],
-        progress: { ...progress }, restartRequired: Boolean(restartReason), restartReason })
-    }
-    this.change(login, { generation: data.generation, dismissed: shown.dismissed && data.generation === shown.generation })
-    if (initial) this.change(login, { phase: 'initial-installing', canEnterApp: false })
-    else if (targets.length) this.change(login, { phase: 'updating' })
+    const initial = missing.length > 0 || capabilities.some(c => c.required && c.status !== 'applied')
+    const targets = [...missing, ...upgrades]
     progress.total = targets.reduce((sum, item) => sum + item.byteSize, 0)
     progress.stage = 'download'
     report()
+    if (initial) this.change(login, { phase: 'initial-installing', canEnterApp: false })
+    else if (upgrades.length) this.change(login, { phase: 'updating' })
     const queue = [...targets].sort((a,b) => b.byteSize - a.byteSize)
-    const capFor = (name: string) => {
-      const cap = capabilities.find(c => c.packageName === name)
-      if (!cap) throw new Error(`清单缺少 ${name} 的安装状态`)
-      return cap
-    }
     await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => {
       for (let item = queue.shift(); item; item = queue.shift()) {
         const cap = capFor(item.packageName)
+        if (this.snapshot.cancelled) break
         try {
           await download(this.transactions.path(item), item, login, (delta) => {
             progress.received += delta
-            progress.packageName = cap.packageName
-            this.change(login, { progress: { ...progress } })
-          })
-        } catch (error) { cap.status = 'failed'; cap.detail = detail(error) }
+            stage(cap, 'download')
+          }, () => stage(cap, 'verify'))
+          cap.status = 'waiting'
+        } catch (error) { failed(cap, error) }
       }
     }))
     for (const name of data.revoked) {
@@ -234,28 +290,37 @@ export class Coordinator {
         restartReason ||= reason
       } catch (error) { errors.push(detail(error)) }
     }
-    for (const p of targets) {
+    if (missing.length && missing.every(item => capFor(item.packageName).status !== 'failed')) {
+      for (const item of missing) stage(capFor(item.packageName), 'install')
+      try {
+        admit()
+        const rows = await this.mutate(() => this.transactions.installMissing(account, owner, missing, data.generation, admit, confirm))
+        for (const row of rows) settled(capFor(row.item.packageName), row.restart)
+      } catch (error) {
+        for (const item of missing) failed(capFor(item.packageName), error)
+      }
+    }
+    const blocked = capabilities.some(c => c.required && !upgrades.some(item => item.packageName === c.packageName) && c.status !== 'applied')
+    if (upgrades.length && !blocked) this.change(login, { phase: 'updating', canEnterApp: true })
+    for (const p of upgrades) {
+      if (blocked || this.snapshot.cancelled) break
       const cap = capFor(p.packageName)
       if (cap.status === 'failed') continue
-      progress.stage = 'install'
-      progress.packageName = p.packageName
-      report()
+      stage(cap, 'install')
       try {
         admit()
         const reason = await this.mutate(() => this.transactions.replace(account, owner, p.packageName, p, data.generation, admit, confirm))
-        restartReason ||= reason
-        cap.status = reason ? 'restart-required' : 'applied'
-        cap.detail = reason
-        const index = pendingUpdates.findIndex(u => u.packageName === p.packageName)
-        if (index >= 0) pendingUpdates.splice(index, 1)
-      } catch (error) { cap.status = 'failed'; cap.detail = detail(error) }
+        settled(cap, reason)
+        if (!reason) updated++
+        pendingUpdates.splice(pendingUpdates.findIndex(u => u.packageName === p.packageName), 1)
+      } catch (error) { failed(cap, error) }
     }
     progress.stage = 'settled'
     progress.packageName = ''
     report()
-    errors.push(...capabilities.filter(c => c.status === 'failed' || c.status === 'conflict').map(c => `${c.packageName}：${c.detail}`))
+    errors.push(...capabilities.filter(c => c.required && ['failed', 'conflict', 'unavailable', 'disabled', 'restart-required'].includes(c.status)).map(c => `${c.displayName}：${c.detail}`))
     await this.transactions.prune()
     const phase = pendingUpdates.length ? 'updates-available' : 'ready'
-    this.change(login, { phase: errors.length ? 'error' : phase, error: errors.join('\n'), canEnterApp: true })
+    this.change(login, { phase: errors.length ? 'error' : phase, error: errors.join('\n'), canEnterApp: !blocked })
   }
 }

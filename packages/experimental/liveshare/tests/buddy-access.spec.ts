@@ -10,6 +10,6 @@ it('keeps employee accounts and policy sources private to the owner', () => {
 
 it('restricts desktop plugin management, receipts, traces and credits to the owner', () => {
   const methods = Object.entries(VIEWER_ENDPOINT_CLASSES).filter(([name]) => name.startsWith('pluginSync/'))
-  expect(methods).toHaveLength(9)
+  expect(methods).toHaveLength(11)
   for (const [, access] of methods) expect(access).toBe('owner-only')
 })

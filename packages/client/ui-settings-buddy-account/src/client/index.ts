@@ -1,4 +1,5 @@
 /** Desktop-only Buddy session and settings contributions. */
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-remote-access/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
@@ -8,6 +9,7 @@ import type {} from '@deepseek-ai/dsh-client-modules/client'
 import type { PluginSyncSnapshot } from '@deepseek-ai/dsh-plugin-sync/types'
 import type { BuddyAccountState } from '@deepseek-ai/dsh-buddy-account/types'
 import { BuddyAccountMenu, BuddyAccountSection, type BuddyAccountInjected } from './BuddyAccountMenu.tsx'
+import { DeploymentBadge, DeploymentOverlay, type DeploymentFace } from './Deployment.tsx'
 import { en, zh } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
@@ -40,8 +42,10 @@ export function apply(ctx: Context): void {
     })().catch(() => { if (!disposed) console.error('[buddy-account] subscription failed') })
     const sync = ctx.remote.pluginSync
     let latest: PluginSyncSnapshot | undefined
+    const windowId = randomUUID()
+    let visibility: 'auto' | 'hidden' | 'open' = 'auto'
     const frames = ctx.remote.$stream<PluginSyncSnapshot>({
-      name: 'pluginSync', open: signal => sync.watchState(signal), ended: () => new Error('Plugin stream ended'),
+      name: 'pluginSync', open: signal => sync.watchWindow(windowId, signal), ended: () => new Error('Plugin stream ended'),
       carrierFailed: () => { latest = undefined; for (const listener of listeners) listener() },
     })
     yield () => frames.dispose()
@@ -54,21 +58,24 @@ export function apply(ctx: Context): void {
         !graph.modules.some(row => row.id === request.packageName && row.rev === request.entryRevision)) return
       const failure = failures.find(f => f.id === request.packageName || f.id === 'graph')?.message ?? ''
       if (!failure && ctx.modules.entries.activeRevision(request.packageName) !== request.entryRevision) return
-      void sync.acknowledgeClient({ ...request, failure }).catch(() => console.warn('[plugin-sync] receipt interrupted'))
+      void sync.acknowledgeClient({ ...request, windowId, failure }).catch(() => console.warn('[plugin-sync] receipt interrupted'))
     }
     yield entries.subscribe(acknowledge)
     void (async () => {
       for await (const { value } of frames) {
         if (disposed) return
         if (latest && (value.epoch < latest.epoch || value.sequence <= latest.sequence)) continue
+        if (latest?.epoch !== value.epoch || latest.generation !== value.generation ||
+          (value.dismissed && !latest.dismissed)) visibility = 'auto'
         latest = value
         acknowledge()
         for (const listener of listeners) listener()
       }
     })().catch(() => { if (!disposed) console.error('[plugin-sync] subscription failed') })
+    const current = () => state.status === 'signed_in' && state.user.id === latest?.userId ? latest : undefined
     const operations: BuddyAccountInjected = {
       hooks: { credits: {
-        getSnapshot: () => latest?.credits ?? null,
+        getSnapshot: () => current()?.credits ?? null,
         subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
       }, account: {
         getSnapshot: () => state,
@@ -84,6 +91,32 @@ export function apply(ctx: Context): void {
         if (!result.ok) throw new Error('Account sign-out failed')
       },
     }
+    const deployment: DeploymentFace = {
+      hooks: {
+        deployment: {
+          getSnapshot: current,
+          subscribe: operations.hooks.account.subscribe,
+        },
+        visibility: { getSnapshot: () => visibility, subscribe: operations.hooks.account.subscribe },
+      },
+      show(next) {
+        visibility = next
+        for (const listener of listeners) listener()
+      },
+      async request(action, id) {
+        if (action === 'logout') return operations.signOut()
+        const result = await (action === 'cancel' ? sync.cancelUpdates(id) : action === 'apply' ? sync.applyUpdates()
+          : action === 'later' ? sync.dismissUpdatePrompt() : sync.retryFailed())
+        if (!result.ok) throw new Error('Deployment request failed')
+      },
+      busy: operations.hasRunningAccountTasks,
+    }
+    yield ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+      name: 'shell.overlay', id: 'buddy-deployment', locale, inject: () => deployment,
+    }, DeploymentOverlay))
+    yield ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+      name: 'sidebar.footer.action', id: 'buddy-deployment', locale, inject: () => deployment,
+    }, DeploymentBadge))
     yield ctx.slots.inject('settings.launcher', () => ctx.slots.register({
       name: 'settings.launcher', locale, inject: () => operations,
     }, BuddyAccountMenu))

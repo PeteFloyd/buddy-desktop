@@ -29,6 +29,8 @@ export interface PackageOperationContext {
   home?: string
 }
 
+type ExpectedBundle = { readonly name: string; readonly version: string }
+
 /** Output and cancellation policy for one pnpm operation. */
 export interface PackageOperationOptions {
   /** The pnpm executable name or path; resolved through `PATH` like the `dsh plugin` command. Defaults to `pnpm`. */
@@ -58,7 +60,8 @@ export interface PackageOperationOptions {
    * version, or without a bundle declaration or bundle patches that load, or that adds or changes another direct
    * dependency, is undone like a compatibility rejection after it.
    */
-  expected?: { readonly name: string; readonly version: string }
+  expected?: ExpectedBundle
+  expectedBatch?: readonly ExpectedBundle[]
 }
 
 /** Resolve relative package specs against the caller's directory.
@@ -512,8 +515,23 @@ export async function runProfilePnpm(
     if (exitCode === 0 && !control.stalled) {
       const after = readProfileManifest('dsh', dir)
       const { expected } = options
-      let seen = false
-      for (const [name, spec] of Object.entries(directDependencies(after))) {
+      const batch = options.expectedBatch !== undefined
+      const targets: readonly ExpectedBundle[] = options.expectedBatch ?? (expected === undefined ? [] : [expected])
+      const missing = new Set(targets.map(item => item.name))
+      const dependencies = directDependencies(after)
+      if (batch) {
+        if (!targets.length || missing.size !== targets.length) fail('unexpected-package', 'Expected distinct new bundles')
+        for (const name of Object.keys(beforeDependencies)) {
+          if (missing.has(name) || dependencies[name] !== beforeDependencies[name] ||
+            optionalFile(join(dir, 'node_modules', name, 'package.json')) !== installedBefore.get(name)) {
+            fail('unexpected-package', `Existing dependency changed: ${name}`)
+          }
+        }
+        for (const name of Object.keys(dependencies)) {
+          if (!Object.hasOwn(beforeDependencies, name) && !missing.has(name)) fail('unexpected-package', `Unexpected dependency: ${name}`)
+        }
+      }
+      for (const [name, spec] of Object.entries(dependencies)) {
         const packageDir = join(dir, 'node_modules', name)
         const installed = optionalFile(join(packageDir, 'package.json'))
         if (installed === undefined) continue
@@ -524,16 +542,17 @@ export async function runProfilePnpm(
         try {
           const manifest = readProfileManifest('dsh', packageDir)
           const installedAs = `${name}@${String(manifest.version)}`
-          const wanted = expected === undefined ? undefined : `${expected.name}@${expected.version}`
+          const target = targets.find(item => item.name === name)
+          const wanted = target && `${target.name}@${target.version}`
           // The expected package is checked even when the run left it as it was, as adding its saved spec again does.
-          if (name === expected?.name) {
-            seen = true
-            if (installedAs !== wanted) fail('unexpected-package', `${installedAs} is installed where ${String(wanted)} was expected`)
+          if (target) {
+            missing.delete(name)
+            if (installedAs !== wanted || (batch && manifest.name !== name)) fail('unexpected-package', `${installedAs} is installed where ${String(wanted)} was expected`)
             else if (manifest.dsh?.bundle === undefined) fail('not-bundle', `${installedAs} declares no bundle`)
             // The caller loads these patches next; one that cannot load is refused here, while its modules can go back.
             else for (const file of bundlePatchPaths(packageDir, manifest.dsh.bundle)) loadOverlayPatches('dsh', file)
-          } else if (wanted !== undefined && !untouched) {
-            fail('unexpected-package', `${installedAs} is installed where ${wanted} was expected`)
+          } else if (expected !== undefined && !untouched) {
+            fail('unexpected-package', `${installedAs} is installed where ${targets.map(t => t.name + '@' + t.version).join(', ')} was expected`)
           }
           for (const candidate of [manifest, ...bundleComponentManifests(manifest, packageDir, context.installAnchor)]) {
             const issue = evaluatePluginCompatibility(candidate, readProfileVersionExemptions(dir))
@@ -556,7 +575,7 @@ export async function runProfilePnpm(
           options.onOutput?.(notice, 'stderr')
         }
       }
-      if (expected !== undefined && !seen) fail('unexpected-package', `${expected.name}@${expected.version} is not installed`)
+      for (const item of targets) if (missing.has(item.name)) fail('unexpected-package', `${item.name}@${item.version} is not installed`)
       if (warnings.length > 0) {
         // A bundle component's requirements need installed contents, so this rejection lands after pnpm
         // replaced the tree: restore the files, then reinstall the restored lockfile so the version

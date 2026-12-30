@@ -66,6 +66,20 @@ export class PluginSyncService extends TypertRemoteService implements PluginSync
   async *watchState(signal: AbortSignal): AsyncIterable<PluginSyncSnapshot> {
     yield* this.sync.watch(AbortSignal.any([signal, this.lifetime.signal]))
   }
+  /** Subscribe one desktop window to deployment receipts.
+   * @param windowId Stable for the lifetime of the window.
+   * @param signal Subscription lifetime.
+   * @returns Complete state, including outstanding receipt requests.
+   */
+  @Remote({ mode: 'stream' })
+  async *watchWindow(windowId: string, signal: AbortSignal): AsyncIterable<PluginSyncSnapshot> {
+    yield* this.sync.watch(AbortSignal.any([signal, this.lifetime.signal]), windowId)
+  }
+  /** @param operationId Update whose remaining replacements should be skipped.
+   * @returns Current state without interrupting a replacement in progress.
+   */
+  @Remote
+  async cancelUpdates(operationId: string): Promise<PluginSyncSnapshot> { return this.sync.cancel(operationId) }
   /** @returns Latest balance without changing the profile or submitting traces. */
   @Remote
   refreshCredits(): Promise<PluginSyncSnapshot> { return this.sync.refreshCredits() }

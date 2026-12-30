@@ -255,6 +255,7 @@ class Hmr extends Service {
   private readonly executing = new AsyncLocalStorage<boolean>()
   private applicationReady: Promise<boolean> = Promise.resolve(true)
   private closing = false
+  private lastBundles: string | undefined
   private readonly configPaths = new Set<string>()
   private readonly manifests = new PackageManifests()
   private readonly files = new ModuleFiles()
@@ -391,10 +392,10 @@ class Hmr extends Service {
         return true
       })
       let lastInputs: string | undefined
-      let lastBundles = JSON.stringify(profile.startedBundles)
+      this.lastBundles = JSON.stringify(profile.startedBundles)
       const refresh = async (manifestOnly: boolean): Promise<void> => {
         const bundles = JSON.stringify(readProfileManifest('dsh', profile.dir).dsh?.profile?.bundles ?? [])
-        if (manifestOnly && bundles === lastBundles) return
+        if (manifestOnly && bundles === this.lastBundles) return
         const inputs = JSON.stringify([bundles, ...patchFiles.map((filename) => {
           try { return readFileSync(filename, 'utf8') }
           catch (error) {
@@ -402,12 +403,11 @@ class Hmr extends Service {
             throw error
           }
         })])
-        if (inputs === lastInputs) return
+        if (inputs === lastInputs && bundles === this.lastBundles) return
         const { warnings, pending, restartReason } = await this.reconcileProfile()
         if (restartReason !== undefined) this.ctx.logger.warn('restart required: %s', restartReason)
         if (pending.length > 0) this.ctx.logger.warn('changed modules keep running their previous code until a restart: %o', pending)
         lastInputs = inputs
-        lastBundles = bundles
         for (const diagnostic of warnings) this.ctx.logger.warn(diagnostic)
       }
       for (const filename of patchFiles) await this.watchConfig(filename, () => refresh(false))
@@ -946,6 +946,7 @@ class Hmr extends Service {
     let comparedAt = 0
     let pending: PendingModule[] = []
     try {
+      const bundles = JSON.stringify(readProfileManifest('dsh', profile.dir).dsh?.profile?.bundles ?? [])
       const patches = readProfilePatches('dsh', profile)
       comparedAt = this.files.now()
       // A failed comparison keeps every record, so the next recomposition compares the same modules again.
@@ -979,6 +980,8 @@ class Hmr extends Service {
         }))
       }, undefined)
       const result = await recomposeProfile(this.ownerContext[Context.root], patches, 'dsh', { requiredIds, running })
+      // The manager already reconciled this selection. Ignore its queued manifest notification.
+      this.lastBundles = bundles
       const restartReason = compared === undefined || unavailable ? 'module-comparison' : result.restartReason
       return { warnings: result.warnings, pending, ...restartReason === undefined ? {} : { restartReason } }
     } finally {

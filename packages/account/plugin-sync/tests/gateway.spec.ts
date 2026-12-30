@@ -5,7 +5,7 @@ import { redact, retryable } from '../src/traces.ts'
 const origin = 'https://buddy.example'
 const principalKey = 'local:fixture'
 const release = {
-  packageName: '@shanqiao/fixture', version: '1.2.3', engines: { dsh: '^0.4.0-rc.1' }, requiredBuddyApi: '1',
+  packageName: '@shanqiao/fixture', displayName: '财务查询', version: '1.2.3', engines: { dsh: '^0.4.0-rc.1' }, requiredBuddyApi: '1',
   platforms: [`${process.platform}-${process.arch}`], releaseNote: 'Test', url: `${origin}/a.tgz`, byteSize: 1024,
   installMode: 'required', sha256: 'a'.repeat(64), hasClientUi: true,
 }
@@ -16,11 +16,11 @@ describe('v2 response boundary', () => {
     expect(parseManifest(data, principalKey, origin).plugins[0]?.version).toBe('1.2.3')
     const unpublished = { packageName: release.packageName, reason: 'unpublished', installMode: 'required' }
     expect(parseManifest({ ...data, plugins: [], unavailable: [unpublished], complete: false }, principalKey, origin))
-      .toMatchObject({ unavailable: [release.packageName], revoked: [] })
+      .toMatchObject({ unavailable: [{ packageName: release.packageName, required: true }], revoked: [] })
   })
   it.each([
     { principalKey: 'other' }, { plugins: [release, release] }, { revoked: [release.packageName] }, { complete: false },
-    ...[{ version: 'x' }, { engines: { dsh: '^0.5.0' } }, { sha256: 'ab' }, { platforms: [] }, { byteSize: 32 * 1024 * 1024 + 1 },
+    ...[{ displayName: '' }, { version: 'x' }, { engines: { dsh: '^0.5.0' } }, { sha256: 'ab' }, { platforms: [] }, { byteSize: 32 * 1024 * 1024 + 1 },
       { packageName: '../foo' }, { url: 'https://other.example/a.tgz' }, { url: 'https://buddy.example@other.example/' }]
       .map(fields => ({ plugins: [{ ...release, ...fields }] })),
   ])('rejects unsafe or contradictory manifests %#', (patch) => {

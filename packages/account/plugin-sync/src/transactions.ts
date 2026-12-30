@@ -17,7 +17,13 @@ interface Owned {
   previous: Artifact | null
 }
 interface Intent { account: string; enabled: boolean; before: Owned | null; after: Owned | null }
-interface Journal { owned: Owned[]; intent: Intent | null }
+interface Batch { account: string; additions: Owned[] }
+interface Journal { owned: Owned[]; intent: Intent | Batch | null }
+
+/** Only raised after the old version has actually resumed on both sides. */
+export class Restored extends Error {
+  constructor(readonly version: string, cause: unknown) { super(String(cause), { cause }) }
+}
 const host = `${process.pid}/${performance.timeOrigin}`
 
 function readOwned(row: Owned): Owned {
@@ -36,6 +42,13 @@ async function load(path: string): Promise<Journal> {
   const { owned, intent } = JSON.parse(raw) as Journal
   const rows = owned.map(readOwned)
   if (new Set(rows.map(row => row.item.packageName)).size !== rows.length) throw new Error('重复的插件所有权记录')
+  if (intent && 'additions' in intent) {
+    const additions = intent.additions.map(readOwned)
+    if (!/^[a-f0-9]{64}$/.test(intent.account) || !additions.length ||
+      additions.some(row => row.owner !== additions[0]?.owner || row.previous) ||
+      new Set(additions.map(row => row.item.packageName)).size !== additions.length) throw new Error('批量安装记录损坏')
+    return { owned: rows, intent: { account: intent.account, additions } }
+  }
   const before = intent?.before ? readOwned(intent.before) : null
   const after = intent?.after ? readOwned(intent.after) : null
   if (intent && (typeof intent.enabled !== 'boolean' || !/^[a-f0-9]{64}$/.test(intent.account) || (!before && !after) || (before && after && (before.owner !== after.owner || before.item.packageName !== after.item.packageName)))) {
@@ -139,9 +152,54 @@ export class Transactions {
       if (!change) return
       admit()
       if (change.account !== account) throw new Error('请先用原账号恢复上次中断的插件操作')
+      if ('additions' in change) return this.undoBatch(state, change)
       if (!change.after && change.before && !await this.bundle(change.before.item.packageName)) {
         await this.commit(state, change.before.item.packageName, null)
       } else await this.restore(state, change)
+    })
+  }
+
+  private async undoBatch(state: Journal, batch: Batch) {
+    // Leave the entire intent durable until every removal is complete. Recovery can repeat any prefix.
+    for (const { item } of [...batch.additions].reverse()) {
+      const actual = await this.bundle(item.packageName)
+      if (actual?.source === this.source(item)) await this.remove(item)
+    }
+    await this.save({ owned: state.owned, intent: null })
+  }
+
+  async installMissing(account: string, owner: string, items: Artifact[], generation: number, admit: () => void,
+    confirm: (item: Artifact) => Promise<string>) {
+    return this.locked(async (state) => {
+      if (state.intent) throw new Error('存在未恢复的插件操作')
+      const additions: Owned[] = []
+      for (const item of items) {
+        const { bundle, conflict } = await this.inspect(item.packageName, owner)
+        if (bundle || conflict) throw new Error('插件来源已变化，请重新检查')
+        if (!await cached(this.path(item), item)) throw new Error('待安装包缺失或已损坏')
+        additions.push({ owner, generation, host, item: artifact(item), restart: '', previous: null })
+      }
+      admit()
+      const intent = { account, additions }
+      await this.save({ ...state, intent })
+      try {
+        admit()
+        const reason = applied(await this.ctx.pluginManager.installMissingBundles(additions.map(({ item }) => ({
+          spec: this.source(item), name: item.packageName, version: item.version,
+        }))))
+        for (const row of additions) {
+          admit()
+          if (!reason) await this.checkHost(row, await this.bundle(row.item.packageName))
+          row.restart = reason || await confirm(row.item)
+        }
+        admit()
+        const names = new Set(items.map(item => item.packageName))
+        await this.save({ owned: [...state.owned.filter(row => !names.has(row.item.packageName)), ...additions], intent: null })
+        return additions
+      } catch (error) {
+        await this.undoBatch(state, intent)
+        throw error
+      }
     })
   }
 
@@ -178,7 +236,7 @@ export class Transactions {
         return after?.restart ?? restart
       } catch (error) {
         await this.restore(state, change)
-        if (change.enabled && before?.item.hasClientUi && !before.restart) await confirm(before.item)
+        if (change.enabled && before && !before.restart && !await confirm(before.item)) throw new Restored(before.item.version, error)
         throw error
       }
     })

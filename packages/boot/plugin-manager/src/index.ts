@@ -10,6 +10,7 @@ import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import z from '@deepseek-ai/schemastery'
 import semver from 'semver'
+import { list } from 'tar'
 import { TypertRemoteService, Remote, RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import { detailImageResponse, NPM_FILE_SOURCES } from '@deepseek-ai/dsh-plugin-detail'
 import type { NpmFileSource } from '@deepseek-ai/dsh-plugin-detail/types'
@@ -29,7 +30,7 @@ import { OPTIONAL_BUNDLES, OFFICIAL_ON_DEMAND_CATALOG, PROTECTED_PLUGINS } from 
 import type {} from '@deepseek-ai/dsh-hmr'
 import type { ProfileContext, ProfileManifest, RuntimeResolution } from '@deepseek-ai/dsh-app-boot'
 import type { PluginLocalizedMeta } from '@deepseek-ai/dsh-package-manifest'
-import { bundleManifest, readProfileRegistry, registryArguments, runProfilePnpm, saveManifest, viewProfilePackage } from './operations.ts'
+import { type PackageOperationOptions, bundleManifest, readProfileRegistry, registryArguments, runProfilePnpm, saveManifest, viewProfilePackage } from './operations.ts'
 import { classifyInstallFailure } from './install-failure.ts'
 import { officialBundleInstallTarget } from './official-install-target.ts'
 import { dependencySpec, InvalidInstallSpecError, parseInstallSpec, pinnedGitOrigin, type ParsedInstallSpec } from './install-spec.ts'
@@ -1193,6 +1194,56 @@ export class PluginManager extends TypertRemoteService {
     return result.finally(() => { if (requestId !== undefined) this.installs.delete(requestId) })
   }
 
+  /** Install a first grant under one profile lock. Only verified local archives may join.
+   * @param items Distinct missing bundle specs and their expected identities.
+   * @returns The single activation outcome for all rows. The journal owner compensates activation failures.
+   */
+  installMissingBundles(items: readonly { spec: string; name: string; version: string }[]): Promise<ChangeResult> {
+    return this.change(result => this.configure(async () => {
+      const { dir } = this.profile
+      const before = readProfileManifest('dsh', dir)
+      if (!items.length || new Set(items.map(item => item.name)).size !== items.length) throw new ManagementFailure('invalid-spec')
+      for (const { spec, name, version } of items) {
+        const parsed = parseInstallSpec(spec)
+        if (parsed.kind !== 'tarball' || !parsed.path || !/^file:.*\.(tgz|tar\.gz)$/i.test(spec)) throw new ManagementFailure('invalid-spec')
+        if (Object.hasOwn(before.dependencies ?? {}, name) || bundleSelection(before).includes(name)) throw new ManagementFailure('already-installed')
+        const manifests: string[] = []
+        await list({ file: parsed.path, strict: true, onReadEntry(entry) {
+          if (entry.path !== 'package/package.json' || entry.type !== 'File' || entry.size > 1024 * 1024) return
+          const chunks: Buffer[] = []
+          entry.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+          entry.on('end', () => { manifests.push(Buffer.concat(chunks).toString('utf8')) })
+        } })
+        if (manifests.length !== 1 || manifests[0] === undefined) throw new ManagementFailure('invalid-spec')
+        const manifest = JSON.parse(manifests[0]) as ProfileManifest
+        if (manifest.name !== name || manifest.version !== version || !manifest.dsh?.bundle) throw new ManagementFailure('invalid-spec')
+        assertBundlePlatform(manifest.dsh.bundle.platforms, process.platform)
+        const issue = evaluatePluginCompatibility(manifest, readProfileVersionExemptions(dir))
+        if (issue && !issue.exempted) throw new ManagementFailure('incompatible-version', [incompatiblePlugin(issue)])
+      }
+      const files = await this.readRestoredFiles()
+      try {
+        const run = await this.runPnpm(['add', ...items.map(item => item.spec)], undefined, undefined, undefined, items)
+        result.packageResult = run
+        if (run.exitCode !== 0 || run.timedOut) throw new Error(run.output)
+        const saved = readProfileManifest('dsh', dir).dependencies ?? {}
+        for (const { name, spec } of items) {
+          if (dependencySpec(name, saved[name] ?? '', dir) !== spec) throw new ManagementFailure('ambiguous-install')
+        }
+      } catch (error) {
+        await this.restoreFiles(files)
+        throw error
+      }
+      result.stage = 'enable'
+      const ids = items.flatMap(({ name }) => this.bundleRows(name).map(row => row.id))
+      const manifest = readProfileManifest('dsh', dir)
+      const bundles = [...bundleSelection(before), ...items.map(item => item.name)]
+      manifest.dsh = { ...manifest.dsh, profile: { ...manifest.dsh?.profile, bundles } }
+      await saveManifest(dir, manifest)
+      Object.assign(result, await this.publishAndReload(ids))
+    }), { stage: 'install', target: 'local bundles', enabled: true }, 'install')
+  }
+
   /** Recover the result of an active installation without cancelling it.
    * @param requestId The id supplied when installation started.
    * @returns The installation's outcome after it settles, or null if no active request has that id.
@@ -1305,7 +1356,7 @@ export class PluginManager extends TypertRemoteService {
 
   /** Run one pnpm command in the profile, streaming its output as install-log chunks; `expected` is the package an `add` must install. */
   private async runPnpm(
-    args: readonly string[], signal?: AbortSignal, requestId?: PluginInstallRequestId, expected?: InstallBundleOptions['expected'],
+    args: readonly string[], signal?: AbortSignal, requestId?: PluginInstallRequestId, expected?: PackageOperationOptions['expected'], expectedBatch?: PackageOperationOptions['expectedBatch'],
   ): Promise<PackageResult> {
     const jobId = randomUUID()
     const argv = ['pnpm', ...args]
@@ -1315,7 +1366,9 @@ export class PluginManager extends TypertRemoteService {
       execution: 'service', ...this.profile.packageManager ?? { command: this.pnpmCommand },
       signal: signal === undefined ? this.abort.signal : AbortSignal.any([this.abort.signal, signal]),
       outputBytes: this.outputBytes, activateNewBundles: false, idleTimeoutMs: this.idleTimeoutMs,
-      lookupTimeoutMs: this.inspectTimeoutMs, ...expected === undefined ? {} : { expected },
+      lookupTimeoutMs: this.inspectTimeoutMs,
+      ...expected === undefined ? {} : { expected },
+      ...expectedBatch === undefined ? {} : { expectedBatch },
       onOutput: (text, stream) => {
         this.ownerContext.emit('plugin-manager/install-log', { ...identity, jobId, argv, cwd, stream, text })
       },

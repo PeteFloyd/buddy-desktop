@@ -14,13 +14,19 @@ export interface CreditBalance {
 export interface Capability {
   packageName: string
   version: string
-  status: 'applied' | 'conflict' | 'disabled' | 'unavailable' | 'failed' | 'restart-required'
+  displayName: string
+  hasClientUi: boolean
+  required: boolean
+  restoredVersion?: string
+  status: 'waiting' | 'download' | 'verify' | 'install' | 'client' | 'applied' | 'conflict' | 'disabled' | 'unavailable' | 'failed' | 'restart-required'
   detail: string
 }
 
 /** A selection is valid only for the displayed release generation. */
 export interface PendingUpdate {
   packageName: string
+  displayName: string
+  hasClientUi: boolean
   from: string
   version: string
   releaseNote: string
@@ -28,6 +34,7 @@ export interface PendingUpdate {
 
 /** One window's settled entry observation, correlated even when A reuses a prior revision. */
 export interface ClientReceipt {
+  windowId: string
   epoch: number
   operationId: string
   packageName: string
@@ -38,6 +45,7 @@ export interface ClientReceipt {
 
 /** Full snapshot sent on subscription and after each change. */
 export interface PluginSyncSnapshot {
+  userId: string
   sequence: number
   epoch: number
   operationId: string
@@ -46,6 +54,8 @@ export interface PluginSyncSnapshot {
   restartRequired: boolean
   restartReason: string
   canEnterApp: boolean
+  cancelled: boolean
+  updated: number
   error: string
   credits: CreditBalance | null
   capabilities: Capability[]
