@@ -1,0 +1,152 @@
+name: 山桥AI平台 · Windows · Unsigned
+
+# Unsigned Windows packaging on GitHub-hosted windows-latest: no self-hosted
+# runner, no EV hardware token, no updater feed. The artifact proves the build
+# path compiles and packages; it is not a distributable release.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Source branch to package'
+        type: string
+        required: true
+      buddy_auth_origin:
+        description: 'Buddy gateway origin the packaged app talks to (HTTPS, or HTTP on loopback / private RFC1918 LAN)'
+        type: string
+        default: 'http://10.43.5.1:8787'
+        required: true
+      build_version:
+        description: 'Optional dated build version extending the product version'
+        type: string
+        default: ''
+        required: false
+      buddy_update_public_key:
+        description: 'Optional 44-byte Ed25519 SPKI (base64) to build the internal signed-update channel. Public, not a secret.'
+        type: string
+        default: ''
+        required: false
+      buddy_internal_ca_pem_b64:
+        description: 'Public CA certificate only, not a secret (optional base64 PEM)'
+        type: string
+        default: ''
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: buddy-windows-unsigned
+  cancel-in-progress: false
+
+env:
+  PRIMARY_NODE_VERSION: '^24.22.3'
+  # CI runs must never report to the production telemetry endpoint baked into apps/cli/cordis.yml.
+  DSH_TELEMETRY_DISABLED: '1'
+
+jobs:
+  package:
+    name: Package unsigned .exe
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Enforce LF line endings on Windows checkout
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
+          clean: true
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+
+      - name: Validate the requested source ref
+        shell: bash
+        run: |
+          branch=$(git rev-parse --abbrev-ref HEAD)
+          if [ "$branch" = "HEAD" ] || [ "$branch" != "${{ inputs.source_ref }}" ]; then
+            echo "Select a branch in this repository, not a SHA or PR ref" >&2
+            exit 1
+          fi
+
+      - name: Write unsigned Windows package settings
+        shell: bash
+        run: |
+          # The appId comes from apps/desktop/scripts/desktop-product-identity.mjs,
+          # so this file only selects the packaging mode and cannot re-register
+          # Shanqiao under the legacy DSH identity.
+          printf '%s\n' \
+            'DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3' \
+            > apps/desktop/.env.windows
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate the unsigned Windows configuration and toolchain
+        env:
+          DSH_DESKTOP_UNSIGNED: '1'
+          BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
+          BUDDY_UPDATE_PUBLIC_KEY: ${{ inputs.buddy_update_public_key }}
+          BUDDY_INTERNAL_CA_PEM_B64: ${{ inputs.buddy_internal_ca_pem_b64 }}
+          BUILD_VERSION: ${{ inputs.build_version }}
+        run: |
+          $versionArgs = @()
+          if ($env:BUILD_VERSION) { $versionArgs = @('--build-version', $env:BUILD_VERSION) }
+          pnpm run package:desktop:win:x64:unsigned --check @versionArgs
+
+      - name: Fetch the pinned NSIS archive for offline replay
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'nsis-3.0.4.1.7z'
+          Invoke-WebRequest -Uri 'https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis-3.0.4.1/nsis-3.0.4.1.7z' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne '9877df902530f96357d13a7a31ae2b9df67f48b11ffc9a1700a7c961574ec5fa') {
+            throw 'NSIS archive SHA-256 mismatch'
+          }
+
+      - name: Package the unsigned .exe
+        env:
+          BUDDY_EXPORT_NSIS_KIT: '1'
+          BUDDY_NSIS_ARCHIVE: ${{ runner.temp }}/nsis-3.0.4.1.7z
+          DSH_DESKTOP_UNSIGNED: '1'
+          BUDDY_AUTH_ORIGIN: ${{ inputs.buddy_auth_origin }}
+          BUDDY_UPDATE_PUBLIC_KEY: ${{ inputs.buddy_update_public_key }}
+          BUDDY_INTERNAL_CA_PEM_B64: ${{ inputs.buddy_internal_ca_pem_b64 }}
+          BUILD_VERSION: ${{ inputs.build_version }}
+        run: |
+          $versionArgs = @()
+          if ($env:BUILD_VERSION) { $versionArgs = @('--build-version', $env:BUILD_VERSION) }
+          pnpm run package:desktop:win:x64:unsigned @versionArgs
+
+      - name: Diagnose git status on packaging failure
+        if: failure()
+        shell: bash
+        run: |
+          echo "=== git status ==="
+          git status --porcelain=v1 --untracked-files=normal
+          echo "=== client-build-environment.json ==="
+          cat .dsh-build/client-build-environment.json 2>/dev/null || true
+
+      - name: Upload the unsigned installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: shanqiao-ai-platform-windows-unsigned
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/*.exe
+          compression-level: 0
+
+      - name: Upload the public NSIS replay kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: shanqiao-ai-platform-nsis-replay-kit
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          path: apps/desktop/.desktop-build/targets/win-x64/nsis-replay-kit/
