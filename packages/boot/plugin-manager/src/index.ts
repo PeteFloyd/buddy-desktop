@@ -20,7 +20,7 @@ import { readBundleDocument, readBundleImage, type BundleDetailOptions } from '.
 import { pluginEntryId, readPluginInventory } from '@deepseek-ai/dsh-host-plugin-inventory'
 import {
   readPluginMeta, readProfileManifest, resolveBundleDir, loadOverlayPatches, composeEntries,
-  readProfilePatches, bundlePatchPaths,
+  readProfilePatches, bundlePatchPaths, recomposeProfile,
   evaluatePluginCompatibility, readProfileCompatibility, readProfileVersionExemptions,
   setProfileVersionExemption, validatePluginVersionExemption, PROFILE_COMPATIBILITY_FILENAME,
   getDshRuntimeVersion, ResolutionRestartRequired,
@@ -1279,6 +1279,42 @@ export class PluginManager extends TypertRemoteService {
   @Remote
   removeBundle(name: string): Promise<ChangeResult> {
     return this.removeMatchingBundle(name)
+  }
+
+  /** Remove an identified batch of legacy dependencies, including packages absent from the bundle inventory.
+   * Both dependency declarations and bundle selections are saved together before the real profile is recomposed,
+   * so loaded packages stop even without HMR. Package files and cached archives remain on disk for pnpm to reconcile.
+   * @param items Package names and their exact raw package.json dependency values. Every source is compared under
+   * the profile write lock. Sources inside .plugin-sync and installation or management packages are refused.
+   * @param admit Optional synchronous admission check, called once under the lock before saving. A thrown refusal
+   * leaves the manifest unchanged and is reported in each result. The callback is never retained.
+   * @returns One result per requested item, in order. The batch shares one application outcome and changes atomically.
+   */
+  async cleanupLegacyBundles(items: readonly { name: string; source: string }[], admit?: () => void): Promise<ChangeResult[]> {
+    if (items.length === 0) return []
+    const result = await this.change(result => this.configure(async () => {
+      const manifest = readProfileManifest('dsh', this.profile.dir)
+      const installation = JSON.parse(readFileSync(this.profile.installAnchor, 'utf8')) as InstallationManifest
+      const names = new Set(items.map(item => item.name))
+      if (names.size !== items.length) throw new ManagementFailure('invalid-spec')
+      for (const { name, source } of items) {
+        if (!Object.hasOwn(manifest.dependencies ?? {}, name) || manifest.dependencies?.[name] !== source
+          || /(?:^|[\\/])\.plugin-sync(?:[\\/]|$)/i.test(decodeURIComponent(source).replace(/^file:/i, ''))
+          || Object.hasOwn(installation.dependencies ?? {}, name) || this.protectsManager(name)) {
+          throw new ManagementFailure('not-removable')
+        }
+      }
+      admit?.()
+      manifest.dependencies = Object.fromEntries(Object.entries(manifest.dependencies ?? {}).filter(([name]) => !names.has(name)))
+      manifest.dsh = { ...manifest.dsh, profile: { ...manifest.dsh?.profile,
+        bundles: bundleSelection(manifest).filter(name => !names.has(name)) } }
+      await saveManifest(this.profile.dir, manifest)
+      const applied = await recomposeProfile(this.ownerContext[Context.root], readProfilePatches('dsh', this.profile), 'dsh')
+      Object.assign(result, applied)
+      for (const name of names) this.installedFrom.delete(name)
+      return applied.restartReason === undefined ? 'applied' : 'restart-required'
+    }), { stage: 'remove', target: 'legacy bundles' }, 'remove')
+    return items.map(({ name }) => ({ ...result, target: name }))
   }
 
   /** Compare the dependency under the profile write lock before removing a managed copy.

@@ -2,7 +2,7 @@
 import { performance } from 'node:perf_hooks'
 import { readProfileManifest } from '@deepseek-ai/dsh-app-boot'
 import { mkdir, readFile, readdir, rm, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import type { BundleInfo, ChangeResult } from '@deepseek-ai/dsh-plugin-manager'
@@ -84,6 +84,45 @@ export class Transactions {
   private async bundle(name: string) {
     const [bundle] = await this.ctx.pluginManager.listBundles({ names: [name] })
     return bundle
+  }
+
+  /** Convert a legacy dependency value to a comparable absolute file source. */
+  private legacySource(value: string): string | undefined {
+    const match = /^file:(.*)$/is.exec(value.trim())
+    if (!match) return undefined
+    let path = match[1] as string
+    if (/^\/\//.test(path)) {
+      try {
+        const url = new URL(value)
+        path = `${url.hostname ? `/${url.hostname}` : ''}${url.pathname}`
+      } catch (_error) { return undefined }
+    }
+    try { path = decodeURIComponent(path) } catch (_error) { return undefined }
+    path = path.replaceAll('\\', '/')
+    if (/^\/[a-z]:\//i.test(path)) path = path.slice(1)
+    const profile = this.ctx.profileContext.dir.replaceAll('\\', '/')
+    const windows = /^[a-z]:\//i.test(path) || /^[a-z]:\//i.test(profile)
+    const absolute = windows ? win32.resolve(profile, path).replaceAll('\\', '/') : posix.resolve(profile, path)
+    const rootBase = windows ? win32.normalize(profile).replaceAll('\\', '/') : posix.resolve(profile)
+    const rootParts = rootBase.split('/')
+    rootParts.pop(); rootParts.pop()
+    const root = `${rootParts.join('/')}/cache/plugin-sync/packages`.replace(/\/$/, '')
+    const comparableAbsolute = windows ? absolute.toLowerCase() : absolute
+    const comparableRoot = windows ? root.toLowerCase() : root
+    if (!comparableAbsolute.startsWith(`${comparableRoot}/`) || !comparableAbsolute.endsWith('.tgz')) return undefined
+    return `file:${absolute}`
+  }
+
+  /** Remove only 0.2.3 managed dependencies before the account manifest is consumed. */
+  async cleanupLegacy(admit: () => void) {
+    const journal = await load(this.file)
+    const dependencies = readProfileManifest('dsh', this.ctx.profileContext.dir).dependencies ?? {}
+    const items: { name: string; source: string }[] = []
+    for (const [name, value] of Object.entries(dependencies)) {
+      if (!/^@shanqiao\//.test(name) || journal.owned.some(row => row.item.packageName === name) || typeof value !== 'string') continue
+      if (this.legacySource(value)) items.push({ name, source: value })
+    }
+    if (items.length) for (const result of await this.ctx.pluginManager.cleanupLegacyBundles(items, admit)) applied(result)
   }
 
   async inspect(name: string, owner: string) {

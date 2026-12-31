@@ -176,6 +176,7 @@ export class Coordinator {
     const admit = () => this.admit(login)
     const account = accountId(login)
     await this.mutate(() => this.transactions.recover(account, admit))
+    await this.mutate(() => this.transactions.cleanupLegacy(admit))
     const balance = (await this.refreshCredits()).credits
     if (!balance || login !== this.account) return
     const owner = `${login.origin}/${balance.principalKey}`
