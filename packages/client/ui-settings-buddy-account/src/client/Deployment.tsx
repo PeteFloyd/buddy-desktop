@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { Capability, PluginSyncSnapshot } from '@deepseek-ai/dsh-plugin-sync/types'
 import { Button, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { AppUpdateCard, useRootInert } from './AppUpdateCard.tsx'
 import css from './Deployment.module.css'
 
 type Visibility = 'auto' | 'open' | 'hidden'
@@ -55,7 +56,7 @@ export function DeploymentOverlay(props: Props & PropsRuntime<'shell.overlay'>) 
   const s = props.useDeployment(value => value)
   const visibility = props.useVisibility(value => value)
   const [gateEpoch, setGateEpoch] = useState<number>()
-  const [inert, setInert] = useState(() => document.getElementById('root')?.inert ?? false)
+  const inert = useRootInert()
   const gated = s && !s.canEnterApp && visibility !== 'hidden' && !inert
   useEffect(() => {
     if (gated) { setGateEpoch(s.epoch); return }
@@ -63,25 +64,17 @@ export function DeploymentOverlay(props: Props & PropsRuntime<'shell.overlay'>) 
     return () => clearTimeout(timer)
   }, [gated, s?.epoch])
   const [seen, setSeen] = useState('')
-  useEffect(() => {
-    const root = document.getElementById('root')
-    if (!root) return
-    const update = () => setInert(root.inert)
-    update()
-    const observer = new MutationObserver(update)
-    observer.observe(root, { attributes: true, attributeFilter: ['inert'] })
-    return () => observer.disconnect()
-  }, [])
   const dismiss = useCallback(() => setSeen(s?.operationId ?? ''), [s?.operationId])
-  if (!s || inert) return null
-  if (s.canEnterApp && gateEpoch === s.epoch && visibility !== 'hidden') {
-    return <Card {...props} key={s.epoch} state={s} finishing />
-  }
-  if (s.phase === 'ready' && !s.restartRequired && s.updated && seen !== s.operationId) {
-    return <Toast text={props.t('updated')} tone="success" onDone={dismiss} />
-  }
-  if (!active(s) || visibility === 'hidden' || (visibility === 'auto' && s.dismissed && s.phase === 'updates-available')) return null
-  return <Card {...props} key={s.epoch} state={s} />
+  const finishingGate = Boolean(s && !inert && s.canEnterApp && gateEpoch === s.epoch && visibility !== 'hidden')
+  const showToast = Boolean(s && !inert && !finishingGate && s.phase === 'ready' && !s.restartRequired && s.updated && seen !== s.operationId)
+  const pluginCardVisible = Boolean(s && !inert && !showToast && (
+    finishingGate || (active(s) && visibility !== 'hidden' && !(visibility === 'auto' && s.dismissed && s.phase === 'updates-available'))
+  ))
+  return <>
+    {pluginCardVisible && s && <Card {...props} key={s.epoch} state={s} finishing={finishingGate} />}
+    {showToast && <Toast text={props.t('updated')} tone="success" onDone={dismiss} />}
+    <AppUpdateCard busy={props.busy} t={props.t} yielded={pluginCardVisible || inert} />
+  </>
 }
 
 function Card({ state: s, t, show, request, busy, finishing = false }: Props & { state: PluginSyncSnapshot; finishing?: boolean }) {
