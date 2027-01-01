@@ -182,12 +182,12 @@ export class Coordinator {
     const owner = `${login.origin}/${balance.principalKey}`
     const data = await manifest(login, balance.principalKey)
     login.revoked.throwIfAborted()
+    let restartReason = await this.mutate(() => this.transactions.reclaimOtherOwner(owner, data.plugins, data.generation, admit))
     const capabilities: Capability[] = data.unavailable.map(({ packageName, required }) => ({ packageName, required,
       displayName: required ? '必装插件' : '可选插件', hasClientUi: false, version: '', status: 'unavailable', detail: '尚未发布' }))
     const pendingUpdates: PluginSyncSnapshot['pendingUpdates'] = []
     const missing: Release[] = []
     const upgrades: Release[] = []
-    let restartReason = ''
     let updated = 0
     const errors: string[] = []
     const capFor = (name: string) => {

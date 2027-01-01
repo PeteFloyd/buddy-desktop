@@ -104,7 +104,7 @@ export class Transactions {
     const windows = /^[a-z]:\//i.test(path) || /^[a-z]:\//i.test(profile)
     const absolute = windows ? win32.resolve(profile, path).replaceAll('\\', '/') : posix.resolve(profile, path)
     const rootBase = windows ? win32.normalize(profile).replaceAll('\\', '/') : posix.resolve(profile)
-    const rootParts = rootBase.split('/')
+    const rootParts = rootBase.replace(/\/+$/, '').split('/')
     rootParts.pop(); rootParts.pop()
     const root = `${rootParts.join('/')}/cache/plugin-sync/packages`.replace(/\/$/, '')
     const comparableAbsolute = windows ? absolute.toLowerCase() : absolute
@@ -123,6 +123,40 @@ export class Transactions {
       if (this.legacySource(value)) items.push({ name, source: value })
     }
     if (items.length) for (const result of await this.ctx.pluginManager.cleanupLegacyBundles(items, admit)) applied(result)
+  }
+
+  /** Hand over or cleanly remove bundles owned by a previous origin or account. */
+  async reclaimOtherOwner(owner: string, authorized: readonly Artifact[], generation: number, admit: () => void): Promise<string> {
+    return this.locked(async (state) => {
+      if (state.intent) throw new Error('存在未恢复的插件操作')
+      const foreign = state.owned.filter(row => row.owner !== owner)
+      if (!foreign.length) return ''
+      const deps = readProfileManifest('dsh', this.ctx.profileContext.dir).dependencies ?? {}
+      const owned = [...state.owned]
+      let restart = ''
+      for (const row of foreign) {
+        const name = row.item.packageName
+        const bundle = await this.bundle(name)
+        const expectedSource = this.source(row.item)
+        // Never touch or adopt a bundle whose installed source was replaced outside plugin-sync.
+        if (bundle !== undefined && bundle.source !== expectedSource) continue
+        const index = owned.findIndex(r => r.item.packageName === name)
+        if (index === -1) continue
+        const match = authorized.find(item => item.packageName === name && item.sha256 === row.item.sha256)
+        if (match && bundle?.installed && bundle.enabled && !bundle.error && bundle.version === row.item.version
+          && await cached(this.path(row.item), row.item)) {
+          owned[index] = { ...row, owner, generation, host, restart: '' }
+          await this.save({ owned, intent: null })
+          continue
+        }
+        if (bundle === undefined && Object.hasOwn(deps, name)) continue
+        admit()
+        if (bundle !== undefined) restart ||= await this.remove(row.item, admit)
+        owned.splice(index, 1)
+        await this.save({ owned, intent: null })
+      }
+      return restart
+    })
   }
 
   async inspect(name: string, owner: string) {
@@ -185,12 +219,13 @@ export class Transactions {
     await this.commit(state, name, before)
   }
 
-  async recover(account: string, admit: () => void) {
+  async recover(_account: string, admit: () => void) {
     await this.locked(async (state) => {
       const change = state.intent
       if (!change) return
       admit()
-      if (change.account !== account) throw new Error('请先用原账号恢复上次中断的插件操作')
+      // Roll back interrupted .plugin-sync intents even across origin/account switches so upgrades never deadlock.
+      // Both undoBatch and restore verify bundle.source before touching any package.
       if ('additions' in change) return this.undoBatch(state, change)
       if (!change.after && change.before && !await this.bundle(change.before.item.packageName)) {
         await this.commit(state, change.before.item.packageName, null)
